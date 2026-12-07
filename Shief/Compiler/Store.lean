@@ -180,13 +180,9 @@ def elabShiefStoreDecl : CommandElab := fun stx => do
     @[inline] def $(mkIdent (ns ++ `clear)):ident (c : $colsIdent) : $colsIdent :=
       let ⟨$[$colVars],*⟩ := c
       ⟨$[$clearVals],*⟩))
-  let getVals ← fields.mapM fun f => do
-    `((Shief.Collection.Column.get (α := $(f.kind.typeSyntax)) c.$(mkIdent f.colName) i))
-  elabCommand (← `(command|
-    @[inline] def $(mkIdent (ns ++ `get)):ident (c : @& $colsIdent) (i : UInt32) : $storeIdent := ⟨$[$getVals],*⟩))
   elabCommand (← `(command|
     instance : Shief.Collection.RowStore $colsIdent $storeIdent :=
-      ⟨$(mkIdent (ns ++ `empty)), $(mkIdent (ns ++ `push)), $(mkIdent (ns ++ `clear)), $(mkIdent (ns ++ `get))⟩))
+      ⟨$(mkIdent (ns ++ `empty)), $(mkIdent (ns ++ `push)), $(mkIdent (ns ++ `clear))⟩))
 
   modifyEnv (shiefStoreExt.addEntry · { fullName, shortName, fields })
 

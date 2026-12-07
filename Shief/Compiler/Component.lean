@@ -392,29 +392,51 @@ private structure ListProp where
   usesSlot : Bool := false
   deriving Inhabited
 
-/-- A list prop's value for one instance: its expression with `row := rowT` and
-    `slot := ⟨slotT⟩` bound when it reads them. -/
-private def listPropAt (rowVar slotVar : Name) (lp : ListProp) (rowT slotT : Term) : CommandElabM Term := do
+/-- The local that holds row field `f` in a list prop's expression (`row.f` is renamed to it). -/
+private def rowFieldLocal (rowVar f : Name) : Name := Name.mkSimple s!"{rowVar}✝{f}"
+
+/-- Renames `row.f.rest` to `row✝f.rest`, so that each field read is one local. -/
+private partial def renameRowFields (rowVar : Name) (stx : Syntax) : Syntax :=
+  match stx with
+  | .ident _ _ val _ =>
+    match val.components with
+    | r :: f :: rest =>
+      if r == rowVar then mkIdentFrom stx (rest.foldl (· ++ ·) (rowFieldLocal rowVar f)) else stx
+    | _ => stx
+  | .node info kind args => .node info kind (args.map (renameRowFields rowVar))
+  | s => s
+
+/-- A list prop's value for one instance: its expression with each field it reads bound
+    to `rowField f`, and `slot := ⟨slotT⟩` when it reads the slot. -/
+private def listPropAt (rowVar slotVar : Name) (lp : ListProp) (rowField : Name → CommandElabM Term)
+    (slotT : Term) : CommandElabM Term := do
   let mut e := lp.expr
   if lp.usesSlot then e ← `(let $(mkIdent slotVar) : Shief.Runtime.SlotId := ⟨$slotT⟩; $e)
-  if !lp.fields.isEmpty then e ← `(let $(mkIdent rowVar) := $rowT; $e)
+  for f in lp.fields do
+    e ← `(let $(mkIdent (rowFieldLocal rowVar f)) := $(← rowField f); $e)
   pure e
 
-/-- Row fields read by `e` (`row.f`, or every field for a bare `row`) and whether it reads `slot`. -/
-private def rowSlotRefs (rowVar slotVar : Name) (schema : StoreSchema) (e : Term) : Array Name × Bool :=
-  go e.raw (#[], false)
+/-- Field `f` of the row at `slotT`, read from the list's columns. -/
+private def colRead (schema : StoreSchema) (colsT slotT : Term) (f : Name) : CommandElabM Term := do
+  let some sf := schema.findField? f | throwError s!"Shief: unknown field '{f}'"
+  `(Shief.Collection.Column.get (α := $(sf.kind.typeSyntax)) ($colsT).$(mkIdent sf.colName) $slotT)
+
+/-- Row fields read by `e` (`row.f`), whether it reads `slot`, and the first bare use of
+    `row` (which list props do not support). -/
+private def rowSlotRefs (rowVar slotVar : Name) (e : Term) : Array Name × Bool × Option Syntax :=
+  go e.raw (#[], false, none)
 where
-  go (s : Syntax) (acc : Array Name × Bool) : Array Name × Bool :=
+  go (s : Syntax) (acc : Array Name × Bool × Option Syntax) : Array Name × Bool × Option Syntax :=
     match s with
     | .ident _ _ val _ =>
-      let (fs, sl) := acc
+      let (fs, sl, bare) := acc
       let sl := sl || val.getRoot == slotVar
-      if val == rowVar then (schema.fields.map (·.name), sl)
+      if val == rowVar then (fs, sl, bare <|> some s)
       else if val.getRoot == rowVar then
         match val.components[1]? with
-        | some f => (if fs.contains f then fs else fs.push f, sl)
-        | none => (fs, sl)
-      else (fs, sl)
+        | some f => (if fs.contains f then fs else fs.push f, sl, bare)
+        | none => (fs, sl, bare)
+      else (fs, sl, bare)
     | .node _ _ args => args.foldl (fun a c => go c a) acc
     | _ => acc
 
@@ -633,18 +655,20 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
     let mut lps : Array ListProp := #[]
     for (setter, e0) in feeds do
       let e : Term := if selTables.contains t.name then ⟨rewriteIsSelected t.name cl.slotVar e0.raw⟩ else e0
-      let (fields, usesSlot) := rowSlotRefs cl.rowVar cl.slotVar t.schema e
+      let (fields, usesSlot, bare?) := rowSlotRefs cl.rowVar cl.slotVar e
+      if let some b := bare? then
+        throwErrorAt b s!"Shief: read the row's fields ('{cl.rowVar}.field'), not '{cl.rowVar}' itself"
       for f in fields do
         unless t.schema.fields.any (·.name == f) do
           throwErrorAt e0 s!"Shief: unknown field '{f}' on store '{t.schema.shortName}'"
       let sel? := (matchSelector? cl.slotVar e).filter fun k =>
-        let (kf, ks) := rowSlotRefs cl.rowVar cl.slotVar t.schema k
+        let (kf, ks, _) := rowSlotRefs cl.rowVar cl.slotVar k
         kf.isEmpty && !ks
       match sel? with
       | some k =>
         lps := lps.push { setter, expr := e, sel? := some (k, nSel) }
         nSel := nSel + 1
-      | none => lps := lps.push { setter, expr := e, fields, usesSlot }
+      | none => lps := lps.push { setter, expr := ⟨renameRowFields cl.rowVar e.raw⟩, fields, usesSlot }
     listProps := listProps.push lps
 
   -- 8. Handler tags: view handlers, then callbacks (actions with at most one parameter
@@ -952,7 +976,11 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
       let lps := listProps[li]!
       let rT ← `(r)
       let sT ← `(s)
-      let bindRowSlot (lp : ListProp) (rowT : Term) := listPropAt cl.rowVar cl.slotVar lp rowT sT
+      let colsT ← `(cols)
+      let fromRow (f : Name) : CommandElabM Term := `(($rT).$(mkIdent f))
+      let fromCols := colRead t.schema colsT sT
+      let bindRowSlot (lp : ListProp) (rowField : Name → CommandElabM Term) :=
+        listPropAt cl.rowVar cl.slotVar lp rowField sT
       let mut preLets ← hoist (← `(rt)) (lps.filterMap fun lp => if lp.sel?.isNone then some lp.expr else none)
       let mut mountArgs : Array Term := #[]
       for lp in lps, i in [:lps.size] do
@@ -968,7 +996,7 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
             preLets := preLets.push (← `(Lean.Parser.Term.doSeqItem| let $x:ident := $(lp.expr)))
             mountArgs := mountArgs.push x
           else
-            mountArgs := mountArgs.push (← bindRowSlot lp rT)
+            mountArgs := mountArgs.push (← bindRowSlot lp fromRow)
       let appendFn := ns "appendBatch"
       let clearFn := ns "clear"
       elabCommand (← `(command|
@@ -1024,7 +1052,7 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
         let bound := lps.filter fun lp => lp.sel?.isNone && lp.fields.contains sf.name
         let mut pushBody ← `(c)
         for lp in bound do
-          pushBody ← `($(childFn cs lp.setter) $pushBody $(← bindRowSlot lp (← `(Shief.Collection.RowStore.getRow cols $sT))))
+          pushBody ← `($(childFn cs lp.setter) $pushBody $(← bindRowSlot lp fromCols))
         let lets ← hoist (← `(rt)) (bound.map (·.expr))
         let boundT ← if bound.isEmpty then `(false) else `(true)
         let modifyField ← `(Shief.Collection.KeyedComps.modifyField (Col := $colTy) (α := $ty)
@@ -1159,7 +1187,7 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
               `(let v := $(lp.expr); fun _ _ c => $setter c v)
             else
               `(fun cols $sT c => $setter c $(← listPropAt cl.rowVar cl.slotVar lp
-                  (← `(Shief.Collection.RowStore.getRow cols $sT)) sT))
+                  (colRead t.schema (← `(cols)) sT) sT))
           flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
             if ($mask &&& $(← u64Lit dm)) != 0 then
               $[$lets]*

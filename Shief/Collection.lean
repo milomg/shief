@@ -18,8 +18,6 @@ class RowStore (Cols : Type) (Row : outParam Type) where
   emptyCols : UInt32 → Cols
   pushRow   : Cols → Row → Cols
   clearCols : Cols → Cols
-  /-- The row stored at `slot`. -/
-  getRow    : @& Cols → UInt32 → Row
 
 /-- Empties an array in place, keeping its capacity. -/
 partial def clearArray {α : Type} (a : Array α) : Array α :=
