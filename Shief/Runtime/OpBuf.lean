@@ -90,121 +90,17 @@ def MOUNT_LIST : UInt32 := 0x20000
   wireU32 base.raw
   wireU32 hBase
 
-/-- Generic batch writer: push one `UInt32` field (e.g. `rowBase`, `rowSlot`, numeric field). -/
-@[inline] def mountBatchPushU32 (val : UInt32) : BaseIO Unit :=
-  wireU32 val
-
-/-- Generic batch writer: push one `Bool` field (`0` or `1`). -/
-@[inline] def mountBatchPushBool (val : Bool) : BaseIO Unit :=
-  wireU32 (if val then 1 else 0)
-
-/-- Generic batch writer: push one `Float` field into `f64_args`. -/
-@[inline] def mountBatchPushF64 (val : Float) : BaseIO Unit :=
-  wireF64 val
-
-/-- Generic batch writer: append borrowed `String` into `str_buf` and push `(strOff, lenAndAscii)`. -/
-@[inline] def mountBatchPushStr (s : @& String) : BaseIO Unit :=
-  wireStrTagged s
-
 /-- End `OP_MOUNT`. -/
 @[inline] def mountEnd : BaseIO Unit :=
   wireBatchEnd
 
-/-- 0x04 `OP_SET_TEXT_STATIC` -/
-@[inline] def setTextStatic (n : NodeId) (s : StrId) : BaseIO Unit := do
+/-- 0x19 `OP_PATCH`: runs binding `id` (the manifest's `PATCH[id]`) on node `n`. The
+    binding's values follow, written with `HostRepr.write`. -/
+@[inline] def patchHead (id : UInt32) (n : NodeId) : BaseIO Unit := do
   wireReserve 1 2 0
-  wireOp 0x04
+  wireOp 0x19
+  wireU32 id
   wireU32 n.raw
-  wireU32 s.raw.toUInt32
-
-/-- 0x05 `OP_SET_TEXT_U32` -/
-@[inline] def setTextU32 (n : NodeId) (v : UInt32) : BaseIO Unit := do
-  wireReserve 1 2 0
-  wireOp 0x05
-  wireU32 n.raw
-  wireU32 v
-
-/-- 0x06 `OP_SET_TEXT_I32` -/
-@[inline] def setTextI32 (n : NodeId) (v : Int32) : BaseIO Unit := do
-  wireReserve 1 2 0
-  wireOp 0x06
-  wireU32 n.raw
-  wireU32 v.toUInt32
-
-/-- 0x07 `OP_SET_TEXT_F64` -/
-@[inline] def setTextF64 (n : NodeId) (v : Float) : BaseIO Unit := do
-  wireReserve 1 1 1
-  wireOp 0x07
-  wireU32 n.raw
-  wireF64 v
-
-/-- 0x08 / 0x09 `OP_SET_TEXT_ASCII` or `OP_SET_TEXT_UTF8` (O(1) ASCII check). -/
-@[inline] def setTextStr (n : NodeId) (s : @& String) : BaseIO Unit := do
-  wireReserve 1 3 0
-  wireOp (if strIsAscii s then 0x08 else 0x09)
-  wireU32 n.raw
-  wireStrBytes s
-
-/-- 0x0C `OP_SET_ATTR_STATIC` -/
-@[inline] def setAttrStatic (n : NodeId) (attr val : StrId) : BaseIO Unit := do
-  wireReserve 1 3 0
-  wireOp 0x0C
-  wireU32 n.raw
-  wireU32 attr.raw.toUInt32
-  wireU32 val.raw.toUInt32
-
-/-- 0x0D `OP_SET_ATTR_DYN` -/
-@[inline] def setAttrDyn (n : NodeId) (attr : StrId) (val : @& String) : BaseIO Unit := do
-  wireReserve 1 4 0
-  wireOp 0x0D
-  wireU32 n.raw
-  wireU32 attr.raw.toUInt32
-  wireStrTagged val
-
-/-- 0x0E `OP_REMOVE_ATTR` -/
-@[inline] def removeAttr (n : NodeId) (attr : StrId) : BaseIO Unit := do
-  wireReserve 1 2 0
-  wireOp 0x0E
-  wireU32 n.raw
-  wireU32 attr.raw.toUInt32
-
-/-- 0x0F `OP_SET_CLASS_STATIC` -/
-@[inline] def setClassStatic (n : NodeId) (cls : StrId) : BaseIO Unit := do
-  wireReserve 1 2 0
-  wireOp 0x0F
-  wireU32 n.raw
-  wireU32 cls.raw.toUInt32
-
-/-- 0x10 `OP_TOGGLE_CLASS` -/
-@[inline] def toggleClass (n : NodeId) (cls : StrId) (enabled : Bool) : BaseIO Unit := do
-  wireReserve 1 3 0
-  wireOp 0x10
-  wireU32 n.raw
-  wireU32 cls.raw.toUInt32
-  wireU32 (if enabled then 1 else 0)
-
-/-- 0x11 `OP_SET_STYLE_PROP` -/
-@[inline] def setStyleProp (n : NodeId) (prop : StrId) (val : @& String) : BaseIO Unit := do
-  wireReserve 1 4 0
-  wireOp 0x11
-  wireU32 n.raw
-  wireU32 prop.raw.toUInt32
-  wireStrTagged val
-
-/-- 0x12 `OP_SET_PROP_BOOL` -/
-@[inline] def setPropBool (n : NodeId) (prop : StrId) (val : Bool) : BaseIO Unit := do
-  wireReserve 1 3 0
-  wireOp 0x12
-  wireU32 n.raw
-  wireU32 prop.raw.toUInt32
-  wireU32 (if val then 1 else 0)
-
-/-- 0x13 `OP_SET_INPUT_VALUE` -/
-@[inline] def setInputValue (n : NodeId) (val : @& String) : BaseIO Unit := do
-  wireReserve 1 3 0
-  wireOp 0x13
-  wireU32 n.raw
-  wireStrTagged val
 
 /-- 0x14 `OP_INSERT_BEFORE` -/
 @[inline] def insertBefore (parent node anchor : NodeId) : BaseIO Unit := do
@@ -234,36 +130,6 @@ def MOUNT_LIST : UInt32 := 0x20000
   wireU32 parent.raw
   wireU32 freeBase.raw
   wireU32 freeCount
-
-/-- 0x18 `OP_SWAP_NODES` -/
-@[inline] def swapNodes (parent a b : NodeId) : BaseIO Unit := do
-  wireReserve 1 3 0
-  wireOp 0x18
-  wireU32 parent.raw
-  wireU32 a.raw
-  wireU32 b.raw
-
-/-- 0x0B `OP_SET_FMT` header: sets attribute (`target = 0`) or style property (`target = 1`)
-    `name` to the chunks of format string `fmt` (split on `\u0000`) interleaved with
-    `holes` values, each written next by `fmtNum` or `fmtStr`. -/
-@[inline] def setFmtHead (n : NodeId) (name : StrId) (target : UInt32) (fmt : StrId) (holes : UInt32) : BaseIO Unit := do
-  wireReserve 1 5 0
-  wireOp 0x0B
-  wireU32 n.raw
-  wireU32 name.raw.toUInt32
-  wireU32 target
-  wireU32 fmt.raw.toUInt32
-  wireU32 holes
-
-@[inline] def fmtNum (v : Float) : BaseIO Unit := do
-  wireReserve 0 1 1
-  wireU32 0
-  wireF64 v
-
-@[inline] def fmtStr (s : @& String) : BaseIO Unit := do
-  wireReserve 0 3 0
-  wireU32 1
-  wireStrTagged s
 
 /-- Drops the host's references to `count` handles and makes the block reusable. -/
 @[inline] def releaseNodes (base : NodeId) (count : UInt32) : BaseIO Unit := do

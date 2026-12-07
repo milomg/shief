@@ -1,15 +1,17 @@
 /-
   Shief.Compiler.ManifestEmit — component registry, linker and JS manifest emitter.
 
-  Every `shief_component` / `shief_app` records a `CompDesc` (its strings, templates and
+  Every `shief_component` / `shief_app` records a `CompDesc` (its bindings, templates and
   DOM walks, all numbered locally from 0) in `shiefCompExt`, which is saved in the
   module's `.olean`. When a `shief_app` is elaborated, `link` collects every component
-  type reachable from it, gives each a string and template base, and `emitManifestJS`
+  type reachable from it, gives each a patch and template base, and `emitManifestJS`
   writes one ES module with the relocated tables:
 
-  - `STRINGS[]`, `TEMPLATES[]`
+  - `TEMPLATES[]`
   - `MOUNT_BATCH[t](ctx, parent, anchor, count, flagsStride, firstBase, hBase)`: `OP_MOUNT`
-    for component `t`'s shell (one record per instance)
+    for component `t`'s shell (one record per instance: each binding's values)
+  - `PATCH[]`: one function per binding of every component, `PATCH[i](ctx, el)`, run by
+    `OP_PATCH`. The mount loop applies the same generated code to each fresh clone.
   - `EVENTS[]`: the `shief_event`s the app's views use. An element with a handler for event
     `i` carries `__h<i> = hBase + localTag`.
   - `CALLS`: every `host_fn` in scope, by hash: `{ call(ctx, rt), enc }`. `call` decodes the
@@ -27,14 +29,27 @@ namespace Shief.Compiler
 
 open Lean
 
+/-- A shell binding as JS sees it: where its values go, and how they are read. -/
+structure JsBinding where
+  /-- Its template: `0` for the shell, `k + 1` for fragment `k`. -/
+  tmpl       : Nat := 0
+  slotOffset : Nat
+  sink       : Sink
+  plan       : ValuePlan
+  /-- The shape of each value on the wire, in order. -/
+  shapes     : Array Shape
+  deriving Inhabited
+
 /-- JS-side data for one component type. -/
 structure JsFragment where
-  strings         : Array String
   /-- `shief_event` constants, in the order `WalkNode.events` indexes them. -/
   events          : Array Name
   shell           : CompiledTemplate
-  /-- The shell's mount record, in order. -/
-  record          : Array RecField := #[]
+  /-- Content for children's slots, each mounted (detached) by its own `OP_MOUNT`. -/
+  frags           : Array CompiledTemplate := #[]
+  /-- The bindings: each template's mount record (its bindings, in order), and the `PATCH`
+      functions. -/
+  bindings        : Array JsBinding := #[]
   deriving Inhabited
 
 structure CompDesc where
@@ -55,9 +70,9 @@ def findComp? (env : Environment) (currNs query : Name) : Option CompDesc :=
     currNs query
 
 structure Linked where
-  desc     : CompDesc
-  strBase  : Nat
-  tmplBase : Nat
+  desc      : CompDesc
+  patchBase : Nat
+  tmplBase  : Nat
 
 /-- Every component type reachable from `root` (root first), with its manifest bases. -/
 partial def link (env : Environment) (root : CompDesc) : Except String (Array Linked) := do
@@ -72,12 +87,12 @@ partial def link (env : Environment) (root : CompDesc) : Except String (Array Li
     return acc
   let order ← visit root #[]
   let mut out := #[]
-  let mut sb := 0
+  let mut pb := 0
   let mut tb := 0
   for d in order do
-    out := out.push { desc := d, strBase := sb, tmplBase := tb }
-    sb := sb + d.js.strings.size
-    tb := tb + 1
+    out := out.push { desc := d, patchBase := pb, tmplBase := tb }
+    pb := pb + d.js.bindings.size
+    tb := tb + 1 + d.js.frags.size
   return out
 
 private def jsString (s : String) : String :=
@@ -99,7 +114,7 @@ private def repeatStr (s : String) (n : Nat) : String :=
   String.join (List.replicate n s)
 
 /-- Minimal `firstChild`/`nextSibling` walk that stores handles and stamps event expandos
-    (`__h<event> = hBase + tag`; `ev` maps the component's event indices to `EVENTS`
+    (`__h<event> = hb + tag`; `ev` maps the component's event indices to `EVENTS`
     indices). -/
 private partial def emitWalk (indent : String) (ev : Array Nat) (w : WalkNode) : String := Id.run do
   let v := s!"n{w.nodeId}"
@@ -112,7 +127,7 @@ private partial def emitWalk (indent : String) (ev : Array Nat) (w : WalkNode) :
     out := out ++ s!"{indent}const n{ch.nodeId} = {step};\n" ++ emitWalk indent ev ch
     prev := some (s!"n{ch.nodeId}", ch.childPos)
   for (i, tag) in w.events do
-    out := out ++ s!"{indent}{v}.__h{ev[i]!} = hBase + {tag};\n"
+    out := out ++ s!"{indent}{v}.__h{ev[i]!} = hb + {tag};\n"
   if let some off := w.slotOffset then
     out := out ++ s!"{indent}nodes[base + {off}] = {v};\n"
   return out
@@ -123,86 +138,6 @@ private partial def walkVars (w : WalkNode) (acc : Array (Nat × String) := #[])
     | some off => acc.push (off, s!"n{w.nodeId}")
     | none => acc
   w.children.foldl (fun acc c => walkVars c acc) acc
-
-private def recRead : RecEnc → String
-  | .u32 => "u32[ap++]"
-  | .i32 => "(u32[ap++] | 0)"
-  | .f64 => "f64[fp++]"
-  | .str => "readTaggedStr(u32[ap++], u32[ap++])"
-  | .bool => "u32[ap++] !== 0"
-
-/-- JS applying a record field's values `xs` to element `v` (`S i` is local string `i`, whose
-    value is `str i`). The element is a fresh clone, so an empty class is not written. -/
-private def recApply (S : Nat → String) (str : Nat → String) (v : String) (xs : Array String) : RecOp → String
-  | .textNum _ => s!"{v}.data = \"\" + {xs[0]!};"
-  | .textStr => s!"{v}.data = {xs[0]!};"
-  | .textBool t f => s!"{v}.data = {xs[0]!} ? {S t} : {S f};"
-  | .propHidden p => s!"if (!{xs[0]!}) {v}[{S p}] = true;"
-  | .toggleClass c => s!"if ({xs[0]!}) {v}.classList.add({S c});"
-  | .classIf t f =>
-    if str f == "" then s!"if ({xs[0]!}) setClass({v}, {S t});"
-    else if str t == "" then s!"if (!{xs[0]!}) setClass({v}, {S f});"
-    else s!"setClass({v}, {xs[0]!} ? {S t} : {S f});"
-  | .attrStr a => s!"{v}.setAttribute({S a}, {xs[0]!});"
-  | .propValue => s!"{v}.value = {xs[0]!};"
-  | .propBool p => s!"{v}[{S p}] = {xs[0]!};"
-  | .style p => s!"if ({xs[0]!} !== \"\") {v}.style.setProperty({S p}, {xs[0]!});"
-  | .svgShow d n => s!"if (!{xs[0]!}) {v}.setAttribute({S d}, {S n});"
-  | .fmt name target fmtId holes => Id.run do
-    let mut e := "c[0]"
-    for h in holes, x in xs, i in [:holes.size] do
-      let hv := if h == .bool then s!"({x} ? \"true\" : \"false\")" else x
-      e := e ++ s!" + {hv} + c[{i + 1}]"
-    let set := if target == 0 then s!"{v}.setAttribute({S name}, s)" else s!"{v}.style.setProperty({S name}, s)"
-    return s!"\{ const c = fmtChunks({fmtId}); const s = {e}; {set}; }"
-
-/-- `MOUNT_BATCH[t]` for a component shell: `count` instances, one record each (after the
-    list slot when the `MOUNT_LIST` flag is set). -/
-private def emitMount (l : Linked) (ev : Array Nat) : String := Id.run do
-  let t := l.desc.js.shell
-  let sb := l.strBase
-  let S (i : Nat) : String := s!"STRINGS[{sb + i}]"
-  let vars := walkVars t.root
-  let root := s!"n{t.root.nodeId}"
-  let mut reads := ""
-  let mut applies := ""
-  let mut k := 0
-  for f in l.desc.js.record do
-    let mut xs := #[]
-    for e in f.op.encs do
-      reads := reads ++ s!"        const r{k} = {recRead e};\n"
-      xs := xs.push s!"r{k}"
-      k := k + 1
-    let v := ((vars.find? (·.1 == f.slotOffset)).map (·.2)).getD s!"nodes[base + {f.slotOffset}]"
-    -- format strings are relocated like every other string
-    let op := match f.op with
-      | .fmt n tg fid hs => RecOp.fmt n tg (sb + fid) hs
-      | o => o
-    applies := applies ++ s!"        {recApply S (fun i => l.desc.js.strings.getD i "") v xs op}\n"
-  return s!"  function mount_{l.tmplBase}(ctx, parent, anchor, count, flagsStride, firstBase, hBase) \{\n" ++
-    "    const { nodes, STRINGS, getTmpl, getChunkTmpl, readTaggedStr, u32, f64, setClass, fmtChunks } = ctx;\n" ++
-    "    const isList = (flagsStride & 0x20000) !== 0;\n" ++
-    "    const stride = flagsStride & 0xFFFF;\n" ++
-    "    let ap = ctx.ap, fp = ctx.fp;\n" ++
-    "    let base = firstBase, rem = count;\n" ++
-    "    while (rem > 0) {\n" ++
-    "      const chunkSize = rem >= 64 ? 64 : rem >= 16 ? 16 : rem >= 8 ? 8 : 1;\n" ++
-    s!"      const frag = chunkSize === 1 ? null : getChunkTmpl({l.tmplBase}, chunkSize).cloneNode(true);\n" ++
-    s!"      let {root} = frag === null ? getTmpl({l.tmplBase}).cloneNode(true) : frag.firstChild;\n" ++
-    s!"      const ins = frag === null ? {root} : frag;\n" ++
-    "      for (let j = 0; j < chunkSize; j++) {\n" ++
-    s!"        if (isList) {root}.__i = u32[ap++];\n" ++
-    reads ++
-    emitWalk "        " ev t.root ++
-    applies ++
-    "        base += stride;\n" ++
-    s!"        {root} = {root}.nextSibling;\n" ++
-    "      }\n" ++
-    "      if (anchor !== null) anchor.parentNode.insertBefore(ins, anchor); else parent.appendChild(ins);\n" ++
-    "      rem -= chunkSize;\n" ++
-    "    }\n" ++
-    "    ctx.ap = ap; ctx.fp = fp;\n" ++
-    "  }"
 
 /-! ### Value codecs
 
@@ -229,6 +164,7 @@ private def jsField (o k : String) : String := if isJsIdent k then s!"{o}.{k}" e
 private partial def encStmts (s : Shape) (v : String) (d : Nat) : String :=
   match s with
   | .u32 | .i32 => s!"w.u32({v});"
+  | .u64 => s!"\{ const b = BigInt({v}); w.u32(Number(BigInt.asUintN(32, b))); w.u32(Number(BigInt.asUintN(32, b >> 32n))); }"
   | .bool => s!"w.u32({v} ? 1 : 0);"
   | .f64 => s!"w.f64({v});"
   | .str => s!"w.str({v});"
@@ -257,6 +193,7 @@ private def encoder (s : Shape) : CodecM String := do
 private partial def decExpr : Shape → CodecM String
   | .u32 => pure "u32[ap++]"
   | .i32 => pure "(u32[ap++] | 0)"
+  | .u64 => pure "(BigInt(u32[ap++]) | (BigInt(u32[ap++]) << 32n))"
   | .bool => pure "(u32[ap++] !== 0)"
   | .f64 => pure "f64[fp++]"
   | .str => pure "readTaggedStr(u32[ap++], u32[ap++])"
@@ -269,6 +206,119 @@ private partial def decExpr : Shape → CodecM String
   | .struct fs => do
     let parts ← fs.mapM fun (k, t) => do return s!"{jsKey k}: {← decExpr t}"
     return "{ " ++ ", ".intercalate parts.toList ++ " }"
+
+/-! ### Bindings
+
+Each binding has one piece of generated JS, `applyJs`, that applies its values to its
+element. `fresh` (the mount loop) knows the element is a new clone of the template, so it
+skips writing what is already there (an empty class, an absent attribute). -/
+
+private def jsOpt : Option String → String
+  | some s => jsString s
+  | none => "undefined"
+
+/-- The JS value of a binding from its decoded values `xs`. -/
+private def jsValue (plan : ValuePlan) (xs : Array String) : String :=
+  match plan with
+  | .val => xs[0]!
+  | .pick t f => s!"({xs[0]!} ? {jsOpt t} : {jsOpt f})"
+  | .fmt chunks => Id.run do
+    let mut e := jsString chunks[0]!
+    for x in xs, i in [:xs.size] do
+      e := e ++ s!" + {x} + {jsString (chunks[i + 1]?.getD "")}"
+    return e
+
+/-- Whether the value can be absent (`undefined`). -/
+private def jsAbsent (plan : ValuePlan) (shapes : Array Shape) : Bool :=
+  match plan with
+  | .val => match shapes[0]? with
+    | some (Shape.opt _) => true
+    | _ => false
+  | .pick t f => t.isNone || f.isNone
+  | .fmt _ => false
+
+/-- Statements applying value `v` (an expression) to element `el`. -/
+private def applyJs (sink : Sink) (v el : String) (absent fresh : Bool) : String :=
+  match sink with
+  | .text => if absent then s!"{el}.data = {v} ?? \"\";" else s!"{el}.data = {v};"
+  | .attr n =>
+    if !absent then s!"{el}.setAttribute({jsString n}, {v});"
+    else if fresh then s!"\{ const v = {v}; if (v !== undefined) {el}.setAttribute({jsString n}, v); }"
+    else s!"\{ const v = {v}; if (v === undefined) {el}.removeAttribute({jsString n}); else {el}.setAttribute({jsString n}, v); }"
+  | .className =>
+    if fresh then s!"\{ const v = {v}; if (v) {el}.className = v; }"
+    else if absent then s!"{el}.className = {v} ?? \"\";" else s!"{el}.className = {v};"
+  | .prop n =>
+    let f := jsField el n
+    if fresh then (if absent then s!"\{ const v = {v}; if (v !== undefined) {f} = v; }" else s!"{f} = {v};")
+    else s!"\{ const v = {v}; if ({f} !== v) {f} = v; }"
+  | .style n =>
+    if fresh then s!"\{ const v = {v}; if (v !== undefined && v !== \"\") {el}.style.setProperty({jsString n}, v); }"
+    else s!"\{ const v = {v}; if (v === undefined || v === \"\") {el}.style.removeProperty({jsString n}); else {el}.style.setProperty({jsString n}, v); }"
+  | .classToggle c =>
+    if fresh then s!"if ({v}) {el}.classList.add({jsString c});"
+    else s!"{el}.classList.toggle({jsString c}, !!({v}));"
+  | .slot => s!"\{ const f = nodes[{v}]; if (f != null) {el}.parentNode.insertBefore(f, {el}); }"
+
+/-- Reads a binding's values from the op stream into `x0 …` and applies them. -/
+private def bindingJs (b : JsBinding) (el pfx : String) (fresh : Bool) : String × String := Id.run do
+  let mut reads := ""
+  let mut xs := #[]
+  for sh in b.shapes, i in [:b.shapes.size] do
+    let x := s!"{pfx}{i}"
+    reads := reads ++ s!"const {x} = {((decExpr sh).run' {} : String)}; "
+    xs := xs.push x
+  return (reads, applyJs b.sink (jsValue b.plan xs) el (jsAbsent b.plan b.shapes) fresh)
+
+/-- `PATCH[i]`: an update of one binding. -/
+private def emitPatch (b : JsBinding) : String :=
+  let (reads, apply) := bindingJs b "el" "x" false
+  s!"  function (ctx, el) \{ const \{ u32, f64, nodes, readTaggedStr } = ctx; let ap = ctx.ap, fp = ctx.fp; {reads}ctx.ap = ap; ctx.fp = fp; {apply} }"
+
+/-- `MOUNT_BATCH[id]` for template `idx` of a component (`0`: its shell, `k + 1`: fragment
+    `k`): `count` instances, one record each (after the list slot when the `MOUNT_LIST` flag
+    is set). A list instance's handler tags are relative to it (`hb = 0`); its root carries
+    its slot (`__i`) and the list's tag in its owner's tag space (`__l = hBase`). A fragment
+    is mounted detached (no parent or anchor); its root's route continues at the child's
+    placeholder (`__up`). -/
+private def emitMount (l : Linked) (ev : Array Nat) (idx : Nat) (t : CompiledTemplate) : String := Id.run do
+  let id := l.tmplBase + idx
+  let vars := walkVars t.root
+  let root := s!"n{t.root.nodeId}"
+  let mut body := ""
+  for b in l.desc.js.bindings, k in [:l.desc.js.bindings.size] do
+    if b.tmpl != idx then continue
+    let v := ((vars.find? (·.1 == b.slotOffset)).map (·.2)).getD s!"nodes[base + {b.slotOffset}]"
+    let (reads, apply) := bindingJs b v s!"r{k}_" true
+    body := body ++ s!"        {reads}{apply}\n"
+  let up := match t.up? with
+    | some u => s!"        {root}.__up = nodes[base + {u}];\n"
+    | none => ""
+  return s!"  function mount_{id}(ctx, parent, anchor, count, flagsStride, firstBase, hBase) \{\n" ++
+    "    const { nodes, getTmpl, getChunkTmpl, readTaggedStr, u32, f64 } = ctx;\n" ++
+    "    const isList = (flagsStride & 0x20000) !== 0;\n" ++
+    "    const hb = isList ? 0 : hBase;\n" ++
+    "    const stride = flagsStride & 0xFFFF;\n" ++
+    "    let ap = ctx.ap, fp = ctx.fp;\n" ++
+    "    let base = firstBase, rem = count;\n" ++
+    "    while (rem > 0) {\n" ++
+    "      const chunkSize = rem >= 64 ? 64 : rem >= 16 ? 16 : rem >= 8 ? 8 : 1;\n" ++
+    s!"      const frag = chunkSize === 1 ? null : getChunkTmpl({id}, chunkSize).cloneNode(true);\n" ++
+    s!"      let {root} = frag === null ? getTmpl({id}).cloneNode(true) : frag.firstChild;\n" ++
+    s!"      const ins = frag === null ? {root} : frag;\n" ++
+    "      for (let j = 0; j < chunkSize; j++) {\n" ++
+    s!"        if (isList) \{ {root}.__i = u32[ap++]; {root}.__l = hBase; }\n" ++
+    emitWalk "        " ev t.root ++
+    up ++
+    body ++
+    "        base += stride;\n" ++
+    s!"        {root} = {root}.nextSibling;\n" ++
+    "      }\n" ++
+    "      if (anchor !== null) anchor.parentNode.insertBefore(ins, anchor); else if (parent != null) parent.appendChild(ins);\n" ++
+    "      rem -= chunkSize;\n" ++
+    "    }\n" ++
+    "    ctx.ap = ap; ctx.fp = fp;\n" ++
+    "  }"
 
 /-! ### Linking events, host functions and JS modules -/
 
@@ -339,7 +389,7 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
       String.join decls ++ "ctx.ap = ap; ctx.fp = fp; " ++
       s!"return {modVar f.js}.{f.jsName}({callArgs}); }, enc: {enc} }], // {f.fullName}")
   -- Templates
-  let mut strings : Array String := #[]
+  let mut patches : Array String := #[]
   let mut tmpls : Array String := #[]
   let mut batch : Array String := #[]
   let mut svgIds : Array String := #[]
@@ -348,18 +398,19 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
   for l in linked do
     let js := l.desc.js
     let ev := js.events.map fun e => (host.events.findIdx? (·.fullName == e)).getD 0
-    strings := strings ++ js.strings.map jsString
-    if js.shell.svg then svgIds := svgIds.push (toString l.tmplBase)
-    tmpls := tmpls.push s!"  {tmplHtml js.shell}"
-    batch := batch.push (emitMount l ev)
+    patches := patches ++ js.bindings.map emitPatch
+    for t in #[js.shell] ++ js.frags, idx in [:1 + js.frags.size] do
+      if t.svg then svgIds := svgIds.push (toString (l.tmplBase + idx))
+      tmpls := tmpls.push s!"  {tmplHtml t}"
+      batch := batch.push (emitMount l ev idx t)
   let comps := linked.map (·.desc.sig.fullName.toString) |>.toList
   let imports := mods.toList.zipIdx.map fun (m, i) =>
     s!"import * as m{i} from {jsString (relSpecifier manifestDir m)};\n"
-  return s!"// Generated by the Shief compiler (ABI v2) — DO NOT EDIT\n" ++
+  return s!"// Generated by the Shief compiler (ABI v3) — DO NOT EDIT\n" ++
     s!"// Components: {", ".intercalate comps}\n\n" ++
     String.join imports ++ (if imports.isEmpty then "" else "\n") ++
     String.join (codecs.encs.toList.map (·.2 ++ "\n")) ++ (if codecs.encs.isEmpty then "" else "\n") ++
-    s!"export const STRINGS = [{", ".intercalate strings.toList}];\n\n" ++
+    s!"export const PATCH = [\n{",\n".intercalate patches.toList}{if patches.isEmpty then "" else ",\n"}];\n\n" ++
     s!"export const EVENTS = [\n{",\n".intercalate evRows.toList}{if evRows.isEmpty then "" else ",\n"}];\n\n" ++
     s!"export const CALLS = new Map([\n{"\n".intercalate callRows.toList}\n]);\n\n" ++
     s!"export const TEMPLATES = [\n{",\n".intercalate tmpls.toList},\n];\n\n" ++

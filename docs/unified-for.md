@@ -2,6 +2,9 @@
 
 Status: implemented, 2026-12-06 (see [Outcome](#outcome))
 
+The table API and selection described here were later replaced by library code (`Table`,
+`move`, `setAll`, keyed selectors over a `SlotId` signal). See [one-abstraction.md](one-abstraction.md).
+
 ## The problem
 
 `<For>` has two implementations, chosen by what its body is:

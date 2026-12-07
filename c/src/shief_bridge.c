@@ -156,17 +156,28 @@ LEAN_EXPORT lean_obj_res shief_nodes_release(uint32_t base, uint32_t count) {
 /* Dispatch input, written by the host right before `shief_dispatch_event`:
  *   - the payload, encoded by the manifest's generated encoder into the ingress buffer and
  *     read back with a cursor (`shief_in_*`; layout in `Shief/Runtime/Host.lean`);
- *   - the route: list slots of the `<For>` component instances enclosing the dispatching
- *     element, outermost first ([0] count, [1 ..] slots). */
-#define ROUTE_MAX 64u
-static uint32_t g_route[1u + ROUTE_MAX];
+ *   - the route: the `<For>` component instances enclosing the dispatching element,
+ *     outermost first, as pairs (the list's tag in its owner's tag space, the slot):
+ *     [0] pair count, [1 + 2k] tag, [2 + 2k] slot.
+ * Handler tags are relative to the innermost list instance (or the root), so the tag an
+ * instance sees at its level is the next pair's list tag, or the handler tag once the
+ * route is used up (`shief_level_tag`). */
+#define ROUTE_MAX 128u
+static uint32_t g_route[1u + 2u * ROUTE_MAX];
 static uint32_t g_route_cursor = 0;
+static uint32_t g_handler_tag = 0;
 static uint32_t g_in_pos = 0;
 
 LEAN_EXPORT uint32_t shief_route_next(void) {
     uint32_t c = g_route_cursor;
-    if (c < g_route[0] && c < ROUTE_MAX) { g_route_cursor = c + 1u; return g_route[1u + c]; }
+    if (c < g_route[0] && c < ROUTE_MAX) { g_route_cursor = c + 1u; return g_route[2u + 2u * c]; }
     return 0xFFFFFFFFu;
+}
+
+LEAN_EXPORT uint32_t shief_level_tag(void) {
+    uint32_t c = g_route_cursor;
+    if (c < g_route[0] && c < ROUTE_MAX) return g_route[1u + 2u * c];
+    return g_handler_tag;
 }
 
 __attribute__((export_name("shief_route_ptr")))
@@ -304,6 +315,7 @@ void shief_init(uint32_t rootNodeId) {
 __attribute__((export_name("shief_dispatch_event")))
 void shief_dispatch_event(uint32_t tag) {
     g_route_cursor = 0;
+    g_handler_tag = tag;
     g_in_pos = 0;
     lean_dec(shief_lean_dispatch_event(tag));
 }

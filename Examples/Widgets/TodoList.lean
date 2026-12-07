@@ -32,7 +32,7 @@ shief_component TodoList where
     items.set_done slot checked
 
   action remove (slot : SlotId) := do
-    items.removeSlot slot
+    items.remove slot
     size.modify (· - 1)
     sizeChanged.emit (← size.get)
 

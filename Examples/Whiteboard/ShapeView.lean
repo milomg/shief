@@ -22,9 +22,8 @@ shief_component ShapeView where
   view {
     <g class="shape" class:selected={selected} transform={s!"translate({x} {y})"}>
       <path class="body" d={d} stroke={stroke} fill={fill} />
-      <Show when={selected}>
-        <rect class="sel" x={ox - 4} y={oy - 4} width={w + 8} height={h + 8} />
-      </Show>
+      <rect class="sel" x={ox - 4} y={oy - 4} width={w + 8} height={h + 8}
+        display={if selected then none else some "none"} />
     </g>
   }
 

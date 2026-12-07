@@ -33,7 +33,7 @@ open Lean Elab Command Term Meta
 
 /-- How a `HostRepr` type looks on the wire. -/
 inductive Shape where
-  | u32 | i32 | f64 | bool | str | unit
+  | u32 | i32 | u64 | f64 | bool | str | unit
   /-- An element handle: an `Element` in JS. Lean → JS only. -/
   | node
   | opt (s : Shape)
@@ -42,6 +42,17 @@ inductive Shape where
   | cb (s : Shape)
   | struct (fields : Array (String × Shape))
   deriving Inhabited, BEq, Repr
+
+/-- The `u32` and `f64` words a value takes on the wire (an `Option` counted as present, an
+    `Array` as empty): an estimate for reserving space. -/
+partial def Shape.words : Shape → Nat × Nat
+  | .u32 | .i32 | .bool | .node => (1, 0)
+  | .u64 | .str | .cb _ => (2, 0)
+  | .f64 => (0, 1)
+  | .unit => (0, 0)
+  | .opt s => let (a, b) := s.words; (a + 1, b)
+  | .arr _ => (1, 0)
+  | .struct fs => fs.foldl (fun (a, b) (_, f) => let (x, y) := f.words; (a + x, b + y)) (0, 0)
 
 /-- Whether JS can send this value to Lean (no elements or callbacks inside). -/
 partial def Shape.fromJs : Shape → Bool
@@ -60,6 +71,7 @@ partial def shapeOf (ty : Expr) : MetaM Shape := do
   match n, args with
   | ``UInt32, _ => return .u32
   | ``Int32, _ => return .i32
+  | ``UInt64, _ => return .u64
   | ``Float, _ => return .f64
   | ``Bool, _ => return .bool
   | ``String, _ => return .str

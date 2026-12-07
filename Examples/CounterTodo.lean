@@ -49,7 +49,12 @@ shief_app CounterTodoApp manifest:="dist/todo-manifest.js" where
     todos.set_completed slot checked
 
   action deleteTodo (slot : SlotId) := do
-    todos.removeSlot slot
+    todos.remove slot
+
+  -- Open todos first: the rows are reconciled by `id`, so only moved items touch the DOM
+  action sortTodos := do
+    let rows ← todos.toArray
+    todos.setAll (rows.filter (!·.completed) ++ rows.filter (·.completed)) (·.id)
 
   view {
     <div class="app">
@@ -78,6 +83,7 @@ shief_app CounterTodoApp manifest:="dist/todo-manifest.js" where
         <div class="todo-form">
           <input id="todo-input" type="text" placeholder="Add a todo..." prop:value={draft} on:input={onDraftInput} />
           <button id="add-todo" type="button" on:click={addTodo}>"Add"</button>
+          <button id="sort-todos" type="button" on:click={sortTodos}>"Open first"</button>
         </div>
         <ul id="todo-list">
           <For each={todos} as=(item, slot)>

@@ -1,7 +1,7 @@
 /-
   Shief.Compiler.Context — `shief_context`: values a component provides to its whole subtree.
 
-    shief_context zoom : Float := 1.0
+    shief_context zoom : Float := 1.0     -- any type with `BEq` and `Inhabited`
 
   A component reads it with the clause `context zoom` (then `zoom` is a reactive name, and
   `zoom.get` / `zoom.set v` work in actions) and an ancestor supplies it with
@@ -34,20 +34,21 @@ initialize shiefCtxExt : SimplePersistentEnvExtension CtxDecl (Array CtxDecl) �
 def findCtx? (env : Environment) (currNs query : Name) : Option CtxDecl :=
   resolveIn (shiefCtxExt.getState env) (·.ref.fullName) (·.shortName) currNs query
 
-/-- A context's id: a hash of its full name. -/
-def ctxIdOf (n : Name) : Nat := (n.hash.toUInt32 ||| 0x80000000).toNat
+/-- A context's id: its full name, as one identifier-safe string (unique, unlike a hash). -/
+def ctxIdOf (n : Name) : String := "✝".intercalate (n.components.map (·.toString (escape := false)))
 
-syntax (name := shiefContextCmd) "shief_context " ident " : " ident " := " term : command
+syntax (name := shiefContextCmd) "shief_context " ident " : " term " := " term : command
 
 @[command_elab shiefContextCmd]
 def elabShiefContext : CommandElab := fun stx => do
-  let `(command| shief_context $x:ident : $ty:ident := $e) := stx | throwUnsupportedSyntax
-  let kind ← ValKind.parse ty (← resolveGlobalConstNoOverload ty)
+  let `(command| shief_context $x:ident : $ty := $e) := stx | throwUnsupportedSyntax
   let fullName := (← getCurrNamespace) ++ x.getId
+  let tyId := mkIdent (x.getId ++ `shiefType)
   let defId := mkIdent (x.getId ++ `shiefDefault)
-  elabCommand (← `(command| def $defId:ident : $ty := $e))
+  elabCommand (← `(command| abbrev $tyId:ident : Type := $ty))
+  elabCommand (← `(command| def $defId:ident : $tyId := $e))
   modifyEnv (shiefCtxExt.addEntry · {
-    ref := { fullName, kind, id := ctxIdOf fullName }
+    ref := { fullName, ty := fullName ++ `shiefType, id := ctxIdOf fullName }
     shortName := x.getId
     default := fullName ++ `shiefDefault })
 

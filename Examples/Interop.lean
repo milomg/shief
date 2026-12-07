@@ -55,7 +55,7 @@ shief_app Interop manifest:="dist/interop-manifest.js" where
     width.set s.w
 
   action removeFirst := do
-    if (← timers.size) > 0 then timers.removeSlot (← timers.slotAt 0)
+    if (← timers.size) > 0 then timers.remove (← timers.slotAt 0)
 
   action onTick := total.modify (· + 1)
   action focused := focuses.modify (· + 1)

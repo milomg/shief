@@ -64,43 +64,51 @@ structure RngSeed where
 shief_app BenchmarkApp manifest:="dist/bench-manifest.js" where
   signal nextId : UInt32 := 1
   signal rng    : UInt32 := 0x1234_5678
+  signal selected : SlotId := SlotId.none
   table  rows   : BenchRow
 
   action run1k := do
     let nid ← nextId.get
     let r ← rng.get
-    let s' ← rows.replaceAllSeed 1000 ⟨nid, r⟩ mkBenchRow
+    rows.clear
+    let s' ← rows.append 1000 ⟨nid, r⟩ mkBenchRow
     nextId.set s'.nextId
     rng.set s'.rng
 
   action run10k := do
     let nid ← nextId.get
     let r ← rng.get
-    let s' ← rows.replaceAllSeed 10000 ⟨nid, r⟩ mkBenchRow
+    rows.clear
+    let s' ← rows.append 10000 ⟨nid, r⟩ mkBenchRow
     nextId.set s'.nextId
     rng.set s'.rng
 
   action add1k := do
     let nid ← nextId.get
     let r ← rng.get
-    let s' ← rows.appendBatchSeed 1000 ⟨nid, r⟩ mkBenchRow
+    let s' ← rows.append 1000 ⟨nid, r⟩ mkBenchRow
     nextId.set s'.nextId
     rng.set s'.rng
 
   action updateEvery10th := do
-    rows.updateEvery_label 10 (· ++ " !!!")
+    for p in [0:(← rows.size).toNat:10] do
+      rows.modify_label (← rows.slotAt p.toUInt32) (· ++ " !!!")
 
   action clearRows := do
     rows.clear
 
   action swapRows := do
-    rows.swapVisual 1 998
+    if (← rows.size) > 998 then
+      let a ← rows.slotAt 1
+      let b ← rows.slotAt 998
+      rows.move b 1
+      rows.move a 998
 
   action selectRow (slot : SlotId) := do
-    rows.selectSlot slot
+    selected.set slot
 
   action removeRow (slot : SlotId) := do
-    rows.removeSlot slot
+    rows.remove slot
 
   view {
     <div class="container">
@@ -136,7 +144,7 @@ shief_app BenchmarkApp manifest:="dist/bench-manifest.js" where
       <table class="table table-hover table-striped test-data">
         <tbody id="tbody">
           <For each={rows} as=(row, slot)>
-            <tr class={if rows.isSelected slot then "danger" else ""}>
+            <tr class={if slot == selected then "danger" else ""}>
               <td class="col-md-1">{row.id}</td>
               <td class="col-md-4"><a on:click={selectRow slot}>{row.label}</a></td>
               <td class="col-md-1"><a on:click={removeRow slot}><span class="glyphicon glyphicon-remove" aria-hidden="true"></span></a></td>

@@ -18,53 +18,11 @@ namespace Shief.Compiler
 
 open Lean Elab Command Meta
 
-/-- Scalar kinds allowed for signals, memos, props, event payloads and row fields. -/
-inductive ValKind where
-  | u32 | i32 | u64 | bool | f64 | str
-  deriving BEq, Repr, Inhabited
-
-def ValKind.ofName? : Name → Option ValKind
-  | ``UInt32 => some .u32
-  | ``Int32  => some .i32
-  | ``UInt64 => some .u64
-  | ``Bool   => some .bool
-  | ``Float  => some .f64
-  | ``String => some .str
-  | _ => none
-
-def ValKind.parse (stx : Syntax) (tyName : Name) : CommandElabM ValKind := do
-  let some k := ValKind.ofName? tyName
-    | throwErrorAt stx s!"Shief: unsupported type '{tyName}' (expected UInt32, Int32, UInt64, Bool, Float, or String)"
-  return k
-
-def ValKind.fromExprType? (e : Expr) : Option ValKind :=
-  match e.getAppFn with
-  | .const nm _ => ValKind.ofName? nm
-  | _ => none
-
-def ValKind.typeName : ValKind → Name
-  | .u32 => ``UInt32 | .i32 => ``Int32 | .u64 => ``UInt64
-  | .bool => ``Bool | .f64 => ``Float | .str => ``String
-
-def ValKind.typeSyntax (k : ValKind) : Term := mkIdent k.typeName
-def ValKind.typeExpr (k : ValKind) : Expr := mkConst k.typeName
-
-/-- Column type in `<Row>.Columns`. -/
-def ValKind.colTypeSyntax : ValKind → CommandElabM Term
-  | .u32 | .bool | .i32 => `(Shief.Runtime.UInt32Array)
-  | .u64  => `(Shief.Runtime.UInt64Array)
-  | .f64  => `(FloatArray)
-  | .str  => `(Array String)
-
-/-- `u32` words a row field occupies in a `MOUNT_LIST_BATCH` record (floats travel separately). -/
-def ValKind.u32Words : ValKind → Nat
-  | .u32 | .i32 | .bool => 1
-  | .u64 | .str => 2
-  | .f64 => 0
-
+/-- A row field. Its type is any type with `BEq` and `Inhabited`; `ty` names a constant
+    that unfolds to it (`Row.f.shiefType`). -/
 structure StoreField where
   name : Name
-  kind : ValKind
+  ty   : Name
   deriving BEq, Repr, Inhabited
 
 def StoreField.colName (f : StoreField) : Name :=
@@ -101,7 +59,7 @@ def findStoreSchema? (env : Environment) (currNs query : Name) : Option StoreSch
   resolveIn (shiefStoreExt.getState env) (·.fullName) (·.shortName) currNs query
 
 declare_syntax_cat shiefStoreField
-syntax ident " : " ident : shiefStoreField
+syntax withPosition(ident " : " colGt term) : shiefStoreField
 
 syntax (name := shiefStoreDeclCmd)
   withPosition("shief_store " ident " where" (colGt shiefStoreField)+) : command
@@ -113,61 +71,49 @@ def elabShiefStoreDecl : CommandElab := fun stx => do
   let shortName := storeIdent.getId
   let fullName := (← getCurrNamespace) ++ shortName
 
-  let mut fields : Array StoreField := #[]
+  let mut fields : Array (Ident × Term) := #[]
   for fs in fieldStxs do
-    let `(shiefStoreField| $fIdent:ident : $tyIdent:ident) := fs
+    let `(shiefStoreField| $fIdent:ident : $ty) := fs
       | throwErrorAt fs "Shief: invalid shief_store field declaration"
-    if fields.any (·.name == fIdent.getId) then
+    if fields.any (·.1.getId == fIdent.getId) then
       throwErrorAt fIdent s!"Shief: duplicate field '{fIdent.getId}' in shief_store '{shortName}'"
-    let kind ← ValKind.parse tyIdent (← resolveGlobalConstNoOverload tyIdent)
-    if kind == .i32 then
-      throwErrorAt tyIdent "Shief: Int32 row fields are not supported yet"
-    fields := fields.push { name := fIdent.getId, kind }
+    fields := fields.push (fIdent, ty)
 
-  let rowFields ← fields.mapM fun f =>
-    `(Parser.Command.structSimpleBinder| $(mkIdent f.name):ident : $(f.kind.typeSyntax))
+  let rowFields ← fields.mapM fun (f, ty) =>
+    `(Parser.Command.structSimpleBinder| $f:ident : $ty)
   elabCommand (← `(command|
     structure $storeIdent:ident where
       $[$rowFields]*
-    deriving Inhabited))
+    deriving Inhabited, BEq))
+  for (f, ty) in fields do
+    elabCommand (← `(command| abbrev $(mkIdent (shortName ++ f.getId ++ `shiefType)):ident : Type := $ty))
 
-  let colFields ← fields.mapM fun f => do
-    `(Parser.Command.structSimpleBinder| $(mkIdent f.colName):ident : $(← f.kind.colTypeSyntax) := default)
+  let colName (f : Ident) : Name := Name.mkSimple ("col_" ++ f.getId.toString)
+  let colFields ← fields.mapM fun (f, ty) => do
+    `(Parser.Command.structSimpleBinder| $(mkIdent (colName f)):ident : Shief.Collection.Columnar.Col $ty := default)
   let colsIdent := mkIdent (shortName ++ `Columns)
   elabCommand (← `(command|
     structure $colsIdent:ident where
       $[$colFields]*
     deriving Inhabited))
 
-  -- empty / push / clear, each destructuring the columns so every array stays exclusive
+  -- Each destructures the columns, so every array stays exclusive
   let capId := mkIdent `cap
-  let colVars : Array Term := fields.map (mkIdent ·.colName)
-  let rowVars : Array Term := fields.map fun f => mkIdent (Name.mkSimple ("r_" ++ f.name.toString))
-  let mut emptyVals : Array Term := #[]
-  let mut pushVals : Array Term := #[]
-  let mut clearVals : Array Term := #[]
-  for f in fields, c in colVars, r in rowVars do
-    match f.kind with
-    | .u32 | .i32 =>
-      emptyVals := emptyVals.push (← `(Shief.Runtime.UInt32Array.mkEmpty $capId))
-      pushVals := pushVals.push (← `(Shief.Runtime.UInt32Array.push $c $r))
-      clearVals := clearVals.push (← `(Shief.Runtime.UInt32Array.clear $c))
-    | .bool =>
-      emptyVals := emptyVals.push (← `(Shief.Runtime.UInt32Array.mkEmpty $capId))
-      pushVals := pushVals.push (← `(Shief.Runtime.UInt32Array.push $c (if $r then 1 else 0)))
-      clearVals := clearVals.push (← `(Shief.Runtime.UInt32Array.clear $c))
-    | .u64 =>
-      emptyVals := emptyVals.push (← `(Shief.Runtime.UInt64Array.mkEmpty $capId))
-      pushVals := pushVals.push (← `(Shief.Runtime.UInt64Array.push $c $r))
-      clearVals := clearVals.push (← `(Shief.Runtime.UInt64Array.clear $c))
-    | .f64 =>
-      emptyVals := emptyVals.push (← `(FloatArray.emptyWithCapacity ($capId).toNat))
-      pushVals := pushVals.push (← `(FloatArray.push $c $r))
-      clearVals := clearVals.push (← `(FloatArray.empty))
-    | .str =>
-      emptyVals := emptyVals.push (← `(Array.mkEmpty ($capId).toNat))
-      pushVals := pushVals.push (← `(Array.push $c $r))
-      clearVals := clearVals.push (← `(Shief.Collection.clearArray $c))
+  let iId := mkIdent `i
+  let colVars : Array Ident := fields.map (mkIdent <| colName ·.1)
+  let rowVars : Array Ident := fields.map fun (f, _) => mkIdent (Name.mkSimple ("r_" ++ f.getId.toString))
+  let tys := fields.map (·.2)
+  let emptyVals ← tys.mapM fun ty => `((Shief.Collection.Columnar.empty $capId : Shief.Collection.Columnar.Col $ty))
+  let pushVals ← (colVars.zip rowVars).mapM fun (c, r) => `(Shief.Collection.Columnar.push $c $r)
+  let clearVals ← colVars.mapM fun c => `(Shief.Collection.Columnar.clear $c)
+  let getVals ← (colVars.zip tys).mapM fun (c, ty) => `((Shief.Collection.Columnar.get (α := $ty) c.$c:ident $iId))
+  -- writeRow: each field compared with the stored value; bit k set when field k changed
+  let mut writeBody ← `((⟨$[$colVars],*⟩, bits))
+  for c in colVars.reverse, r in rowVars.reverse, k in (List.range fields.size).reverse do
+    writeBody ← `(let (($c), bits) :=
+        if Shief.Collection.Columnar.get $c $iId == $r then ($c, bits)
+        else (Shief.Collection.Columnar.set $c $iId $r, bits ||| $(Syntax.mkNumLit (toString (1 <<< k))))
+      $writeBody)
   let ns := shortName ++ `Columns
   elabCommand (← `(command|
     @[inline] def $(mkIdent (ns ++ `empty)):ident ($capId : UInt32) : $colsIdent := ⟨$[$emptyVals],*⟩))
@@ -181,9 +127,21 @@ def elabShiefStoreDecl : CommandElab := fun stx => do
       let ⟨$[$colVars],*⟩ := c
       ⟨$[$clearVals],*⟩))
   elabCommand (← `(command|
+    @[inline] def $(mkIdent (ns ++ `getRow)):ident (c : @& $colsIdent) ($iId : UInt32) : $storeIdent :=
+      ⟨$[$getVals],*⟩))
+  elabCommand (← `(command|
+    @[inline] def $(mkIdent (ns ++ `writeRow)):ident (c : $colsIdent) ($iId : UInt32) (r : $storeIdent) : $colsIdent × UInt32 :=
+      let ⟨$[$colVars],*⟩ := c
+      let ⟨$[$rowVars],*⟩ := r
+      let bits : UInt32 := 0
+      $writeBody))
+  elabCommand (← `(command|
     instance : Shief.Collection.RowStore $colsIdent $storeIdent :=
-      ⟨$(mkIdent (ns ++ `empty)), $(mkIdent (ns ++ `push)), $(mkIdent (ns ++ `clear))⟩))
+      ⟨$(mkIdent (ns ++ `empty)), $(mkIdent (ns ++ `push)), $(mkIdent (ns ++ `clear)),
+       $(mkIdent (ns ++ `getRow)), $(mkIdent (ns ++ `writeRow))⟩))
 
-  modifyEnv (shiefStoreExt.addEntry · { fullName, shortName, fields })
+  modifyEnv (shiefStoreExt.addEntry · {
+    fullName, shortName
+    fields := fields.map fun (f, _) => { name := f.getId, ty := fullName ++ f.getId ++ `shiefType } })
 
 end Shief.Compiler

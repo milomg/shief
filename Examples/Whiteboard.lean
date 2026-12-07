@@ -110,13 +110,13 @@ shief_app Whiteboard manifest:="dist/whiteboard-manifest.js" where
 
   action deleteSelected := do
     let ss ← sel.get
-    for s in ss do shapes.removeSlot s
+    for s in ss do shapes.remove s
     count.modify (· - ss.size.toUInt32)
     sel.set #[]
     selCount.set 0
 
   action bringToFront := do
-    for s in (← sel.get) do shapes.moveToEnd s
+    for s in (← sel.get) do shapes.move s (← shapes.size)
 
   action clearAll := do
     shapes.clear
@@ -126,7 +126,7 @@ shief_app Whiteboard manifest:="dist/whiteboard-manifest.js" where
 
   action addMany (n : UInt32) := do
     let s0 ← seed.get
-    let _ ← shapes.appendBatch n (randomShape s0)
+    shapes.appendN n (randomShape s0)
     seed.set (nextRand (s0 + n))
     count.modify (· + n)
 
@@ -270,7 +270,7 @@ shief_app Whiteboard manifest:="dist/whiteboard-manifest.js" where
     else if m == Mode.create || m == Mode.draw then
       let s ← active.get
       if (← shapes.get_w s) < 2 && (← shapes.get_h s) < 2 && m == Mode.create then
-        shapes.removeSlot s
+        shapes.remove s
         count.modify (· - 1)
       else if m == Mode.create then
         selectShape s

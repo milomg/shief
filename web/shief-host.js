@@ -50,7 +50,7 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
 
 async function mountModule(wasmSource, rootEl, manifest, options) {
   const doc = options.document ?? globalThis.document;
-  const { TEMPLATES, STRINGS, MOUNT_BATCH, EVENTS, CALLS } = manifest;
+  const { TEMPLATES, MOUNT_BATCH, PATCH, EVENTS, CALLS } = manifest;
   const svgTemplates = new Set(manifest.SVG_TEMPLATES ?? []);
   const raf = options.requestAnimationFrame ??
     (typeof requestAnimationFrame === "function" ? requestAnimationFrame : null);
@@ -153,26 +153,34 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
     },
   };
 
-  // List slots of the enclosing <For> component instances, outermost first: how a dispatch
-  // finds the instance it belongs to
+  // The next node up an instance path: slot content (a fragment) sits inside the child that
+  // shows it, but belongs to the parent, so its route continues at the child's placeholder
+  const up = (cur) => {
+    const u = cur.__up;
+    return u !== undefined ? u : cur.parentNode;
+  };
+
+  // The enclosing <For> component instances, outermost first, as pairs (the list's tag in
+  // its owner's tag space `__l`, the slot `__i`): how a dispatch finds the instance it
+  // belongs to. Handler tags inside an instance are relative to it.
   const instancePath = (el) => {
     let path = EMPTY_PATH;
-    for (let cur = el; cur !== null && cur !== rootEl; cur = cur.parentNode) {
+    for (let cur = el; cur != null && cur !== rootEl; cur = up(cur)) {
       const i = cur.__i;
       if (i !== undefined) {
         if (path === EMPTY_PATH) path = [];
-        path.push(i);
+        path.push(i, cur.__l);
       }
     }
-    if (path.length > 1) path.reverse();
+    if (path !== EMPTY_PATH) path.reverse();
     return path;
   };
 
   // One dispatch: the route, the payload (`enc(w, v)`), then Lean
   const fire = (tag, path, enc, v) => {
     syncViews();
-    const n = path.length < 64 ? path.length : 64;
-    u32[routeOff] = n;
+    const n = path.length < 256 ? path.length : 256;
+    u32[routeOff] = n >>> 1;
     for (let i = 0; i < n; i++) u32[routeOff + 1 + i] = path[i];
     wp = 0;
     if (enc !== null) enc(w, v);
@@ -251,7 +259,7 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
     // The slot of the outermost <For> component instance between `el` and `target`
     instanceAt(target, el) {
       let hit;
-      for (let cur = target; cur != null && cur !== el && cur !== rootEl; cur = cur.parentNode) {
+      for (let cur = target; cur != null && cur !== el && cur !== rootEl; cur = up(cur)) {
         if (cur.__i !== undefined) hit = cur.__i;
       }
       return hit;
@@ -284,14 +292,6 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
     }
   };
 
-  // Format strings for OP_SET_FMT, split once
-  const fmtCache = new Map();
-  const fmtChunks = (id) => {
-    let c = fmtCache.get(id);
-    if (c === undefined) { c = STRINGS[id].split("\u0000"); fmtCache.set(id, c); }
-    return c;
-  };
-
   // Layer 2: Short-ASCII fast path (avoids TextDecoder setup floor on tiny edits)
   const decodeShortAscii = (base, len) => {
     let s = "";
@@ -299,25 +299,7 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
     return s;
   };
 
-  // `class` of an HTML or SVG element
-  const setClass = (el, cls) => {
-    if (el.namespaceURI === SVG_NS) el.setAttribute("class", cls); else el.className = cls;
-  };
 
-  // Swap two sibling nodes cleanly (handles both adjacent and non-adjacent siblings)
-  const swapNodes = (parent, a, b) => {
-    if (a === b) return;
-    const aNext = a.nextSibling;
-    const bNext = b.nextSibling;
-    if (aNext === b) {
-      parent.insertBefore(b, a);
-    } else if (bNext === a) {
-      parent.insertBefore(a, b);
-    } else {
-      parent.insertBefore(b, aNext);
-      parent.insertBefore(a, bNext);
-    }
-  };
 
   // Single-flush binary command interpreter (env.shief_flush)
   const shief_flush = (
@@ -367,13 +349,8 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
       const ctx = {
         doc,
         nodes,
-        STRINGS,
         getTmpl,
         getChunkTmpl,
-        setClass,
-        fmtChunks,
-        readAscii,
-        readUtf8,
         readTaggedStr,
         u32,
         f64,
@@ -407,71 +384,13 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
               fp = ctx.fp;
               break;
             }
-            case 0x04: nodes[u32[ap++]].data = STRINGS[u32[ap++]]; break;
-            case 0x05: nodes[u32[ap++]].data = "" + u32[ap++]; break;
-            case 0x06: nodes[u32[ap++]].data = "" + (u32[ap++] | 0); break;
-            case 0x07: nodes[u32[ap++]].data = "" + f64[fp++]; break;
-            case 0x08: { // OP_SET_TEXT_ASCII
-              const n = u32[ap++], off = u32[ap++], len = u32[ap++];
-              nodes[n].data = readAscii(off, len);
-              break;
-            }
-            case 0x09: { // OP_SET_TEXT_UTF8
-              const n = u32[ap++], off = u32[ap++], len = u32[ap++];
-              nodes[n].data = readUtf8(off, len);
-              break;
-            }
-            case 0x0C: { // OP_SET_ATTR_STATIC
-              const n = u32[ap++], a = u32[ap++], v = u32[ap++];
-              nodes[n].setAttribute(STRINGS[a], STRINGS[v]);
-              break;
-            }
-            case 0x0D: { // OP_SET_ATTR_DYN
-              const n = u32[ap++], a = u32[ap++], o = u32[ap++], la = u32[ap++];
-              nodes[n].setAttribute(STRINGS[a], readTaggedStr(o, la));
-              break;
-            }
-            case 0x0E: nodes[u32[ap++]].removeAttribute(STRINGS[u32[ap++]]); break;
-            case 0x0B: { // OP_SET_FMT
-              const n = u32[ap++], name = STRINGS[u32[ap++]], target = u32[ap++];
-              const chunks = fmtChunks(u32[ap++]), holes = u32[ap++];
-              let v = chunks[0];
-              for (let i = 0; i < holes; i++) {
-                v += u32[ap++] === 0 ? "" + f64[fp++] : readTaggedStr(u32[ap++], u32[ap++]);
-                v += chunks[i + 1];
-              }
-              if (target === 0) nodes[n].setAttribute(name, v);
-              else nodes[n].style.setProperty(name, v);
-              break;
-            }
-            case 0x0F: setClass(nodes[u32[ap++]], STRINGS[u32[ap++]]); break; // OP_SET_CLASS_STATIC
-            case 0x10: { // OP_TOGGLE_CLASS
-              const n = u32[ap++], c = u32[ap++], on = u32[ap++];
-              const cls = STRINGS[c];
-              if (cls) nodes[n].classList.toggle(cls, on !== 0);
-              break;
-            }
-            case 0x11: { // OP_SET_STYLE_PROP
-              const n = u32[ap++], p = u32[ap++], o = u32[ap++], la = u32[ap++];
-              const prop = STRINGS[p];
-              const val = readTaggedStr(o, la);
-              if (val === "") {
-                nodes[n].style.removeProperty(prop);
-              } else {
-                nodes[n].style.setProperty(prop, val);
-              }
-              break;
-            }
-            case 0x12: { // OP_SET_PROP_BOOL
-              const n = u32[ap++], p = u32[ap++], v = u32[ap++];
-              nodes[n][STRINGS[p]] = v !== 0;
-              break;
-            }
-            case 0x13: { // OP_SET_INPUT_VALUE
-              const n = u32[ap++], o = u32[ap++], la = u32[ap++];
-              const el = nodes[n];
-              const val = readTaggedStr(o, la);
-              if (el.value !== val) el.value = val;
+            case 0x19: { // OP_PATCH: binding PATCH[id] on a node; its values follow
+              const id = u32[ap++], el = nodes[u32[ap++]];
+              ctx.ap = ap;
+              ctx.fp = fp;
+              PATCH[id](ctx, el);
+              ap = ctx.ap;
+              fp = ctx.fp;
               break;
             }
             case 0x14: { // OP_INSERT_BEFORE
@@ -493,11 +412,6 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
               const p = u32[ap++], base = u32[ap++], k = u32[ap++];
               nodes[p].textContent = "";
               for (let i = 0; i < k; i++) nodes[base + i] = null;
-              break;
-            }
-            case 0x18: { // OP_SWAP_NODES
-              const p = u32[ap++], a = u32[ap++], b = u32[ap++];
-              swapNodes(nodes[p], nodes[a], nodes[b]);
               break;
             }
             case 0x1A: { // OP_CALL

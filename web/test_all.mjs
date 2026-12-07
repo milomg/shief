@@ -23,6 +23,14 @@ const PG_WASM_PATH = resolve(DIST_DIR, "shief_playground.wasm");
 const PG_MANIFEST_PATH = resolve(DIST_DIR, "Examples.Playground-manifest.js");
 const IO_WASM_PATH = resolve(DIST_DIR, "shief_interop.wasm");
 const IO_MANIFEST_PATH = resolve(DIST_DIR, "interop-manifest.js");
+const NEST_WASM_PATH = resolve(DIST_DIR, "shief_nested.wasm");
+const NEST_MANIFEST_PATH = resolve(DIST_DIR, "nested-manifest.js");
+const TREE_WASM_PATH = resolve(DIST_DIR, "shief_tree.wasm");
+const TREE_MANIFEST_PATH = resolve(DIST_DIR, "tree-manifest.js");
+const WIDE_WASM_PATH = resolve(DIST_DIR, "shief_wide.wasm");
+const WIDE_MANIFEST_PATH = resolve(DIST_DIR, "wide-manifest.js");
+const CAT_WASM_PATH = resolve(DIST_DIR, "shief_catalog.wasm");
+const CAT_MANIFEST_PATH = resolve(DIST_DIR, "catalog-manifest.js");
 const OLD_HANDWRITTEN_MANIFEST = resolve(__dirname, "shief-manifest.js");
 
 // ============================================================================
@@ -885,7 +893,7 @@ async function runBenchmarkAppTests(results) {
     const tr998 = before[998];
     const ops0 = app.stats.opCount;
     click(btnSwap);
-    assert(app.stats.opCount - ops0 === 1, `expected 1 SWAP_NODES op, got ${app.stats.opCount - ops0}`);
+    assert(app.stats.opCount - ops0 === 2, `expected 2 move ops, got ${app.stats.opCount - ops0}`);
     const after = tbody.childrenArray;
     assert(after[1] === tr998, "rows[1] must be exact DOM object from [998]");
     assert(after[998] === tr1, "rows[998] must be exact DOM object from [1]");
@@ -893,7 +901,7 @@ async function runBenchmarkAppTests(results) {
     click(btnSwap);
     const restored = tbody.childrenArray;
     assert(restored[1] === tr1 && restored[998] === tr998, "second swap should restore exact nodes");
-    return `isKeyed=true (1 SWAP_NODES op)`;
+    return `isKeyed=true (2 move ops)`;
   });
 
   // Test 6: removeRow + stale guard
@@ -1068,7 +1076,7 @@ async function runCounterTodoAppTests(results) {
     }
     assert(countEl.textContent.trim() === "0", `initial #count="${countEl.textContent}", expected "0"`);
     assert(doubledEl.textContent.trim() === "0", `initial #doubled="${doubledEl.textContent}", expected "0"`);
-    assert(badgeEl.hidden === false && isElementVisible(badgeEl), "initial <Show when={isEven}> (#even-badge) should be visible (hidden=false)");
+    assert(isElementVisible(badgeEl), "initial <Show when={isEven}> (#even-badge) should be mounted");
     assert(listEl.childCount === 0, "initial #todo-list should be empty");
     return `count=0, doubled=0, Show=visible, ${formatSize(wasmBytes)}`;
   });
@@ -1077,7 +1085,7 @@ async function runCounterTodoAppTests(results) {
 
   const countEl = document.getElementById("count");
   const doubledEl = document.getElementById("doubled");
-  const badgeEl = document.getElementById("even-badge");
+  const badge = () => document.getElementById("even-badge");
   const incBtn = document.getElementById("inc");
   const decBtn = document.getElementById("dec");
   const inputEl = document.getElementById("todo-input");
@@ -1089,17 +1097,17 @@ async function runCounterTodoAppTests(results) {
     click(incBtn);
     assert(countEl.textContent.trim() === "1", `after #inc #count="${countEl.textContent}", expected "1"`);
     assert(doubledEl.textContent.trim() === "2", `after #inc #doubled="${doubledEl.textContent}", expected "2"`);
-    assert(badgeEl.hidden === true && !isElementVisible(badgeEl), "<Show> (#even-badge) should be hidden (hidden=true) when count=1");
+    assert(badge() === null, "<Show> (#even-badge) should be unmounted when count=1");
 
     click(incBtn);
     assert(countEl.textContent.trim() === "2", `after 2nd #inc #count="${countEl.textContent}", expected "2"`);
     assert(doubledEl.textContent.trim() === "4", `after 2nd #inc #doubled="${doubledEl.textContent}", expected "4"`);
-    assert(badgeEl.hidden === false && isElementVisible(badgeEl), "<Show> (#even-badge) should be visible (hidden=false) when count=2");
+    assert(isElementVisible(badge()), "<Show> (#even-badge) should be mounted again when count=2");
 
     click(decBtn);
     assert(countEl.textContent.trim() === "1", `after #dec #count="${countEl.textContent}", expected "1"`);
     assert(doubledEl.textContent.trim() === "2", `after #dec #doubled="${doubledEl.textContent}", expected "2"`);
-    assert(badgeEl.hidden === true && !isElementVisible(badgeEl), "<Show> (#even-badge) should be hidden (hidden=true) when count=1");
+    assert(badge() === null, "<Show> (#even-badge) should be unmounted when count=1");
     return `0→1→2→1, doubled 0→2→4→2, Show on→off→on→off`;
   });
 
@@ -1168,9 +1176,32 @@ async function runCounterTodoAppTests(results) {
     assert(rowUtf8.classList.contains("completed") && cb.checked === true, "UTF-8 row checked");
     toggleCheckbox(cb, false);
     assert(!rowUtf8.classList.contains("completed") && cb.checked === false, "UTF-8 row unchecked");
+    return `"${utf8Title}" round-tripped via ingress + check/uncheck`;
+  });
+
+  // Test 7: keyed reconcile (`setAll`): open todos first, each <li> kept, one node moved
+  await runCase("TodoApp", "7. setAll reconcile (sort, keyed)", async () => {
+    typeInput(inputEl, "Third");
+    click(addBtn);
+    const before = listEl.childrenArray;
+    assert(before.length === 3, `expected 3 todos, got ${before.length}`);
+    toggleCheckbox(before[0].querySelector('input[type="checkbox"]'), true);
+    const ops0 = app.stats.opCount;
+    click(document.getElementById("sort-todos"));
+    const ops = app.stats.opCount - ops0;
+    const after = listEl.childrenArray;
+    assert(after.length === 3, `expected 3 todos after sort, got ${after.length}`);
+    assert(after[0] === before[1] && after[1] === before[2] && after[2] === before[0],
+      "sorted rows must be the same <li> objects, completed last");
+    assert(ops === 1, `expected 1 move op, got ${ops}`);
+    click(document.getElementById("sort-todos"));
+    assert(app.stats.opCount - ops0 === 1, "sorting a sorted list must touch nothing");
+    // a click on a moved row still reaches its own row
+    toggleCheckbox(after[2].querySelector('input[type="checkbox"]'), false);
+    assert(!after[2].classList.contains("completed"), "moved row still routes its events");
     assert(panics.length === 0, `unexpected WASM panics: ${panics.join("; ")}`);
     app.destroy();
-    return `"${utf8Title}" round-tripped via ingress + check/uncheck`;
+    return `3 rows kept, ${ops} move op`;
   });
 
   return { wasmBytes };
@@ -1359,7 +1390,7 @@ async function runWhiteboardTests(results) {
     pointer(canvas(), "pointermove", 50, 50);
     assert(text($("#selcount")) === "2", `marquee should select both, got ${text($("#selcount"))}`);
     pointer(canvas(), "pointerup", 50, 50);
-    assert(!visible(marquee), "marquee hidden");
+    assert($(".marquee") === null && !marquee.isConnected, "marquee unmounted");
     return "2 shapes selected by marquee";
   });
 
@@ -1630,6 +1661,418 @@ async function runInteropTests(results) {
 }
 
 // ============================================================================
+// Slots and nested <For> (Examples/Nested.lean)
+// ============================================================================
+
+async function runNestedTests(results) {
+  const wasmBytes = await readFile(NEST_WASM_PATH);
+  const manifest = await import(pathToFileURL(NEST_MANIFEST_PATH).href);
+  const { document, rootEl, domStats, resetDomStats } = createMockDOM();
+  let app = null;
+  const runCase = makeSuiteRunner(results, () => app, domStats, resetDomStats);
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => root.querySelectorAll(sel);
+  const text = (el) => el.textContent.trim();
+  const within = (anc, el) => { for (let c = el; c; c = c.parentNode) if (c === anc) return true; return false; };
+  const board = () => $("#board");
+  const cols = () => $$(".card", board());
+  const col = (i) => cols()[i];
+  const titles = (c) => $$(".title", c).map(text);
+  const logText = () => ($("#log") ? $$("li", $("#log")).map(text) : null);
+  const last = (a) => a[a.length - 1];
+  const panelCard = () => $(".card", $(".panel"));
+
+  await runCase("Nested", "1. init: slots filled, nested rows", async () => {
+    app = await mountShief(wasmBytes, rootEl, manifest, {
+      document,
+      onPanic: (msg) => { throw new Error(`WASM panic: ${msg}`); },
+    });
+    const pc = panelCard();
+    assert(text($("h3", pc)) === "Board", `panel title "${text($("h3", pc))}"`);
+    // Forwarded named slot: the app's button sits in the card's header, before the fold button
+    const header = $("header", pc);
+    assert(within(header, $("#add-col")), "tools content in the card's header");
+    const order = [];
+    for (let c = header.firstChild; c; c = c.nextSibling) if (c.nodeType === 1) order.push(c);
+    assert(order.findIndex((c) => within(c, $("#add-col"))) < order.indexOf($(".fold", header)), "actions before the fold button");
+    // Default slot: Panel's intro, then the app's content
+    const body = $(".card-body", pc);
+    assert($(".intro", body) != null && within(body, $("#clicks")), "default slot content in the card body");
+    assert(text($("#clicks")) === "0", "clicks 0");
+    assert(cols().length === 1 && text($("h3", col(0))) === "Todo", `columns ${cols().length}`);
+    assert(titles(col(0)).join("|") === "Write docs|Ship", `tasks ${titles(col(0))}`);
+    const lis = $$("li", col(0));
+    assert(!lis[0].classList.contains("done") && lis[1].classList.contains("done"), "done class");
+    assert($(".check", lis[0]) == null && $(".check", lis[1]) != null, "check only on done task");
+    assert($("#log") == null, "no log yet");
+    return "board mounted";
+  });
+  if (!app) return { wasmBytes };
+
+  await runCase("Nested", "2. handler in forwarded slot content", async () => {
+    click($("#add-col"));
+    assert(text($("#clicks")) === "1", `clicks=${text($("#clicks"))}`);
+    assert(cols().length === 2 && text($("h3", col(1))) === "Column 4", "second column");
+    assert(titles(col(1)).length === 0, "empty column");
+    assert(JSON.stringify(logText()) === JSON.stringify(["added column 4"]), `log ${logText()}`);
+    return "column added";
+  });
+
+  await runCase("Nested", "3. row handlers in a row's slot content", async () => {
+    click($(".add-task", col(1)));
+    click($(".add-task", col(1)));
+    assert(titles(col(1)).join("|") === "Task 5|Task 6", `tasks ${titles(col(1))}`);
+    assert(titles(col(0)).length === 2, "other column untouched");
+    click($(".rename", col(1)));
+    assert(text($("h3", col(1))) === "Column 4!", `title ${text($("h3", col(1)))}`);
+    return "2 tasks, renamed";
+  });
+
+  await runCase("Nested", "4. inner handler: outer slot + inner field", async () => {
+    const li = $$("li", col(0))[0];
+    click($(".title", li));
+    assert(li.classList.contains("done") && $(".check", li) != null, "toggled to done");
+    assert($$("li", col(0))[0] === li, "same element (keyed)");
+    assert(last(logText()) === "toggled task 2", `log ${last(logText())}`);
+    click($(".title", li));
+    assert(!li.classList.contains("done") && $(".check", li) == null, "toggled back");
+    return "toggle ok";
+  });
+
+  await runCase("Nested", "5. inner handler: inner slot + two fields", async () => {
+    click($(".rm", $$("li", col(0))[1]));
+    assert(titles(col(0)).join("|") === "Write docs", `tasks ${titles(col(0))}`);
+    assert(/^removed Ship \(slot \d+\)$/.test(last(logText())), `log ${last(logText())}`);
+    return last(logText());
+  });
+
+  await runCase("Nested", "6. keyed reverse moves rows", async () => {
+    const before = $$("li", col(1));
+    click($(".reverse", col(1)));
+    const after = $$("li", col(1));
+    assert(titles(col(1)).join("|") === "Task 6|Task 5", `tasks ${titles(col(1))}`);
+    assert(after[0] === before[1] && after[1] === before[0], "instances moved, not remounted");
+    return "moved";
+  });
+
+  await runCase("Nested", "7. slot inside the child's <Show> keeps its content", async () => {
+    const ul = $(".tasks", col(1));
+    const lis = $$("li", col(1));
+    click($(".fold", col(1)));
+    assert($(".card-body", col(1)) == null && $(".tasks", col(1)) == null, "content hidden");
+    // The actions slot is still there: add a task while folded
+    click($(".add-task", col(1)));
+    click($(".fold", col(1)));
+    assert($(".tasks", col(1)) === ul, "same list element");
+    const lis2 = $$("li", col(1));
+    assert(lis2[0] === lis[0] && lis2[1] === lis[1], "same rows");
+    assert(titles(col(1)).join("|") === "Task 6|Task 5|Task 7", `tasks ${titles(col(1))}`);
+    // The panel's default slot (the app's content, passed on by Panel)
+    click($(".fold", panelCard()));
+    assert($("#clicks") == null, "panel body hidden");
+    click($("#add-col"));
+    click($(".fold", panelCard()));
+    assert(text($("#clicks")) === "2" && cols().length === 3, `clicks=${$("#clicks") && text($("#clicks"))} cols=${cols().length}`);
+    return "content kept";
+  });
+
+  await runCase("Nested", "8. array <For> without a key (log)", async () => {
+    const n = logText().length;
+    assert(n === 8, `log size ${n}: ${logText()}`);
+    click($("#clear-log"));
+    assert($("#log") == null, "log hidden when empty");
+    click($(".add-task", col(2)));
+    assert(JSON.stringify(logText()) === JSON.stringify(["added task 9"]), `log ${logText()}`);
+    return `${n} entries, then cleared`;
+  });
+
+  await runCase("Nested", "9. destroy", async () => {
+    app.destroy();
+    return "ok";
+  });
+
+  return { wasmBytes };
+}
+
+// ============================================================================
+// A component that renders itself (Examples/Tree.lean)
+// ============================================================================
+
+async function runTreeTests(results) {
+  const wasmBytes = await readFile(TREE_WASM_PATH);
+  const manifest = await import(pathToFileURL(TREE_MANIFEST_PATH).href);
+  const { document, rootEl, domStats, resetDomStats } = createMockDOM();
+  let app = null;
+  const runCase = makeSuiteRunner(results, () => app, domStats, resetDomStats);
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => root.querySelectorAll(sel);
+  const text = (el) => el.textContent.trim();
+  const nodes = () => $$(".node");
+  const names = () => $$(".name").map(text);
+  const node = (n) => { const s = $$(".name").find((e) => text(e) === n); return s ? s.parentNode : null; };
+  const nameEl = (n) => $(".name", node(n));
+  const depth = (n) => node(n).getAttribute("data-depth");
+  const fold = (n) => {
+    for (let c = node(n).firstChild; c; c = c.nextSibling) if (c.nodeType === 1 && c.classList.contains("fold")) return c;
+    return null;
+  };
+  const actives = () => nodes().filter((e) => e.classList.contains("active")).map((e) => text($(".name", e)));
+
+  await runCase("Tree", "1. init: nested items, depths, folds", async () => {
+    app = await mountShief(wasmBytes, rootEl, manifest, {
+      document,
+      onPanic: (msg) => { throw new Error(`WASM panic: ${msg}`); },
+    });
+    assert(names().join("|") === "src|main.lean|util|a.lean|b.lean|README.md", `names ${names()}`);
+    const ds = ["src", "main.lean", "util", "a.lean", "b.lean", "README.md"].map(depth).join("");
+    assert(ds === "011220", `depths ${ds}`);
+    assert(fold("src") && fold("util") && !fold("a.lean") && !fold("README.md"), "fold buttons on folders only");
+    assert(actives().length === 0, "nothing selected");
+    return "6 items, 3 levels";
+  });
+  if (!app) return { wasmBytes };
+
+  await runCase("Tree", "2. pick at depth 2: context + event chain", async () => {
+    click(nameEl("a.lean"));
+    assert(text($("#last")) === "a.lean", `last=${text($("#last"))}`);
+    assert(text($("#sel")) === "4", `sel=${text($("#sel"))}`);
+    assert(actives().join("|") === "a.lean", `active ${actives()}`);
+    click(nameEl("src"));
+    assert(text($("#last")) === "src" && text($("#sel")) === "1", "picked src");
+    assert(actives().join("|") === "src", `active ${actives()}`);
+    return "picked through 3 levels";
+  });
+
+  await runCase("Tree", "3. fold and unfold a nested item", async () => {
+    click(fold("util"));
+    assert(names().join("|") === "src|main.lean|util|README.md", `folded ${names()}`);
+    assert(text(fold("util")) === "+", "fold shows +");
+    click(fold("util"));
+    assert(names().join("|") === "src|main.lean|util|a.lean|b.lean|README.md", `unfolded ${names()}`);
+    click(nameEl("b.lean"));
+    assert(text($("#last")) === "b.lean" && actives().join("|") === "b.lean", "remounted item picks");
+    return "folded, unfolded";
+  });
+
+  await runCase("Tree", "4. new grandchild keeps its parent's state", async () => {
+    click(fold("util"));
+    click($("#add"));
+    assert(text(fold("util")) === "+" && node("f7.lean") == null, "util still folded");
+    click(fold("util"));
+    assert(names().join("|") === "src|main.lean|util|a.lean|b.lean|f7.lean|README.md", `names ${names()}`);
+    assert(depth("f7.lean") === "2", "new item at depth 2");
+    click(nameEl("f7.lean"));
+    assert(text($("#last")) === "f7.lean" && text($("#sel")) === "7", "picked new item");
+    return "f7.lean under util";
+  });
+
+  const bumps = () => $$(".bump", $("#mutual")).map(text).join("|");
+  const bump = (n) => $$(".bump", $("#mutual")).find((e) => text(e).startsWith(n + ":"));
+  const onames = () => $$(".oname", $("#outline")).map(text).join("|");
+  const olActive = () => $$(".ol", $("#outline")).filter((e) => e.classList.contains("active")).map((e) => text($(".oname", e))).join("|");
+
+  await runCase("Tree", "5. two components that render each other", async () => {
+    assert(bumps() === "src:0|main.lean:0|util:0|a.lean:0|b.lean:0|f7.lean:0|README.md:0", `bumps ${bumps()}`);
+    click(bump("a.lean"));
+    assert(text(bump("a.lean")) === "a.lean:1" && text($("#hit")) === "a.lean", `hit=${text($("#hit"))}`);
+    click(bump("util"));
+    click(bump("util"));
+    assert(text(bump("util")) === "util:2" && text($("#hit")) === "util", "util bumped");
+    click($("#add"));
+    assert(bumps() === "src:0|main.lean:0|util:2|a.lean:1|b.lean:0|f7.lean:0|f8.lean:0|README.md:0", `bumps ${bumps()}`);
+    return "events through 4 levels";
+  });
+
+  await runCase("Tree", "6. a component in its own slot content", async () => {
+    assert(onames() === "top|src|main.lean|util|a.lean|b.lean|f7.lean|f8.lean|README.md", `onames ${onames()}`);
+    assert(olActive() === "f7.lean", `active ${olActive()}`);
+    click(nameEl("a.lean"));
+    assert(olActive() === "a.lean", `active ${olActive()}`);
+    return "context at depth 3";
+  });
+
+  await runCase("Tree", "7. dropping a subtree unmounts it", async () => {
+    click($("#drop"));
+    assert(names().join("|") === "README.md", `names ${names()}`);
+    click(nameEl("README.md"));
+    assert(text($("#last")) === "README.md" && actives().join("|") === "README.md", "root item picks");
+    assert(bumps() === "README.md:0" && onames() === "top|README.md", `mutual ${bumps()}, outline ${onames()}`);
+    return "1 item left";
+  });
+
+  await runCase("Tree", "8. teardown", async () => {
+    app.destroy();
+    return "ok";
+  });
+
+  return { wasmBytes };
+}
+
+// ============================================================================
+// More reactive values than one dirty word holds (Examples/Wide.lean)
+// ============================================================================
+
+async function runWideTests(results) {
+  const wasmBytes = await readFile(WIDE_WASM_PATH);
+  const manifest = await import(pathToFileURL(WIDE_MANIFEST_PATH).href);
+  const { document, rootEl, domStats, resetDomStats } = createMockDOM();
+  let app = null;
+  const runCase = makeSuiteRunner(results, () => app, domStats, resetDomStats);
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const text = (el) => el.textContent.trim();
+  const b = (i) => $(`#b${i}`);
+  const counts = () => Array.from({ length: 72 }, (_, i) => text(b(i)));
+
+  await runCase("Wide", "1. init: 72 counters", async () => {
+    app = await mountShief(wasmBytes, rootEl, manifest, {
+      document,
+      onPanic: (msg) => { throw new Error(`WASM panic: ${msg}`); },
+    });
+    assert(counts().every((c) => c === "0"), "all zero");
+    assert(text($("#total")) === "0" && text($("#tail")) === "0", "memos zero");
+    assert($("#many") == null && text($("#meter")) === "0", "no many, meter 0");
+    return "72 signals, 2 memos";
+  });
+  if (!app) return { wasmBytes };
+
+  await runCase("Wide", "2. counters on both sides of the word edge", async () => {
+    for (const i of [0, 61, 62, 63, 64, 70]) click(b(i));
+    const c = counts();
+    const ones = c.flatMap((v, i) => (v === "1" ? [i] : []));
+    assert(ones.join(",") === "0,61,62,63,64,70", `ones ${ones}`);
+    assert(c.filter((v) => v !== "0" && v !== "1").length === 0, "others zero");
+    assert(text($("#total")) === "6", `total=${text($("#total"))}`);
+    assert(text($("#tail")) === "1", `tail=${text($("#tail"))}`);
+    return "6 counters";
+  });
+
+  await runCase("Wide", "3. second-word memo, Show and child prop", async () => {
+    resetDomStats();
+    click(b(71));
+    assert(text($("#meter")) === "1" && !$("#meter").classList.contains("high"), "meter 1");
+    assert($("#many") != null, "tail 2 shows many");
+    click(b(71));
+    click(b(71));
+    assert(text($("#meter")) === "3" && $("#meter").classList.contains("high"), "meter 3 high");
+    assert(text($("#tail")) === "4" && text($("#total")) === "9", `tail ${text($("#tail"))} total ${text($("#total"))}`);
+    return "meter 3";
+  });
+
+  await runCase("Wide", "4. one click patches only its own text", async () => {
+    resetDomStats();
+    click(b(65));
+    assert(text(b(65)) === "1" && text($("#total")) === "10", "b65 + total");
+    assert(text($("#tail")) === "4", "tail unchanged");
+    return "ok";
+  });
+
+  await runCase("Wide", "5. reset clears both words", async () => {
+    click($("#reset"));
+    assert(counts().every((c) => c === "0"), "all zero");
+    assert(text($("#total")) === "0" && $("#many") == null && text($("#meter")) === "0", "memos, show, child reset");
+    click(b(68));
+    assert(text(b(68)) === "1" && text($("#total")) === "1", "still reactive after reset");
+    return "reset";
+  });
+
+  await runCase("Wide", "6. teardown", async () => {
+    app.destroy();
+    return "ok";
+  });
+
+  return { wasmBytes };
+}
+
+// ============================================================================
+// Generic components and slots that pass values (Examples/Catalog.lean)
+// ============================================================================
+
+async function runCatalogTests(results) {
+  const wasmBytes = await readFile(CAT_WASM_PATH);
+  const manifest = await import(pathToFileURL(CAT_MANIFEST_PATH).href);
+  const { document, rootEl, domStats, resetDomStats } = createMockDOM();
+  let app = null;
+  const runCase = makeSuiteRunner(results, () => app, domStats, resetDomStats);
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => root.querySelectorAll(sel);
+  const text = (el) => el.textContent.trim();
+  const tasks = () => $$(".task", $("#tasks")).map(text);
+  const done = () => $$(".task", $("#tasks")).map((e) => (e.classList.contains("done") ? "y" : "n")).join("");
+  const count = (id) => text($(".count", $(id)));
+
+  await runCase("Catalog", "1. init: two lists, two chip rows", async () => {
+    app = await mountShief(wasmBytes, rootEl, manifest, {
+      document,
+      onPanic: (msg) => { throw new Error(`WASM panic: ${msg}`); },
+    });
+    assert(tasks().join("|") === "- Write|- Ship", `tasks ${tasks()}`);
+    assert(done() === "ny", `done ${done()}`);
+    assert(count("#tasks") === "2" && count("#people") === "2", "counts");
+    assert($$(".person", $("#people")).map(text).join("|") === "Ada|Lin", "people");
+    assert($$(".chip", $("#chips1")).map(text).join("|") === "Ada|Lin", "chips1");
+    assert($$(".chip", $("#chips2")).map(text).join("|") === "Ada|Lin", "chips2");
+    assert($(".empty", $("#tasks")) == null, "not empty");
+    return "2 tasks, 2 people";
+  });
+  if (!app) return { wasmBytes };
+
+  await runCase("Catalog", "2. handler in content reads the row", async () => {
+    click($$(".toggle", $("#tasks"))[0]);
+    assert(done() === "yy", `done ${done()}`);
+    click($$(".toggle", $("#tasks"))[1]);
+    assert(done() === "yn", `done ${done()}`);
+    click($$(".person", $("#people"))[1]);
+    assert(text($("#last")) === "hi Lin", `last=${text($("#last"))}`);
+    return "toggled, greeted";
+  });
+
+  await runCase("Catalog", "3. content reads the app's signal", async () => {
+    click($("#mark"));
+    assert(tasks().join("|") === "* Write|* Ship", `tasks ${tasks()}`);
+    return "mark passed through";
+  });
+
+  await runCase("Catalog", "4. rows added and cleared", async () => {
+    click($("#add"));
+    assert(tasks().join("|") === "* Write|* Ship|* Task 3", `tasks ${tasks()}`);
+    assert(count("#tasks") === "3", "count 3");
+    click($$(".toggle", $("#tasks"))[2]);
+    assert(done() === "yny", `done ${done()}`);
+    click($("#clear"));
+    assert(tasks().length === 0 && count("#tasks") === "0", "cleared");
+    assert(text($(".empty", $("#tasks"))) === "No tasks", "empty text");
+    assert($(".empty", $("#people")) == null, "people untouched");
+    return "added, cleared";
+  });
+
+  await runCase("Catalog", "5. content in a <For> row reads that row", async () => {
+    const members = () => $$(".member", $("#groups")).map(text).join("|");
+    assert(members() === "A*Ada|B*Lin|B*Max", `members ${members()}`);
+    click($$(".member", $("#groups"))[2]);
+    assert(text($("#last")) === "group 2 member 3", `last=${text($("#last"))}`);
+    click($$(".member", $("#groups"))[0]);
+    assert(text($("#last")) === "group 1 member 1", `last=${text($("#last"))}`);
+    assert($$(".e", $("#each")).map(text).join("|") === "Ada|Lin", "each (default slot)");
+    return "3 members";
+  });
+
+  await runCase("Catalog", "6. events from a generic component", async () => {
+    click($$(".chip", $("#chips1"))[0]);
+    assert(text($("#last")) === "chose 1", `last=${text($("#last"))}`);
+    click($$(".chip", $("#chips2"))[1]);
+    assert(text($("#last")) === "chose 2", `last=${text($("#last"))}`);
+    return "chosen";
+  });
+
+  await runCase("Catalog", "7. teardown", async () => {
+    app.destroy();
+    return "ok";
+  });
+
+  return { wasmBytes };
+}
+
+// ============================================================================
 
 async function main() {
   const results = [];
@@ -1640,6 +2083,10 @@ async function main() {
   const wbInfo = await runWhiteboardTests(results);
   await runPlaygroundTests(results);
   await runInteropTests(results);
+  await runNestedTests(results);
+  await runTreeTests(results);
+  await runWideTests(results);
+  await runCatalogTests(results);
 
   printTable(results, benchInfo.wasmBytes, todoInfo.wasmBytes, dashInfo.wasmBytes, wbInfo.wasmBytes);
 

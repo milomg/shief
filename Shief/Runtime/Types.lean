@@ -21,18 +21,14 @@ structure TemplateId where
   raw : UInt16
   deriving BEq, Inhabited, DecidableEq
 
-structure StrId where
-  raw : UInt16
-  deriving BEq, Inhabited, DecidableEq
-
 /-- Well-known handle sentinels & constants (Shief ABI v1.1). -/
 @[inline] def NodeId.none     : NodeId     := ⟨INVALID_ID⟩
 
-/-- Where a component type's strings and templates landed in the linked manifest.
-    Written once by the app's init export before anything mounts. -/
+/-- Where a component type's binding functions (`PATCH`) and template landed in the linked
+    manifest. Written once by the app's init export before anything mounts. -/
 structure Link where
-  strBase  : UInt32 := 0
-  tmplBase : UInt32 := 0
+  patchBase : UInt32 := 0
+  tmplBase  : UInt32 := 0
   deriving Inhabited
 @[inline] def SlotId.none     : SlotId     := ⟨INVALID_ID⟩
 

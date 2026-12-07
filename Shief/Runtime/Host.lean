@@ -26,6 +26,7 @@ abbrev NodeRef := Runtime.NodeId
 structure Owner where
   node  : UInt32
   hBase : UInt32
+  deriving Inhabited
 
 /-- Every component `State`. -/
 class Instance (σ : Type) where
@@ -64,6 +65,9 @@ namespace Runtime.In
 /-- Next list slot on the path from the dispatching element up to the root (outermost
     `<For>` component instance first); `INVALID_ID` past the end. Used for routing only. -/
 @[extern "shief_route_next"] opaque routeNext : BaseIO UInt32
+/-- The tag the current instance level sees: the next route pair's list tag, or the handler
+    tag once the route is used up. -/
+@[extern "shief_level_tag"] opaque levelTag : BaseIO UInt32
 
 end Runtime.In
 
@@ -76,6 +80,8 @@ open _root_.Shief.Runtime
 
 instance : HostRepr UInt32 := ⟨fun _ v => OpBuf.wireU32 v, In.u32⟩
 instance : HostRepr Int32 := ⟨fun _ v => OpBuf.wireU32 v.toUInt32, return (← In.u32).toInt32⟩
+instance : HostRepr UInt64 := ⟨fun _ v => do OpBuf.wireU32 v.toUInt32; OpBuf.wireU32 (v >>> 32).toUInt32,
+  return (← In.u32).toUInt64 ||| ((← In.u32).toUInt64 <<< 32)⟩
 instance : HostRepr Float := ⟨fun _ v => OpBuf.wireF64 v, In.f64⟩
 instance : HostRepr Bool := ⟨fun _ v => OpBuf.wireU32 (if v then 1 else 0), return (← In.u32) != 0⟩
 instance : HostRepr String := ⟨fun _ v => OpBuf.wireStrTagged v, In.str⟩

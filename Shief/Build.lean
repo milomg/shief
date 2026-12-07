@@ -17,6 +17,10 @@
         - Examples.Whiteboard  -> dist/shief_whiteboard.wasm
         - Examples.Playground  -> dist/shief_playground.wasm
         - Examples.Interop     -> dist/shief_interop.wasm
+        - Examples.Nested      -> dist/shief_nested.wasm
+        - Examples.Tree        -> dist/shief_tree.wasm
+        - Examples.Wide        -> dist/shief_wide.wasm
+        - Examples.Catalog     -> dist/shief_catalog.wasm
 
     lake exe shief-wasm --app Bench.Main --out dist/shief_bench.wasm
     lake exe shief-wasm --app Examples.CounterTodo --out dist/shief_todo.wasm
@@ -49,7 +53,11 @@ def defaultTargets : Array Target := #[
   { appMod := "Examples.Dashboard",   outWasm := "dist/shief_dashboard.wasm" },
   { appMod := "Examples.Whiteboard",  outWasm := "dist/shief_whiteboard.wasm" },
   { appMod := "Examples.Playground",  outWasm := "dist/shief_playground.wasm" },
-  { appMod := "Examples.Interop",     outWasm := "dist/shief_interop.wasm" }
+  { appMod := "Examples.Interop",     outWasm := "dist/shief_interop.wasm" },
+  { appMod := "Examples.Nested",      outWasm := "dist/shief_nested.wasm" },
+  { appMod := "Examples.Tree",        outWasm := "dist/shief_tree.wasm" },
+  { appMod := "Examples.Wide",        outWasm := "dist/shief_wide.wasm" },
+  { appMod := "Examples.Catalog",     outWasm := "dist/shief_catalog.wasm" }
 ]
 
 def expectedImports : Array (String × String) := #[
