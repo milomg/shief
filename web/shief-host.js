@@ -50,7 +50,7 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
 
 async function mountModule(wasmSource, rootEl, manifest, options) {
   const doc = options.document ?? globalThis.document;
-  const { TEMPLATES, STRINGS, HYDRATE, MOUNT_BATCH, EVENTS, CALLS } = manifest;
+  const { TEMPLATES, STRINGS, MOUNT_BATCH, EVENTS, CALLS } = manifest;
   const svgTemplates = new Set(manifest.SVG_TEMPLATES ?? []);
   const raf = options.requestAnimationFrame ??
     (typeof requestAnimationFrame === "function" ? requestAnimationFrame : null);
@@ -299,6 +299,11 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
     return s;
   };
 
+  // `class` of an HTML or SVG element
+  const setClass = (el, cls) => {
+    if (el.namespaceURI === SVG_NS) el.setAttribute("class", cls); else el.className = cls;
+  };
+
   // Swap two sibling nodes cleanly (handles both adjacent and non-adjacent siblings)
   const swapNodes = (parent, a, b) => {
     if (a === b) return;
@@ -358,13 +363,15 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
         return (lenAndAscii & 0x80000000) !== 0 ? readAscii(off, len) : readUtf8(off, len);
       };
 
-      // Shared mutable cursor ctx passed to HYDRATE / MOUNT_BATCH (zero return-object alloc)
+      // Shared mutable cursor ctx passed to MOUNT_BATCH and CALLS (zero return-object alloc)
       const ctx = {
         doc,
         nodes,
         STRINGS,
         getTmpl,
         getChunkTmpl,
+        setClass,
+        fmtChunks,
         readAscii,
         readUtf8,
         readTaggedStr,
@@ -382,12 +389,7 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
           if (op === 0x00) continue; // OP_NOP
           flushOps++;
           switch (op) {
-            case 0x01: { // OP_CLONE_TMPL (append to parent, or insert before anchor)
-              const t = u32[ap++], p = u32[ap++], anc = u32[ap++], base = u32[ap++], hBase = u32[ap++];
-              HYDRATE[t](ctx, base, nodes[p], anc === 0xFFFFFFFF ? null : nodes[anc], hBase);
-              break;
-            }
-            case 0x03: { // OP_MOUNT_LIST_BATCH
+            case 0x03: { // OP_MOUNT: `count` instances of template t, one record each
               const t = u32[ap++], p = u32[ap++], anc = u32[ap++];
               const count = u32[ap++], flagsStride = u32[ap++], base = u32[ap++], hBase = u32[ap++];
               ctx.ap = ap;
@@ -442,11 +444,7 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
               else nodes[n].style.setProperty(name, v);
               break;
             }
-            case 0x0F: { // OP_SET_CLASS_STATIC
-              const el = nodes[u32[ap++]], cls = STRINGS[u32[ap++]];
-              if (el.namespaceURI === SVG_NS) el.setAttribute("class", cls); else el.className = cls;
-              break;
-            }
+            case 0x0F: setClass(nodes[u32[ap++]], STRINGS[u32[ap++]]); break; // OP_SET_CLASS_STATIC
             case 0x10: { // OP_TOGGLE_CLASS
               const n = u32[ap++], c = u32[ap++], on = u32[ap++];
               const cls = STRINGS[c];
@@ -511,7 +509,6 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
               fp = ctx.fp;
               break;
             }
-            case 0x1B: nodes[u32[ap++]].__i = u32[ap++]; break; // OP_SET_INSTANCE
             case 0x1E: { // OP_CANCEL
               const res = resources.get(u32[ap++]);
               if (res !== undefined) stopResource(res);

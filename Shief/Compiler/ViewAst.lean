@@ -288,6 +288,47 @@ structure ShellBinding where
   stx        : Syntax
   deriving Inhabited
 
+/-- How one value is written in a mount record. -/
+inductive RecEnc where
+  | u32 | i32 | f64 | str | bool
+  deriving BEq, Repr, Inhabited
+
+/-- `u32` words a value takes in a record (`f64`s go to their own stream). -/
+def RecEnc.u32Words : RecEnc → Nat
+  | .str => 2
+  | .f64 => 0
+  | _ => 1
+
+/-- How the first value of a shell binding is applied when an instance is mounted.
+    String ids are local to the component. -/
+inductive RecOp where
+  | textNum    (enc : RecEnc)
+  | textStr
+  | textBool   (trueStr falseStr : Nat)
+  | propHidden (propStr : Nat)
+  | toggleClass (clsStr : Nat)
+  | classIf    (trueStr falseStr : Nat)
+  | attrStr    (attrStr : Nat)
+  | propValue
+  | propBool   (propStr : Nat)
+  | style      (propStr : Nat)
+  | svgShow    (displayStr noneStr : Nat)
+  /-- `target` 0: attribute, 1: style property. Chunks are string `fmtStr` split on NUL. -/
+  | fmt        (nameStr target fmtStr : Nat) (holes : Array RecEnc)
+  deriving BEq, Repr, Inhabited
+
+def RecOp.encs : RecOp → Array RecEnc
+  | .textNum e => #[e]
+  | .textStr | .attrStr _ | .propValue | .style _ => #[.str]
+  | .fmt _ _ _ hs => hs
+  | _ => #[.bool]
+
+/-- One shell binding in a component's mount record, in record order. -/
+structure RecField where
+  slotOffset : Nat
+  op         : RecOp
+  deriving BEq, Repr, Inhabited
+
 /-- Per-field DOM binding inside a `<For>` row (updated by `table.set_<f>`, `modify_<f>`, `updateEvery_<f>`). -/
 inductive RowFieldBindingKind where
   | textU32

@@ -8,8 +8,8 @@
   writes one ES module with the relocated tables:
 
   - `STRINGS[]`, `TEMPLATES[]`
-  - `HYDRATE[t](ctx, base, parent, anchor, hBase)` for component shells
-  - `MOUNT_BATCH[t](ctx, parent, anchor, count, flagsStride, firstBase, hBase)` for `<For>` rows
+  - `MOUNT_BATCH[t](ctx, parent, anchor, count, flagsStride, firstBase, hBase)`: `OP_MOUNT`
+    for template `t` (component shells, and `<For>` template rows)
   - `EVENTS[]`: the `shief_event`s the app's views use. An element with a handler for event
     `i` carries `__h<i> = hBase + localTag`.
   - `CALLS`: every `host_fn` in scope, by hash: `{ call(ctx, rt), enc }`. `call` decodes the
@@ -33,6 +33,8 @@ structure JsFragment where
   /-- `shief_event` constants, in the order `WalkNode.events` indexes them. -/
   events          : Array Name
   shell           : CompiledTemplate
+  /-- The shell's mount record, in order. -/
+  record          : Array RecField := #[]
   rows            : Array (CompiledTemplate × Array StoreField)
   deriving Inhabited
 
@@ -124,7 +126,7 @@ private partial def emitWalk (indent : String) (sb : Nat) (ev : Array Nat) (isRo
   unless w.events.isEmpty do
     for (i, tag) in w.events do
       out := out ++ s!"{indent}{v}.__h{ev[i]!} = hBase + {tag};\n"
-    out := out ++ s!"{indent}{v}.__s = {if isRow then "rowSlot" else "-1"};\n"
+    if isRow then out := out ++ s!"{indent}{v}.__s = rowSlot;\n"
   if let some off := w.slotOffset then
     out := out ++ s!"{indent}nodes[base + {off}] = {v};\n"
   return out
@@ -141,14 +143,88 @@ private def emitFieldReads (indent : String) (fields : Array StoreField) : Strin
       | .str => s!"{indent}const f{i} = readTaggedStr(u32[ap++], u32[ap++]);\n"
   return out
 
-private def emitHydrate (l : Linked) (ev : Array Nat) : String :=
+/-- Handle offset → the walk variable holding that node. -/
+private partial def walkVars (w : WalkNode) (acc : Array (Nat × String) := #[]) : Array (Nat × String) :=
+  let acc := match w.slotOffset with
+    | some off => acc.push (off, s!"n{w.nodeId}")
+    | none => acc
+  w.children.foldl (fun acc c => walkVars c acc) acc
+
+private def recRead : RecEnc → String
+  | .u32 => "u32[ap++]"
+  | .i32 => "(u32[ap++] | 0)"
+  | .f64 => "f64[fp++]"
+  | .str => "readTaggedStr(u32[ap++], u32[ap++])"
+  | .bool => "u32[ap++] !== 0"
+
+/-- JS applying a record field's values `xs` to element `v` (`S i` is local string `i`). -/
+private def recApply (S : Nat → String) (v : String) (xs : Array String) : RecOp → String
+  | .textNum _ => s!"{v}.data = \"\" + {xs[0]!};"
+  | .textStr => s!"{v}.data = {xs[0]!};"
+  | .textBool t f => s!"{v}.data = {xs[0]!} ? {S t} : {S f};"
+  | .propHidden p => s!"if (!{xs[0]!}) {v}[{S p}] = true;"
+  | .toggleClass c => s!"if ({xs[0]!}) {v}.classList.add({S c});"
+  | .classIf t f => s!"setClass({v}, {xs[0]!} ? {S t} : {S f});"
+  | .attrStr a => s!"{v}.setAttribute({S a}, {xs[0]!});"
+  | .propValue => s!"{v}.value = {xs[0]!};"
+  | .propBool p => s!"{v}[{S p}] = {xs[0]!};"
+  | .style p => s!"if ({xs[0]!} !== \"\") {v}.style.setProperty({S p}, {xs[0]!});"
+  | .svgShow d n => s!"if (!{xs[0]!}) {v}.setAttribute({S d}, {S n});"
+  | .fmt name target fmtId holes => Id.run do
+    let mut e := "c[0]"
+    for h in holes, x in xs, i in [:holes.size] do
+      let hv := if h == .bool then s!"({x} ? \"true\" : \"false\")" else x
+      e := e ++ s!" + {hv} + c[{i + 1}]"
+    let set := if target == 0 then s!"{v}.setAttribute({S name}, s)" else s!"{v}.style.setProperty({S name}, s)"
+    return s!"\{ const c = fmtChunks({fmtId}); const s = {e}; {set}; }"
+
+/-- `MOUNT_BATCH[t]` for a component shell: `count` instances, one record each (after the
+    list slot when the `MOUNT_LIST` flag is set). -/
+private def emitMount (l : Linked) (ev : Array Nat) : String := Id.run do
   let t := l.desc.js.shell
-  s!"  function hydrate_{l.tmplBase}(ctx, base, parent, anchor, hBase) \{\n" ++
-  "    const { nodes, getTmpl } = ctx;\n" ++
-  s!"    const n{t.root.nodeId} = getTmpl({l.tmplBase}).cloneNode(true);\n" ++
-  emitWalk "    " l.strBase ev false t.root ++
-  s!"    if (anchor === null) parent.appendChild(n{t.root.nodeId}); else anchor.parentNode.insertBefore(n{t.root.nodeId}, anchor);\n" ++
-  "  }"
+  let sb := l.strBase
+  let S (i : Nat) : String := s!"STRINGS[{sb + i}]"
+  let vars := walkVars t.root
+  let root := s!"n{t.root.nodeId}"
+  let mut reads := ""
+  let mut applies := ""
+  let mut k := 0
+  for f in l.desc.js.record do
+    let mut xs := #[]
+    for e in f.op.encs do
+      reads := reads ++ s!"        const r{k} = {recRead e};\n"
+      xs := xs.push s!"r{k}"
+      k := k + 1
+    let v := ((vars.find? (·.1 == f.slotOffset)).map (·.2)).getD s!"nodes[base + {f.slotOffset}]"
+    -- format strings are relocated like every other string
+    let op := match f.op with
+      | .fmt n tg fid hs => RecOp.fmt n tg (sb + fid) hs
+      | o => o
+    applies := applies ++ s!"        {recApply S v xs op}\n"
+  return s!"  function mount_{l.tmplBase}(ctx, parent, anchor, count, flagsStride, firstBase, hBase) \{\n" ++
+    "    const { nodes, STRINGS, getTmpl, getChunkTmpl, readTaggedStr, u32, f64, setClass, fmtChunks } = ctx;\n" ++
+    "    const isList = (flagsStride & 0x20000) !== 0;\n" ++
+    "    const stride = flagsStride & 0xFFFF;\n" ++
+    "    let ap = ctx.ap, fp = ctx.fp;\n" ++
+    "    let base = firstBase, rem = count;\n" ++
+    "    while (rem > 0) {\n" ++
+    "      const chunkSize = rem >= 64 ? 64 : rem >= 16 ? 16 : rem >= 8 ? 8 : 1;\n" ++
+    s!"      const frag = chunkSize === 1 ? null : getChunkTmpl({l.tmplBase}, chunkSize).cloneNode(true);\n" ++
+    s!"      let {root} = frag === null ? getTmpl({l.tmplBase}).cloneNode(true) : frag.firstChild;\n" ++
+    s!"      const ins = frag === null ? {root} : frag;\n" ++
+    "      for (let j = 0; j < chunkSize; j++) {\n" ++
+    s!"        if (isList) {root}.__i = u32[ap++];\n" ++
+    reads ++
+    emitWalk "        " sb ev false t.root ++
+    applies ++
+    "        base += stride;\n" ++
+    s!"        {root} = {root}.nextSibling;\n" ++
+    "      }\n" ++
+    "      if (anchor !== null) anchor.parentNode.insertBefore(ins, anchor); else parent.appendChild(ins);\n" ++
+    "      rem -= chunkSize;\n" ++
+    "    }\n" ++
+    "    ctx.ap = ap; ctx.fp = fp;\n" ++
+    "  }"
 
 private def emitMountBatch (l : Linked) (ev : Array Nat) (gid : Nat) (t : CompiledTemplate) (fields : Array StoreField) : String :=
   let hasF64 := fields.any (·.kind == .f64)
@@ -316,7 +392,6 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
   -- Templates
   let mut strings : Array String := #[]
   let mut tmpls : Array String := #[]
-  let mut hydrate : Array String := #[]
   let mut batch : Array String := #[]
   let mut svgIds : Array String := #[]
   let tmplHtml (t : CompiledTemplate) : String :=
@@ -327,12 +402,10 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
     strings := strings ++ js.strings.map jsString
     if js.shell.svg then svgIds := svgIds.push (toString l.tmplBase)
     tmpls := tmpls.push s!"  {tmplHtml js.shell}"
-    hydrate := hydrate.push (emitHydrate l ev)
-    batch := batch.push "  null"
+    batch := batch.push (emitMount l ev)
     for (t, fields) in js.rows, i in [:js.rows.size] do
       if t.svg then svgIds := svgIds.push (toString (l.tmplBase + 1 + i))
       tmpls := tmpls.push s!"  {tmplHtml t}"
-      hydrate := hydrate.push "  null"
       batch := batch.push (emitMountBatch l ev (l.tmplBase + 1 + i) t fields)
   let comps := linked.map (·.desc.sig.fullName.toString) |>.toList
   let imports := mods.toList.zipIdx.map fun (m, i) =>
@@ -346,7 +419,6 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
     s!"export const CALLS = new Map([\n{"\n".intercalate callRows.toList}\n]);\n\n" ++
     s!"export const TEMPLATES = [\n{",\n".intercalate tmpls.toList},\n];\n\n" ++
     s!"export const SVG_TEMPLATES = [{", ".intercalate svgIds.toList}];\n\n" ++
-    s!"export const HYDRATE = [\n{",\n".intercalate hydrate.toList},\n];\n\n" ++
     s!"export const MOUNT_BATCH = [\n{",\n".intercalate batch.toList},\n];\n"
 
 def writeManifestFile (path : System.FilePath) (linked : Array Linked) (host : LinkedHost) : IO Unit := do

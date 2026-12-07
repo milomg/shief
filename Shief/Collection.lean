@@ -166,9 +166,9 @@ def KeyedList.append {α Row : Type} [Inhabited α] [Inhabited Cols] [RowStore C
   let rBase := if fresh then base else rBase
   let contig := fresh || (contig && base == rEnd)
   let rEnd := base + count * stride
-  OpBuf.mountListBatchHead tmpl parent NodeId.none count (((1 : UInt32) <<< 16) ||| stride) ⟨base⟩ wpr hBase
+  OpBuf.mountHead tmpl parent NodeId.none count (((1 : UInt32) <<< 16) ||| stride) ⟨base⟩ hBase (count * wpr) 0
   let acc ← appendLoop write step 0 count base stride len seed dom ord s2v cols
-  OpBuf.mountListBatchEnd
+  OpBuf.mountEnd
   return (acc.seed, ⟨parent, len + count, acc.dom, acc.ord, acc.s2v, acc.cols, rBase, rEnd, contig,
                      prevSel, currSel, tmpl, stride, wpr, hBase, strBase⟩)
 
@@ -345,31 +345,72 @@ variable {S : Type}
 @[inline] private def enqueue (q d : UInt32Array) (slot : UInt32) : UInt32Array × UInt32Array :=
   if q.uget slot == 0 then (q.uset slot 1, d.push slot) else (q, d)
 
-@[specialize mount gen]
-private partial def compAppendLoop {Row : Type} [Inhabited S] [RowStore Cols Row]
-    (mount : UInt32 → Row → BaseIO S) (gen : UInt32 → Row) (i count vis : UInt32)
-    (sts : Array S) (ord s2v q : UInt32Array) (cols : Cols)
-    : BaseIO (Array S × UInt32Array × UInt32Array × UInt32Array × Cols) := do
-  if i < count then
-    let row := gen i
-    let slot := sts.size.toUInt32
-    let st ← mount slot row
-    compAppendLoop mount gen (i + 1) count (vis + 1) (sts.push st) (ord.push slot) (s2v.push vis)
-      (q.push 0) (RowStore.pushRow cols row)
-  else
-    return (sts, ord, s2v, q, cols)
+/-- How a component type is mounted (generated for each component, see `shiefInit`). -/
+structure MountInfo where
+  tmpl   : TemplateId
+  stride : UInt32
+  /-- Record size of one instance (`u32` words and `f64`s). -/
+  recU32 : UInt32
+  recF64 : UInt32
+  /-- Nothing to do after the record: no children, lists or mount hook. -/
+  leaf   : Bool
 
-/-- Mounts one instance per generated row at the end of the list. `mount slot row`
-    creates the instance (it is given its slot so events can find it). Returns the
-    first new slot. -/
-@[specialize mount gen]
-def KeyedComps.append {Row : Type} [Inhabited S] [RowStore Cols Row]
-    (mount : UInt32 → Row → BaseIO S) (gen : UInt32 → Row) (count : UInt32)
-    (kc : KeyedComps Cols S) : BaseIO (SlotId × KeyedComps Cols S) := do
+private structure CompAcc (α Cols S : Type) where
+  seed : α
+  sts  : Array S
+  ord  : UInt32Array
+  s2v  : UInt32Array
+  q    : UInt32Array
+  cols : Cols
+  deriving Inhabited
+
+@[specialize init record step]
+private partial def compMountLoop {α Row : Type} [Inhabited S] [RowStore Cols Row]
+    (init : UInt32 → UInt32 → Row → S) (record : S → BaseIO Unit) (step : α → UInt32 → α × Row)
+    (i count base stride vis : UInt32) (seed : α)
+    (sts : Array S) (ord s2v q : UInt32Array) (cols : Cols) : BaseIO (CompAcc α Cols S) := do
+  if i < count then
+    let (seed, row) := step seed i
+    let slot := sts.size.toUInt32
+    OpBuf.wireU32 slot
+    let st := init slot base row
+    record st
+    compMountLoop init record step (i + 1) count (base + stride) stride (vis + 1) seed
+      (sts.push st) (ord.push slot) (s2v.push vis) (q.push 0) (RowStore.pushRow cols row)
+  else
+    return ⟨seed, sts, ord, s2v, q, cols⟩
+
+@[specialize rest]
+private partial def compRestLoop [Inhabited S] (rest : S → BaseIO S) (i n : Nat) (sts : Array S)
+    : BaseIO (Array S) := do
+  if i < n then
+    let st := sts[i]!
+    let sts := sts.set! i default
+    let st ← rest st
+    compRestLoop rest (i + 1) n (sts.set! i st)
+  else
+    return sts
+
+/-- Mounts one instance per row produced by `step` (threading `seed`) at the end of the
+    list, in one `OP_MOUNT`: `init slot base row` builds an instance's state and `record`
+    writes its first render. Then `rest` mounts what each instance contains (skipped for
+    leaf types). Returns the seed and the first new slot. -/
+@[specialize init record rest step]
+def KeyedComps.append {α Row : Type} [Inhabited S] [RowStore Cols Row] (mi : MountInfo)
+    (init : UInt32 → UInt32 → Row → S) (record : S → BaseIO Unit) (rest : S → BaseIO S)
+    (step : α → UInt32 → α × Row) (count : UInt32) (seed : α)
+    (kc : KeyedComps Cols S) : BaseIO (α × SlotId × KeyedComps Cols S) := do
   let ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩ := kc
-  let first : SlotId := ⟨sts.size.toUInt32⟩
-  let (sts, ord, s2v, q, cols) ← compAppendLoop mount gen 0 count len sts ord s2v q cols
-  return (first, ⟨parent, len + count, sts, ord, s2v, cols, q, d, hBase⟩)
+  let first := sts.size
+  if count == 0 then return (seed, ⟨first.toUInt32⟩, ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩)
+  let base ← OpBuf.allocNodes (count * mi.stride)
+  OpBuf.mountHead mi.tmpl parent NodeId.none count (OpBuf.MOUNT_LIST ||| mi.stride) ⟨base⟩ hBase
+    (count * (1 + mi.recU32)) (count * mi.recF64)
+  let acc ← compMountLoop init record step 0 count base mi.stride len seed sts ord s2v q cols
+  OpBuf.mountEnd
+  let sts ← if mi.leaf then pure acc.sts else compRestLoop rest first acc.sts.size acc.sts
+  return (acc.seed, ⟨first.toUInt32⟩,
+          ⟨parent, len + count, sts, acc.ord, acc.s2v, acc.cols, acc.q, d, hBase⟩)
 
 /-- Unmounts one instance (`unmount` removes its DOM and releases its handles). -/
 @[specialize unmount]

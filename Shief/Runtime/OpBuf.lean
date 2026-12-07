@@ -68,23 +68,18 @@ opaque releaseNodesRaw (base count : UInt32) : BaseIO Unit
 /-- Flush all buffered DOM commands in one single `env.shief_flush(...)` crossing. -/
 @[inline] def flush : BaseIO Unit := wireFlush
 
-/-- 0x01 `OP_CLONE_TMPL`: clone template `t` with handles `[base .. base+stride-1]` and
-    handler tags offset by `hBase`. Inserted before `anchor` when it is set, otherwise
-    appended to `parent`. -/
-@[inline] def cloneTmpl (t : TemplateId) (parent anchor base : NodeId) (hBase : UInt32) : BaseIO Unit := do
-  wireReserve 1 5 0
-  wireOp 0x01
-  wireU32 t.raw.toUInt32
-  wireU32 parent.raw
-  wireU32 anchor.raw
-  wireU32 base.raw
-  wireU32 hBase
 
-/-- 0x03 `OP_MOUNT_LIST_BATCH` header. Reserves `6 + count * wordsPerRow` `u32` args upfront
-    and disables mid-batch auto-subflush until `mountListBatchEnd`. -/
-@[inline] def mountListBatchHead (t : TemplateId) (parent anchor : NodeId)
-    (count flagsAndStride : UInt32) (base : NodeId) (wordsPerRow hBase : UInt32) : BaseIO Unit := do
-  wireReserve 1 (7 + count * wordsPerRow) 0
+/-- Flag of `OP_MOUNT`: each instance's record starts with its list slot (stamped as `__i`
+    on its root, for routing). -/
+def MOUNT_LIST : UInt32 := 0x20000
+
+/-- 0x03 `OP_MOUNT`: `count` clones of template `t`, instance `i` taking handles
+    `base + i * stride ..`, inserted before `anchor` when it is set, otherwise appended to
+    `parent`. One record per instance follows (`u32s` / `f64s` words in all); nothing else
+    may be written until `mountEnd`. Low 16 bits of `flagsAndStride`: the stride. -/
+@[inline] def mountHead (t : TemplateId) (parent anchor : NodeId)
+    (count flagsAndStride : UInt32) (base : NodeId) (hBase u32s f64s : UInt32) : BaseIO Unit := do
+  wireReserve 1 (7 + u32s) f64s
   wireBatchBegin
   wireOp 0x03
   wireU32 t.raw.toUInt32
@@ -111,8 +106,8 @@ opaque releaseNodesRaw (base count : UInt32) : BaseIO Unit
 @[inline] def mountBatchPushStr (s : @& String) : BaseIO Unit :=
   wireStrTagged s
 
-/-- End `OP_MOUNT_LIST_BATCH`. -/
-@[inline] def mountListBatchEnd : BaseIO Unit :=
+/-- End `OP_MOUNT`. -/
+@[inline] def mountEnd : BaseIO Unit :=
   wireBatchEnd
 
 /-- 0x04 `OP_SET_TEXT_STATIC` -/
@@ -269,13 +264,6 @@ opaque releaseNodesRaw (base count : UInt32) : BaseIO Unit
   wireReserve 0 3 0
   wireU32 1
   wireStrTagged s
-
-/-- 0x1B `OP_SET_INSTANCE`: marks `n` as the root of `<For>` component instance `slot`. -/
-@[inline] def setInstance (n : NodeId) (slot : UInt32) : BaseIO Unit := do
-  wireReserve 1 2 0
-  wireOp 0x1B
-  wireU32 n.raw
-  wireU32 slot
 
 /-- Drops the host's references to `count` handles and makes the block reusable. -/
 @[inline] def releaseNodes (base : NodeId) (count : UInt32) : BaseIO Unit := do

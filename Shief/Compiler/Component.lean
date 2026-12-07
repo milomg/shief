@@ -213,7 +213,7 @@ private def shellOpTerm (rt sb base : Term) (rs : Array Reactive) (op : ShellOp)
     match op.kind?.getD .str with
     | .u32  => `(Shief.Runtime.OpBuf.setTextU32 $n $v)
     | .i32  => `(Shief.Runtime.OpBuf.setTextI32 $n $v)
-    | .u64  => `(Shief.Runtime.OpBuf.setTextU32 $n ($v).toUInt32)
+    | .u64  => `(Shief.Runtime.OpBuf.setTextF64 $n ($v).toFloat)
     | .f64  => `(Shief.Runtime.OpBuf.setTextF64 $n $v)
     | .str  => `(Shief.Runtime.OpBuf.setTextStr $n $v)
     | .bool => `(Shief.Runtime.OpBuf.setTextStatic $n (if $v then $tId else $fId))
@@ -233,12 +233,57 @@ private def shellOpTerm (rt sb base : Term) (rs : Array Reactive) (op : ShellOp)
     `(if $v then Shief.Runtime.OpBuf.removeAttr $n $dT
       else Shief.Runtime.OpBuf.setAttrStatic $n $dT $nT)
 
+private def recEncOf : ValKind → RecEnc
+  | .u32 => .u32
+  | .i32 => .i32
+  | .u64 | .f64 => .f64
+  | .str => .str
+  | .bool => .bool
+
+/-- Writes one value of a mount record. -/
+private def recWriteTerm (v : Term) : ValKind → CommandElabM Term
+  | .u32 => `(Shief.Runtime.OpBuf.wireU32 $v)
+  | .i32 => `(Shief.Runtime.OpBuf.wireU32 ($v).toUInt32)
+  | .u64 => `(Shief.Runtime.OpBuf.wireF64 ($v).toFloat)
+  | .f64 => `(Shief.Runtime.OpBuf.wireF64 $v)
+  | .str => `(Shief.Runtime.OpBuf.wireStrTagged $v)
+  | .bool => `(Shief.Runtime.OpBuf.wireU32 (if $v then 1 else 0))
+
+/-- A shell binding's part of the mount record: how JS applies it, and the writes. -/
+private def recordOf (rt : Term) (rs : Array Reactive) (op : ShellOp) : CommandElabM (RecField × Array Term) := do
+  let fld (o : RecOp) : RecField := { slotOffset := op.binding.slotOffset, op := o }
+  if let some f := op.fmt? then
+    let (nameId, target) := match op.binding.kind with
+      | .styleProp p _ => (p, 1)
+      | .dynAttr a _ => (a, 0)
+      | _ => (0, 0)
+    let ws ← f.holes.mapM fun (h, k) => do recWriteTerm (← withReactives rt rs h) k
+    return (fld (.fmt nameId target f.fmtId (f.holes.map (recEncOf ·.2))), ws)
+  let v ← withReactives rt rs op.binding.kind.expr
+  let w (k : ValKind) : CommandElabM (Array Term) := do return #[← recWriteTerm v k]
+  match op.binding.kind with
+  | .textSplice _ =>
+    let k := op.kind?.getD .str
+    match k with
+    | .bool => return (fld (.textBool op.trueId op.falseId), ← w k)
+    | .str => return (fld .textStr, ← w k)
+    | _ => return (fld (.textNum (recEncOf k)), ← w k)
+  | .showHidden _ h => return (fld (.propHidden h), ← w .bool)
+  | .toggleClass c _ => return (fld (.toggleClass c), ← w .bool)
+  | .dynClassIf _ t f => return (fld (.classIf t f), ← w .bool)
+  | .dynClassStr _ a => return (fld (.attrStr a), ← w .str)
+  | .propValue _ => return (fld .propValue, ← w .str)
+  | .propBool p _ => return (fld (.propBool p), ← w .bool)
+  | .dynAttr a _ => return (fld (.attrStr a), ← w .str)
+  | .styleProp p _ => return (fld (.style p), ← w .str)
+  | .showSvg _ d n => return (fld (.svgShow d n), ← w .bool)
+
 /-- Row-field DOM patch for `set_/modify_/updateEvery_/toggle_<field>`. -/
 private def rowFieldTerm (sb rowBase v : Term) (b : RowFieldBinding) : CommandElabM Term := do
   let n ← `(Shief.Runtime.NodeId.mk ($rowBase + $(lit b.slotOffset)))
   match b.kind with
   | .textU32 => `(Shief.Runtime.OpBuf.setTextU32 $n $v)
-  | .textU64 => `(Shief.Runtime.OpBuf.setTextU32 $n ($v).toUInt32)
+  | .textU64 => `(Shief.Runtime.OpBuf.setTextF64 $n ($v).toFloat)
   | .textF64 => `(Shief.Runtime.OpBuf.setTextF64 $n $v)
   | .textStr => `(Shief.Runtime.OpBuf.setTextStr $n $v)
   | .textBool t f => do
@@ -547,9 +592,20 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
   }
   let childTypes := (cv.children.map (·.sig.fullName) ++ compTables.map (·.2.sig.fullName)).foldl
     (fun acc n => if acc.contains n then acc else acc.push n) #[]
+  -- Mount record: the first value of every shell binding, in order
+  let mut recFields : Array RecField := #[]
+  let mut recWrites : Array Term := #[]
+  for op in shellOps do
+    let (f, ws) ← recordOf (← `(st)) rs op
+    recFields := recFields.push f
+    recWrites := recWrites ++ ws
+  let recEncs := recFields.flatMap (·.op.encs)
+  let recU32 := recEncs.foldl (· + ·.u32Words) 0
+  let recF64 := (recEncs.filter (· == .f64)).size
+  let isLeaf := cv.children.isEmpty && tables.isEmpty && mount?.isNone
   let desc : CompDesc := {
     sig, children := childTypes
-    js := { strings, events := cv.events, shell := cv.shellTmpl
+    js := { strings, events := cv.events, shell := cv.shellTmpl, record := recFields
             rows := cv.forLoops.map fun fl => (fl.tmpl, fl.batchFields) }
   }
   modifyEnv (shiefCompExt.addEntry · desc)
@@ -559,7 +615,6 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
   try
     let st := mkIdent (Name.mkSimple "State")
     let iLink := mkIdent `shiefLink
-    let iRender := mkIdent `shiefRenderInit
     let iMount := mkIdent `shiefMount
     let iFlush := mkIdent `shiefFlush
     let iDispatch := mkIdent `shiefDispatch
@@ -801,21 +856,24 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
         ctxLets := ctxLets.push (← `(Lean.Parser.Term.doSeqItem|
           let $x:ident := $(← withReactives (← `(rt)) rs (ctxValue c))))
       let mountArgs : Array Term := propArgs ++ ctxNames.map (fun (x : Ident) => (x : Term))
-      let mountFn := childFn cs `shiefMount
       let appendFn := ns "appendBatch"
       let clearFn := ns "clear"
       elabCommand (← `(command|
-        def $(ns "appendBatch"):ident (count : UInt32) (gen : UInt32 → $row) : $am Shief.Runtime.SlotId := fun rt => do
-          let parent := Shief.Runtime.NodeId.mk (rt.base.raw + $(lit cl.parentSlotOffset))
+        @[inline] def $(ns "appendBatchSeed"):ident {α : Type} [Inhabited α] (count : UInt32) (seed : α)
+            (step : α → UInt32 → α × $row) : $am (α × Shief.Runtime.SlotId) := fun rt => do
           let hb := rt.hBase + $(lit listOffsets[li]!)
+          let link ← ST.Ref.get $(childFn cs `shiefLink)
           $[$ctxLets]*
           let kc := rt.$tf
           let rt := { rt with $tf:ident := default }
-          let (s, kc) ← kc.append (fun slot r => do
-              let c ← $mountFn:ident parent Shief.Runtime.NodeId.none hb $mountArgs*
-              Shief.Runtime.OpBuf.setInstance c.base slot
-              pure c) gen count
-          pure (s, { rt with $tf:ident := kc })))
+          let (a, s, kc) ← kc.append ($(childFn cs `shiefMountInfo) link)
+            (fun _ base r => $(childFn cs `shiefInit) base hb link $mountArgs*)
+            $(childFn cs `shiefRecord) $(childFn cs `shiefRest) step count seed
+          pure ((a, s), { rt with $tf:ident := kc })))
+      elabCommand (← `(command|
+        @[inline] def $(ns "appendBatch"):ident (count : UInt32) (gen : UInt32 → $row) : $am Shief.Runtime.SlotId := fun rt => do
+          let ((_, s), rt) ← $(ns "appendBatchSeed"):ident count () (fun u i => (u, gen i)) rt
+          pure (s, rt)))
       elabCommand (← `(command| @[inline] def $(ns "add"):ident (r : $row) : $am Shief.Runtime.SlotId :=
         $(ns "appendBatch") 1 (fun _ => r)))
       elabCommand (← `(command| @[inline] def $(ns "push"):ident (r : $row) : $am Unit := fun rt => do
@@ -865,15 +923,12 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
     if let some b := mount? then
       elabCommand (← `(command| open $fxNs:ident in def $(mkIdent `shiefOnMount):ident : $am Unit := $b))
 
-    -- Initial render of shell bindings
-    let rtT ← `(rt)
     let sbT ← `(sb)
     let baseT ← `(base)
-    let initOps ← shellOps.mapM (shellOpTerm rtT sbT baseT rs)
-    elabCommand (← `(command| def $iRender:ident (rt : $st) : BaseIO Unit :=
-      let sb := rt.strBase
-      let base := rt.base.raw
-      $(← doSeq initOps)))
+
+    -- First render: the mount record
+    elabCommand (← `(command| def $(mkIdent `shiefRecord):ident (st : $st) : BaseIO Unit :=
+      $(← doSeq recWrites)))
 
 
     -- Unmount: release every handle of the instance and its subtree (`detach` also removes its DOM)
@@ -981,11 +1036,13 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
     for m in memoOrder do
       mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem|
         let $(mkIdent m.name) : $(m.kind.typeSyntax) := $(m.memo?.get!)))
+    -- Children are mounted after the record (`shiefRest`), with the values at that point
+    let mut restItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
     for c in cv.children, i in [:cv.children.size] do
-      let args := c.props.map (·.2) ++ c.sig.ctxNeeds.map ctxValue
-      mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem|
-        let $(childField i):ident ← ($(childFn c.sig (Name.mkSimple "shiefMount")) Shief.Runtime.NodeId.none
-          (Shief.Runtime.NodeId.mk (baseRaw + $(lit c.slotOffset))) (hBase + $(lit childOffsets[i]!)) $args*)))
+      let args ← (c.props.map (·.2) ++ c.sig.ctxNeeds.map ctxValue).mapM (withReactives (← `(st)) rs)
+      restItems := restItems.push (← `(Lean.Parser.Term.doSeqItem|
+        let st := { st with $(childField i):ident := ← ($(childFn c.sig (Name.mkSimple "shiefMount")) Shief.Runtime.NodeId.none
+          (Shief.Runtime.NodeId.mk (st.base.raw + $(lit c.slotOffset))) (st.hBase + $(lit childOffsets[i]!)) $args*) }))
     let mut stateVals : Array Term := #[← `(Shief.Runtime.NodeId.mk baseRaw), ← `(hBase), ← `(link.strBase), ← `(0), ← `(#[])]
     for r in rs do stateVals := stateVals.push (mkIdent r.name)
     for (_, ty, e) in vars do stateVals := stateVals.push (← `(($e : $ty)))
@@ -998,8 +1055,8 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
     for (_, cl) in compTables, li in [:compTables.size] do
       stateVals := stateVals.push (← `(Shief.Collection.KeyedComps.empty
         (Shief.Runtime.NodeId.mk (baseRaw + $(lit cl.parentSlotOffset))) (hBase + $(lit listOffsets[li]!))))
-    for _ in cv.children, i in [:cv.children.size] do
-      stateVals := stateVals.push (childField i)
+    for _ in cv.children do
+      stateVals := stateVals.push (← `(default))
     -- The mount hook runs after the first render; what it changes is flushed right away
     let mountTail ← if mount?.isSome then
         `(Lean.Parser.Term.doSeqItem| let st ← (do
@@ -1007,16 +1064,35 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
             let st := { st with outbox := #[] }
             if st.dirty != 0 then $iFlush:ident st else pure st))
       else `(Lean.Parser.Term.doSeqItem| let st := st)
+    let argIds : Array Term := (props ++ ctxRs).map fun p => mkIdent p.name
+    -- State of a new instance (no DOM work)
+    elabCommand (← `(command|
+      @[inline] def $(mkIdent `shiefInit):ident (baseRaw hBase : UInt32) (link : Shief.Runtime.Link)
+          $[$propBinders]* : $st := Id.run do
+        $[$mountItems]*
+        return ⟨$[$stateVals],*⟩))
+    -- After the record: children, then the mount hook
+    elabCommand (← `(command|
+      def $(mkIdent `shiefRest):ident (st : $st) : BaseIO $st := do
+        $[$restItems]*
+        $mountTail:doSeqItem
+        return st))
+    let leafT ← if isLeaf then `(true) else `(false)
+    elabCommand (← `(command|
+      @[inline] def $(mkIdent `shiefMountInfo):ident (link : Shief.Runtime.Link) : Shief.Collection.MountInfo :=
+        { tmpl := ⟨link.tmplBase.toUInt16⟩, stride := $(lit cv.shellTmpl.stride),
+          recU32 := $(lit recU32), recF64 := $(lit recF64), leaf := $leafT }))
+    -- One instance: a one-record `OP_MOUNT`
     elabCommand (← `(command|
       def $iMount:ident (parent anchor : Shief.Runtime.NodeId) (hBase : UInt32) $[$propBinders]* : BaseIO $st := do
         let link ← ST.Ref.get $iLink
         let baseRaw ← Shief.Runtime.OpBuf.allocNodesReuse $(lit cv.shellTmpl.stride)
-        Shief.Runtime.OpBuf.cloneTmpl ⟨link.tmplBase.toUInt16⟩ parent anchor ⟨baseRaw⟩ hBase
-        $[$mountItems]*
-        let st : $st := ⟨$[$stateVals],*⟩
-        ($iRender st)
-        $mountTail:doSeqItem
-        return st))
+        Shief.Runtime.OpBuf.mountHead ⟨link.tmplBase.toUInt16⟩ parent anchor 1 $(lit cv.shellTmpl.stride)
+          ⟨baseRaw⟩ hBase $(lit recU32) $(lit recF64)
+        let st := $(mkIdent `shiefInit):ident baseRaw hBase link $argIds*
+        $(mkIdent `shiefRecord):ident st
+        Shief.Runtime.OpBuf.mountEnd
+        $(mkIdent `shiefRest):ident st))
 
     -- Dispatch: own handler tags, then child ranges and list ranges (with message delivery)
     let mT : Term := mkIdent `shiefMsg
