@@ -339,7 +339,8 @@ structure CtxRef where
 structure CompSig where
   fullName     : Name
   props        : Array (Name × ValKind)
-  events       : Array (Name × Option ValKind)
+  /-- Event names, and whether each carries a payload. -/
+  events       : Array (Name × Bool)
   /-- Handler tags used by one instance, including its whole subtree. -/
   handlerCount : Nat
   /-- Contexts the instance must be given: the ones it reads plus the ones its

@@ -34,7 +34,7 @@ initialize shiefCtxExt : SimplePersistentEnvExtension CtxDecl (Array CtxDecl) �
 def findCtx? (env : Environment) (currNs query : Name) : Option CtxDecl :=
   resolveIn (shiefCtxExt.getState env) (·.ref.fullName) (·.shortName) currNs query
 
-/-- Context ids have the high bit set so they never collide with event tags. -/
+/-- A context's id: a hash of its full name. -/
 def ctxIdOf (n : Name) : Nat := (n.hash.toUInt32 ||| 0x80000000).toNat
 
 syntax (name := shiefContextCmd) "shief_context " ident " : " ident " := " term : command
@@ -43,8 +43,6 @@ syntax (name := shiefContextCmd) "shief_context " ident " : " ident " := " term 
 def elabShiefContext : CommandElab := fun stx => do
   let `(command| shief_context $x:ident : $ty:ident := $e) := stx | throwUnsupportedSyntax
   let kind ← ValKind.parse ty (← resolveGlobalConstNoOverload ty)
-  unless kind == .u32 || kind == .bool || kind == .f64 || kind == .str do
-    throwErrorAt ty "Shief: contexts must be UInt32, Bool, Float or String"
   let fullName := (← getCurrNamespace) ++ x.getId
   let defId := mkIdent (x.getId ++ `shiefDefault)
   elabCommand (← `(command| def $defId:ident : $ty := $e))

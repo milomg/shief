@@ -36,16 +36,6 @@ structure Link where
   deriving Inhabited
 @[inline] def SlotId.none     : SlotId     := ⟨INVALID_ID⟩
 
-/-- A message a component leaves for its parent: an event (`tag` = 1 + event index) or a
-    context write (`tag` = the context id, high bit set). The payload sits in the field
-    that matches its type. -/
-structure OutMsg where
-  tag : UInt32
-  u   : UInt32 := 0
-  f   : Float := 0
-  s   : String := ""
-  deriving Inhabited
-
 /-! ### Packed Unboxed `UInt32Array` (`lean_sarray_object`, `elem_size = 4`) -/
 
 opaque UInt32ArrayPointed : NonemptyType

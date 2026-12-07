@@ -102,7 +102,8 @@ structure ActionDecl where
 
 structure EventDecl where
   name    : Name
-  payload : Option ValKind
+  /-- The payload type, if the event carries one (any type). -/
+  payload : Option Ident
   deriving Inhabited
 
 /-! ### Small syntax helpers -/
@@ -315,19 +316,10 @@ private def ctxSetter (c : CtxRef) : Name := Name.mkSimple s!"shiefSetCtx_{c.id}
 /-- Name of a context the component only passes through (not readable by user code). -/
 private def ctxHidden (c : CtxRef) : Name := Name.mkSimple s!"shiefCtx✝{c.id}"
 
-/-- Term reading payload `m` (an `OutMsg`) as a value of kind `k`. -/
-private def msgPayload (m : Term) : ValKind → CommandElabM Term
-  | .str => `(($m).s)
-  | .bool => `((($m).u != 0))
-  | .f64 => `(($m).f)
-  | _ => `(($m).u)
-
-/-- `{ tag, u/f/s := v }` for a value of kind `k`. -/
-private def mkMsg (tag v : Term) : ValKind → CommandElabM Term
-  | .str => `(({ tag := $tag, s := $v } : Shief.Runtime.OutMsg))
-  | .bool => `(({ tag := $tag, u := if $v then 1 else 0 } : Shief.Runtime.OutMsg))
-  | .f64 => `(({ tag := $tag, f := $v } : Shief.Runtime.OutMsg))
-  | _ => `(({ tag := $tag, u := $v } : Shief.Runtime.OutMsg))
+/-- Constructor of a component's `Out` type (its messages to the parent) for event `e`. -/
+private def outEvent (e : Name) : Name := `Out ++ e
+/-- Constructor of `Out` for a write to context `c`. -/
+private def outCtx (c : CtxRef) : Name := `Out ++ Name.mkSimple s!"ctx_{c.id}"
 
 set_option maxHeartbeats 2000000 in
 private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyntax `shiefClause))
@@ -390,12 +382,7 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
     | `(shiefClause| event $x:ident $[: $ty?:ident]?) =>
       if isApp then throwErrorAt cl "Shief: shief_app cannot declare events"
       if events.any (·.name == x.getId) then throwErrorAt x s!"Shief: duplicate event '{x.getId}'"
-      let payload ← ty?.mapM fun ty => do
-        let k ← ValKind.parse ty (← resolveGlobalConstNoOverload ty)
-        unless k == .u32 || k == .bool || k == .str || k == .f64 do
-          throwErrorAt ty "Shief: event payloads must be UInt32, Bool, Float or String"
-        pure k
-      events := events.push { name := x.getId, payload }
+      events := events.push { name := x.getId, payload := ty? }
     | `(shiefClause| action $x:ident $ps:shiefParam* := $body) =>
       if actions.any (·.name == x.getId) then throwErrorAt x s!"Shief: duplicate action '{x.getId}'"
       let params ← ps.mapM fun p => do
@@ -555,7 +542,7 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
   let sig : CompSig := {
     fullName, handlerCount := nextTag
     props := props.map fun p => (p.name, p.kind)
-    events := events.map fun e => (e.name, e.payload)
+    events := events.map fun e => (e.name, e.payload.isSome)
     ctxNeeds
   }
   let childTypes := (cv.children.map (·.sig.fullName) ++ compTables.map (·.2.sig.fullName)).foldl
@@ -599,7 +586,7 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
       ← `(Parser.Command.structSimpleBinder| hBase : UInt32 := 0),
       ← `(Parser.Command.structSimpleBinder| strBase : UInt32 := 0),
       ← `(Parser.Command.structSimpleBinder| dirty : UInt64 := 0),
-      ← `(Parser.Command.structSimpleBinder| outbox : Array Shief.Runtime.OutMsg := #[])]
+      ← `(Parser.Command.structSimpleBinder| outbox : Array $(mkIdent `Out) := #[])]
     for r in rs do
       fields := fields.push (← `(Parser.Command.structSimpleBinder| $(mkIdent r.field):ident : $(r.kind.typeSyntax) := default))
     for (v, ty, _) in vars do
@@ -612,12 +599,26 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
         $(tblField t):ident : Shief.Collection.KeyedComps $(colsTy t) $(childState cl.sig) := default))
     for c in cv.children, i in [:cv.children.size] do
       fields := fields.push (← `(Parser.Command.structSimpleBinder| $(childField i):ident : $(childState c.sig) := default))
+    -- Out: what an instance sends to its parent (its events, and writes to contexts it uses
+    -- or passes through)
+    -- (`shiefNone` keeps a one-message `Out` from being represented as its bare payload,
+    -- which would box scalar payloads in the outbox array)
+    let mut outCtors : Array (TSyntax ``Lean.Parser.Command.ctor) :=
+      #[← `(Lean.Parser.Command.ctor| | $(mkIdent `shiefNone):ident)]
+    for e in events do
+      outCtors := outCtors.push (← match e.payload with
+        | some ty => `(Lean.Parser.Command.ctor| | $(mkIdent e.name):ident (v : $ty))
+        | none => `(Lean.Parser.Command.ctor| | $(mkIdent e.name):ident))
+    for c in ctxNeeds do
+      outCtors := outCtors.push (← `(Lean.Parser.Command.ctor|
+        | $(mkIdent (Name.mkSimple s!"ctx_{c.id}")):ident (v : $(c.kind.typeSyntax))))
+    elabCommand (← `(command| inductive $(mkIdent `Out):ident where $[$outCtors]*))
     elabCommand (← `(command| structure $st:ident where $[$fields]* deriving Inhabited))
     elabCommand (← `(command| abbrev $am:ident (α : Type) := StateT $st BaseIO α))
     elabCommand (← `(command| instance : Shief.Instance $st := ⟨fun s => s.base, fun s => s.hBase⟩))
 
     -- Outbox: messages for the parent
-    elabCommand (← `(command| @[inline] def $iBubble:ident (m : Shief.Runtime.OutMsg) : $am Unit := fun rt =>
+    elabCommand (← `(command| @[inline] def $iBubble:ident (m : $(mkIdent `Out)) : $am Unit := fun rt =>
       let ob := rt.outbox
       let rt := { rt with outbox := #[] }
       pure ((), { rt with outbox := ob.push m })))
@@ -644,8 +645,8 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
         let setId := mkIdent (r.name ++ (Name.mkSimple "set"))
         elabCommand (← `(command| @[inline] def $(mkIdent (r.name ++ (Name.mkSimple "get"))):ident : $am $ty :=
           fun rt => pure (rt.$f, rt)))
-        let msg ← mkMsg (lit c.id) (← `(v)) c.kind
-        elabCommand (← `(command| @[inline] def $setId:ident (v : $ty) : $am Unit := $iBubble $msg))
+        elabCommand (← `(command| @[inline] def $setId:ident (v : $ty) : $am Unit :=
+          $iBubble ($(mkIdent (outCtx c)) v)))
         elabCommand (← `(command| @[inline] def $(mkIdent (r.name ++ (Name.mkSimple "modify"))):ident (g : $ty → $ty) : $am Unit :=
           fun rt => $setId (g rt.$f) rt))
 
@@ -682,14 +683,12 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
         pure ((), { rt with $f:ident := g x })))
 
     -- Events: `ev.emit payload` queues a message for the parent's dispatch to deliver
-    for e in events, i in [:events.size] do
+    for e in events do
       let emitId := mkIdent (e.name ++ (Name.mkSimple "emit"))
+      let ctor := mkIdent (outEvent e.name)
       match e.payload with
-      | none => elabCommand (← `(command| @[inline] def $emitId:ident : $am Unit :=
-          $iBubble ({ tag := $(lit (i + 1)) } : Shief.Runtime.OutMsg)))
-      | some k =>
-        let msg ← mkMsg (lit (i + 1)) (← `(v)) k
-        elabCommand (← `(command| @[inline] def $emitId:ident (v : $(k.typeSyntax)) : $am Unit := $iBubble $msg))
+      | none => elabCommand (← `(command| @[inline] def $emitId:ident : $am Unit := $iBubble $ctor))
+      | some ty => elabCommand (← `(command| @[inline] def $emitId:ident (v : $ty) : $am Unit := $iBubble ($ctor v)))
 
     -- Shared table helpers
     let genTableCommon (t : TableDecl) (getField : Term) (sizeT slotAtT liveT : Term) : CommandElabM Unit := do
@@ -1023,20 +1022,29 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
     let mT : Term := mkIdent `shiefMsg
     -- Delivery of one child message `m`: a bound event handler, a write to a context
     -- provided here, or (for other contexts) a bubble to our own parent
-    let deliverChain (cs : CompSig) (evs : Array (Nat × Term)) : CommandElabM Term := do
-      let mut chain ← `(if ($mT).tag >= 0x80000000 then $iBubble $mT else pure ())
-      for (d, e) in provides do
-        let target? := if e.raw.isIdent then signals.find? (·.name == e.raw.getId) else none
-        let arm ← match target? with
-          | some s => do `($(mkIdent (s.name ++ (Name.mkSimple "set"))) $(← msgPayload mT d.ref.kind))
+    -- `none` when the child type sends nothing (its `Out` is empty)
+    let deliverChain (cs : CompSig) (evs : Array (Nat × Term)) : CommandElabM (Option Term) := do
+      let ctor (n : Name) : Ident := mkCIdent (cs.fullName ++ n)
+      let vT : Term := mkIdent `shiefV
+      let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+      for (en, hasPayload) in cs.events, idx in [:cs.events.size] do
+        let call ← match evs.find? (·.1 == idx) with
+          | some (_, h) => if hasPayload then do pure (← completeCall actions h vT).1 else pure h
           | none => `(pure ())
-        chain ← `(if ($mT).tag == $(lit d.ref.id) then $arm else $chain)
-      for (idx, h) in evs.reverse do
-        let call ← match cs.events[idx]!.2 with
-          | some k => do pure (← completeCall actions h (← msgPayload mT k)).1
-          | none => pure h
-        chain ← `(if ($mT).tag == $(lit (idx + 1)) then ($call : $am Unit) else $chain)
-      return chain
+        alts := alts.push (← if hasPayload
+          then `(Lean.Parser.Term.matchAltExpr| | $(ctor (outEvent en)) $(mkIdent `shiefV) => ($call : $am Unit))
+          else `(Lean.Parser.Term.matchAltExpr| | $(ctor (outEvent en)) => ($call : $am Unit)))
+      for c in cs.ctxNeeds do
+        let arm ← match provides.find? (·.1.ref.id == c.id) with
+          | some (_, e) =>
+            match (if e.raw.isIdent then signals.find? (·.name == e.raw.getId) else none) with
+            | some s => `($(mkIdent (s.name ++ (Name.mkSimple "set"))) $vT)
+            | none => `(pure ())
+          | none => `($iBubble ($(mkIdent (outCtx c)) $vT))
+        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(ctor (outCtx c)) $(mkIdent `shiefV) => ($arm : $am Unit)))
+      if alts.isEmpty then return none
+      alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(ctor (`Out ++ `shiefNone)) => (pure () : $am Unit)))
+      return some (← `(match $mT:term with $alts:matchAlt*))
     let mut chain ← `(pure ((), rt))
     for (t, cl) in compTables.reverse, li in (List.range compTables.size).reverse do
       let off := listOffsets[li]!
@@ -1044,6 +1052,14 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
       let cs := cl.sig
       let deliver ← deliverChain cs cl.events
       let sv := mkIdent cl.slotVar
+      let tail ← match deliver with
+        | none => `(let _ := r; pure ((), rt))
+        | some d => `(match r with
+          | none => pure ((), rt)
+          | some msgs =>
+            if msgs.isEmpty then pure ((), rt) else
+            let $sv:ident : Shief.Runtime.SlotId := Shief.Runtime.SlotId.mk s
+            (do for $(mkIdent `shiefMsg):ident in msgs do $d:term : $am Unit) rt)
       chain ← `(if tag > $(lit off) && tag <= $(lit (off + cs.handlerCount)) then do
           let s ← Shief.Runtime.In.routeNext
           let kc := rt.$tf
@@ -1054,17 +1070,16 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
               pure (ob, { c with outbox := #[] }))
             (fun c => c.dirty != 0) (Shief.Runtime.SlotId.mk s)
           let rt := { rt with $tf:ident := kc, dirty := if kc.hasDirty then rt.dirty ||| $sub else rt.dirty }
-          match r with
-          | none => pure ((), rt)
-          | some msgs =>
-            if msgs.isEmpty then pure ((), rt) else
-            let $sv:ident : Shief.Runtime.SlotId := Shief.Runtime.SlotId.mk s
-            (do for $(mkIdent `shiefMsg):ident in msgs do $deliver:term : $am Unit) rt
+          $tail:term
         else $chain)
     for c in cv.children.reverse, i in (List.range cv.children.size).reverse do
       let off := childOffsets[i]!
       let cf := childField i
       let deliver ← deliverChain c.sig c.events
+      let tail ← match deliver with
+        | none => `(let _ := msgs; pure ((), rt))
+        | some d => `(if msgs.isEmpty then pure ((), rt) else
+            (do for $(mkIdent `shiefMsg):ident in msgs do $d:term : $am Unit) rt)
       chain ← `(if tag > $(lit off) && tag <= $(lit (off + c.sig.handlerCount)) then do
           let c := rt.$cf
           let rt := { rt with $cf:ident := default }
@@ -1072,8 +1087,7 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
           let msgs := c.outbox
           let c := { c with outbox := #[] }
           let rt := { rt with $cf:ident := c, dirty := if c.dirty != 0 then rt.dirty ||| $sub else rt.dirty }
-          if msgs.isEmpty then pure ((), rt) else
-          (do for $(mkIdent `shiefMsg):ident in msgs do $deliver:term : $am Unit) rt
+          $tail:term
         else $chain)
     let payloadT ← `(shiefPayload)
     for hb in cv.handlers.reverse do
