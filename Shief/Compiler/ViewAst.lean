@@ -398,14 +398,6 @@ structure ChildBinding where
   stx        : Syntax
   deriving Inhabited
 
-/-- Where a component-list instance's prop comes from. -/
-inductive PropSrc where
-  /-- A row field (`row.f`): pushed into the instance when the field changes. -/
-  | field (name : Name)
-  /-- A constant expression (no row or reactive references). -/
-  | const (e : Term)
-  deriving Inhabited
-
 /-- `<For each={t} as=(row, slot)><Comp p={row.f} on:e={h slot} /></For>`. -/
 structure CompListBinding where
   tableName        : Name
@@ -414,7 +406,9 @@ structure CompListBinding where
   slotVar          : Name
   parentSlotOffset : Nat
   sig              : CompSig
-  props            : Array (Name × PropSrc)   -- in `sig.props` order
+  /-- Any expression, in `sig.props` order; it may read `rowVar`'s fields, `slotVar` and
+      the parent's reactives (see `Component.lean`, list props). -/
+  props            : Array (Name × Term)
   events           : Array (Nat × Term)
   stx              : Syntax
   deriving Inhabited
@@ -649,19 +643,12 @@ private def lowerCompList (r : Resolvers) (tblName : Name) (schema : StoreSchema
     throwErrorAt stx s!"Shief: <{tag}> does not take children"
   let some sig ← r.comp tag.toName
     | throwErrorAt stx s!"Shief: unknown component <{tag}>"
-  let mut given : Array (Name × PropSrc × Syntax) := #[]
+  let mut given : Array (Name × Term × Syntax) := #[]
   let mut events : Array (Nat × Term) := #[]
   for a in attrs do
     match a with
-    | .staticAttr k v astx => given := given.push (Name.mkSimple k, .const ⟨Syntax.mkStrLit v⟩, astx)
-    | .dynAttr k e astx =>
-      let src : PropSrc := match matchRowField? rowVar e with
-        | some f => .field f
-        | none => .const e
-      if let .const ce := src then
-        if (collectSyntaxIdents ce.raw).any (fun n => n == rowVar || n.getRoot == rowVar || n == slotVar) then
-          throwErrorAt astx s!"Shief: a prop of <{tag}> inside <For> must be a row field ('{rowVar}.field') or a constant"
-      given := given.push (Name.mkSimple k, src, astx)
+    | .staticAttr k v astx => given := given.push (Name.mkSimple k, ⟨Syntax.mkStrLit v⟩, astx)
+    | .dynAttr k e astx => given := given.push (Name.mkSimple k, e, astx)
     | .event ev e astx =>
       let some idx := sig.events.findIdx? (·.1 == Name.mkSimple ev)
         | throwErrorAt astx s!"Shief: <{tag}> has no event '{ev}'"
@@ -671,15 +658,10 @@ private def lowerCompList (r : Resolvers) (tblName : Name) (schema : StoreSchema
   for (k, _, astx) in given do
     unless sig.props.any (·.1 == k) do
       throwErrorAt astx s!"Shief: <{tag}> has no prop '{k}'"
-  let props ← sig.props.mapM fun (k, kind) => do
-    let some (_, src, astx) := given.find? (·.1 == k)
+  let props ← sig.props.mapM fun (k, _) => do
+    let some (_, e, _) := given.find? (·.1 == k)
       | throwErrorAt stx s!"Shief: <{tag}> is missing prop '{k}'"
-    if let .field f := src then
-      let some sf := schema.findField? f
-        | throwErrorAt astx s!"Shief: unknown field '{f}' on store '{schema.shortName}'"
-      unless sf.kind == kind do
-        throwErrorAt astx s!"Shief: field '{f}' does not have the type of prop '{k}'"
-    pure (k, src)
+    pure (k, e)
   return { tableName := tblName, rowSchema := schema, rowVar, slotVar, parentSlotOffset := parentSlot,
            sig, props, events, stx }
 

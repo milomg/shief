@@ -366,6 +366,66 @@ private def outEvent (e : Name) : Name := `Out ++ e
 /-- Constructor of `Out` for a write to context `c`. -/
 private def outCtx (c : CtxRef) : Name := `Out ++ Name.mkSimple s!"ctx_{c.id}"
 
+/-- The hidden signal behind `t.selectSlot` / `t.isSelected` (the selected slot's raw id). -/
+private def selSignal (t : Name) : Name := Name.mkSimple s!"{t}✝sel"
+
+/-- Rewrites `t.isSelected slot` (for the list's own `slot`) to `slot.raw == t✝sel`. -/
+private partial def rewriteIsSelected (t slotVar : Name) (stx : Syntax) : Syntax :=
+  if matchIsSelected? t slotVar ⟨stx⟩ then
+    Syntax.node SourceInfo.none ``Lean.Parser.Term.paren #[Syntax.atom .none "(",
+      Syntax.node .none `«term_==_» #[mkIdentFrom stx (slotVar ++ `raw), Syntax.atom .none "==",
+        mkIdent (selSignal t)], Syntax.atom .none ")"]
+  else match stx with
+    | .node info kind args => .node info kind (args.map (rewriteIsSelected t slotVar))
+    | s => s
+
+/-- How a list instance's prop is computed and kept current (see `ListProp`). -/
+private structure ListProp where
+  /-- The child's setter (`shiefSetProp_p` or `shiefSetCtx_id`). -/
+  setter : Name
+  expr   : Term
+  /-- `slot.raw == key` with `key` reading only the parent's reactives: pushed to the old
+      and new key's instance when `key` changes. The index names its `selPrev` field. -/
+  sel?   : Option (Term × Nat) := none
+  /-- Row fields the expression reads (`row.f`). -/
+  fields : Array Name := #[]
+  usesSlot : Bool := false
+  deriving Inhabited
+
+/-- A list prop's value for one instance: its expression with `row := rowT` and
+    `slot := ⟨slotT⟩` bound when it reads them. -/
+private def listPropAt (rowVar slotVar : Name) (lp : ListProp) (rowT slotT : Term) : CommandElabM Term := do
+  let mut e := lp.expr
+  if lp.usesSlot then e ← `(let $(mkIdent slotVar) : Shief.Runtime.SlotId := ⟨$slotT⟩; $e)
+  if !lp.fields.isEmpty then e ← `(let $(mkIdent rowVar) := $rowT; $e)
+  pure e
+
+/-- Row fields read by `e` (`row.f`, or every field for a bare `row`) and whether it reads `slot`. -/
+private def rowSlotRefs (rowVar slotVar : Name) (schema : StoreSchema) (e : Term) : Array Name × Bool :=
+  go e.raw (#[], false)
+where
+  go (s : Syntax) (acc : Array Name × Bool) : Array Name × Bool :=
+    match s with
+    | .ident _ _ val _ =>
+      let (fs, sl) := acc
+      let sl := sl || val.getRoot == slotVar
+      if val == rowVar then (schema.fields.map (·.name), sl)
+      else if val.getRoot == rowVar then
+        match val.components[1]? with
+        | some f => (if fs.contains f then fs else fs.push f, sl)
+        | none => (fs, sl)
+      else (fs, sl)
+    | .node _ _ args => args.foldl (fun a c => go c a) acc
+    | _ => acc
+
+/-- `slot.raw == key` / `key == slot.raw` (possibly parenthesized) → `key`. -/
+private partial def matchSelector? (slotVar : Name) (e : Term) : Option Term :=
+  let isSlotRaw (t : Term) : Bool := t.raw.isIdent && t.raw.getId == slotVar ++ `raw
+  match e with
+  | `(($x)) => matchSelector? slotVar x
+  | `($a == $b) => if isSlotRaw a then some b else if isSlotRaw b then some a else none
+  | _ => none
+
 set_option maxHeartbeats 2000000 in
 private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyntax `shiefClause))
     (manifest? : Option (TSyntax `str)) : CommandElabM Unit := do
@@ -460,6 +520,18 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
       | none => ctxHidden c
     { name := nm, kind := c.kind, field := ctxField c, bit := 0, isProp := true, stx := stx }
 
+  -- Lists of components get a hidden selection signal when `t.isSelected` / `t.selectSlot`
+  -- is used (`t.isSelected slot` in a prop is then a keyed selector, see `ListProp`)
+  let mut selTables : Array Name := #[]
+  for cl in cv.compLists do
+    let t := cl.tableName
+    let srcs := actions.map (·.body.raw) ++ mount?.toArray.map (·.raw) ++ cl.props.map (·.2.raw)
+    let ids := srcs.foldl (fun acc s => collectSyntaxIdents s acc) #[]
+    if ids.any (fun n => n == t ++ `isSelected || n == t ++ `selectSlot || n == t ++ `selected) then
+      selTables := selTables.push t
+      signals := signals.push { name := selSignal t, kind := .u32, field := fld "sig_" (selSignal t), bit := 0,
+                                init? := some (← `(Shief.Runtime.INVALID_ID)), stx := cl.stx }
+
   -- 4. Dirty bits: props, contexts, signals, memos, then row selections
   let mut rs : Array Reactive := #[]
   for r in props ++ ctxRs ++ signals ++ memos do
@@ -472,6 +544,14 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
     match provides.find? (·.1.ref.id == c.id) with
     | some (_, e) => e
     | none => mkIdent (ctxReactive c).name
+  -- `let x := rt.sig_x` for each reactive the expressions read (bound outside of closures,
+  -- so that a closure captures values and not the state)
+  let hoist (rtT : Term) (es : Array Term) : CommandElabM (Array (TSyntax `Lean.Parser.Term.doSeqItem)) := do
+    let ids := es.foldl (fun acc e => collectSyntaxIdents e.raw acc) #[]
+    rs.filterMapM fun r =>
+      if ids.contains r.name then
+        some <$> `(Lean.Parser.Term.doSeqItem| let $(mkIdent r.name) := ($rtT).$(mkIdent r.field))
+      else pure none
   for (d, e) in provides do
     let k ← inferKind rs e
     unless k == d.ref.kind do throwErrorAt e s!"Shief: '{d.shortName}' has a different type"
@@ -542,11 +622,30 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
       throwErrorAt t.stx s!"Shief: table '{t.name}' must be rendered by exactly one <For>"
     if let some fl := rowsFor[0]? then rowTables := rowTables.push (t, fl)
     if let some cl := compsFor[0]? then
-      for (pn, src) in cl.props do
-        if let .const e := src then
-          if depMask rs e != 0 then
-            throwErrorAt e s!"Shief: prop '{pn}' of a <For> instance must be a row field or a constant; pass shared values with a context"
       compTables := compTables.push (t, cl)
+  -- List props: any expression over the row, the slot and this component's reactives
+  let mut listProps : Array (Array ListProp) := #[]
+  let mut nSel := 0
+  for (t, cl) in compTables do
+    let feeds : Array (Name × Term) :=
+      cl.props.map (fun (p, e) => (fld "shiefSetProp_" p, e)) ++
+      cl.sig.ctxNeeds.map fun x => (ctxSetter x, ctxValue x)
+    let mut lps : Array ListProp := #[]
+    for (setter, e0) in feeds do
+      let e : Term := if selTables.contains t.name then ⟨rewriteIsSelected t.name cl.slotVar e0.raw⟩ else e0
+      let (fields, usesSlot) := rowSlotRefs cl.rowVar cl.slotVar t.schema e
+      for f in fields do
+        unless t.schema.fields.any (·.name == f) do
+          throwErrorAt e0 s!"Shief: unknown field '{f}' on store '{t.schema.shortName}'"
+      let sel? := (matchSelector? cl.slotVar e).filter fun k =>
+        let (kf, ks) := rowSlotRefs cl.rowVar cl.slotVar t.schema k
+        kf.isEmpty && !ks
+      match sel? with
+      | some k =>
+        lps := lps.push { setter, expr := e, sel? := some (k, nSel) }
+        nSel := nSel + 1
+      | none => lps := lps.push { setter, expr := e, fields, usesSlot }
+    listProps := listProps.push lps
 
   -- 8. Handler tags: view handlers, then callbacks (actions with at most one parameter
   --    named as an argument), then one range per child instance and per component list
@@ -654,6 +753,10 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
         $(tblField t):ident : Shief.Collection.KeyedComps $(colsTy t) $(childState cl.sig) := default))
     for c in cv.children, i in [:cv.children.size] do
       fields := fields.push (← `(Parser.Command.structSimpleBinder| $(childField i):ident : $(childState c.sig) := default))
+    -- The key each list selector last rendered
+    for k in [:nSel] do
+      fields := fields.push (← `(Parser.Command.structSimpleBinder|
+        $(mkIdent (Name.mkSimple s!"selPrev_{k}")):ident : UInt32 := Shief.Runtime.INVALID_ID))
     -- Out: what an instance sends to its parent (its events, and writes to contexts it uses
     -- or passes through)
     -- (`shiefNone` keeps a one-message `Out` from being represented as its bare payload,
@@ -845,17 +948,27 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
             pure ((), { rt with $tf:ident := kc, dirty := rt.dirty ||| $sub })))
       genTableCommon t (← `(Shief.Collection.KeyedComps.getField)) (← `(Shief.Collection.KeyedComps.size))
         (← `(Shief.Collection.KeyedComps.slotAt)) (← `(Shief.Collection.KeyedComps.isLive))
-      -- Mount: props from the row (or constants), contexts from this component's state
+      -- Mount: each prop's expression, with the row, the slot and this component's reactives
+      let lps := listProps[li]!
       let rT ← `(r)
-      let propArgs ← cl.props.mapM fun (_, src) => match src with
-        | .field f => `(($rT).$(mkIdent f))
-        | .const e => pure e
-      let ctxNames : Array Ident := cs.ctxNeeds.mapIdx fun i _ => mkIdent (Name.mkSimple s!"cx{i}")
-      let mut ctxLets : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-      for c in cs.ctxNeeds, x in ctxNames do
-        ctxLets := ctxLets.push (← `(Lean.Parser.Term.doSeqItem|
-          let $x:ident := $(← withReactives (← `(rt)) rs (ctxValue c))))
-      let mountArgs : Array Term := propArgs ++ ctxNames.map (fun (x : Ident) => (x : Term))
+      let sT ← `(s)
+      let bindRowSlot (lp : ListProp) (rowT : Term) := listPropAt cl.rowVar cl.slotVar lp rowT sT
+      let mut preLets ← hoist (← `(rt)) (lps.filterMap fun lp => if lp.sel?.isNone then some lp.expr else none)
+      let mut mountArgs : Array Term := #[]
+      for lp in lps, i in [:lps.size] do
+        match lp.sel? with
+        | some (_, k) =>
+          let x := mkIdent (Name.mkSimple s!"shiefSelPrev{k}")
+          preLets := preLets.push (← `(Lean.Parser.Term.doSeqItem|
+            let $x:ident := rt.$(mkIdent (Name.mkSimple s!"selPrev_{k}")):ident))
+          mountArgs := mountArgs.push (← `(($sT == $x)))
+        | none =>
+          if lp.fields.isEmpty && !lp.usesSlot then
+            let x := mkIdent (Name.mkSimple s!"shiefPv{i}")
+            preLets := preLets.push (← `(Lean.Parser.Term.doSeqItem| let $x:ident := $(lp.expr)))
+            mountArgs := mountArgs.push x
+          else
+            mountArgs := mountArgs.push (← bindRowSlot lp rT)
       let appendFn := ns "appendBatch"
       let clearFn := ns "clear"
       elabCommand (← `(command|
@@ -863,11 +976,11 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
             (step : α → UInt32 → α × $row) : $am (α × Shief.Runtime.SlotId) := fun rt => do
           let hb := rt.hBase + $(lit listOffsets[li]!)
           let link ← ST.Ref.get $(childFn cs `shiefLink)
-          $[$ctxLets]*
+          $[$preLets]*
           let kc := rt.$tf
           let rt := { rt with $tf:ident := default }
           let (a, s, kc) ← kc.append ($(childFn cs `shiefMountInfo) link)
-            (fun _ base r => $(childFn cs `shiefInit) base hb link $mountArgs*)
+            (fun $sT base $rT => $(childFn cs `shiefInit) base hb link $mountArgs*)
             $(childFn cs `shiefRecord) $(childFn cs `shiefRest) step count seed
           pure ((a, s), { rt with $tf:ident := kc })))
       elabCommand (← `(command|
@@ -882,34 +995,50 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
       let unmountT ← `($(childFn cs `shiefUnmount))
       elabCommand (← `(command| def $(ns "removeSlot"):ident (slot : Shief.Runtime.SlotId) : $am Unit :=
         $withId (Shief.Collection.KeyedComps.removeSlot (fun c => $unmountT c true) slot)))
-      elabCommand (← `(command| def $(ns "clear"):ident : $am Unit :=
-        $withId (Shief.Collection.KeyedComps.clear (fun c => $unmountT c false))))
+      if selTables.contains t.name then
+        let selSet := mkIdent (selSignal t.name ++ (Name.mkSimple "set"))
+        let selF := mkIdent (fld "sig_" (selSignal t.name))
+        elabCommand (← `(command| def $(ns "clear"):ident : $am Unit := fun rt => do
+          let ((), rt) ← ($withId:ident (Shief.Collection.KeyedComps.clear (fun c => $unmountT c false))) rt
+          ($selSet:ident Shief.Runtime.INVALID_ID) rt))
+        elabCommand (← `(command| @[inline] def $(ns "selectSlot"):ident (slot : Shief.Runtime.SlotId) : $am Unit := fun rt =>
+          if Shief.Collection.KeyedComps.isLive rt.$tf slot then $selSet slot.raw rt else pure ((), rt)))
+        elabCommand (← `(command| @[inline] def $(ns "isSelected"):ident (slot : Shief.Runtime.SlotId) : $am Bool := fun rt =>
+          pure (slot.raw == rt.$selF, rt)))
+        elabCommand (← `(command| @[inline] def $(ns "selected"):ident : $am Shief.Runtime.SlotId := fun rt =>
+          pure (⟨rt.$selF⟩, rt)))
+      else
+        elabCommand (← `(command| def $(ns "clear"):ident : $am Unit :=
+          $withId (Shief.Collection.KeyedComps.clear (fun c => $unmountT c false))))
       elabCommand (← `(command| @[inline] def $(ns "replaceAll"):ident (count : UInt32) (gen : UInt32 → $row) : $am Unit := fun rt => do
         let ((), rt) ← $clearFn:ident rt
         let (_, rt) ← $appendFn:ident count gen rt
         pure ((), rt)))
       elabCommand (← `(command| def $(ns "moveToEnd"):ident (slot : Shief.Runtime.SlotId) : $am Unit :=
         $withId (Shief.Collection.KeyedComps.moveToEnd (fun c => c.base) slot)))
+      -- Writing a field recomputes the props that read it, from the updated columns
       for sf in t.schema.fields do
         let ty := sf.kind.typeSyntax
         let colTy ← sf.kind.colTypeSyntax
         let col := mkIdent sf.colName
-        let boundProps := cl.props.filter fun (_, src) => match src with
-          | .field f => f == sf.name
-          | _ => false
+        let bound := lps.filter fun lp => lp.sel?.isNone && lp.fields.contains sf.name
         let mut pushBody ← `(c)
-        for (pn, _) in boundProps do
-          pushBody ← `($(childFn cs (fld "shiefSetProp_" pn)) $pushBody v)
-        let boundT ← if boundProps.isEmpty then `(false) else `(true)
+        for lp in bound do
+          pushBody ← `($(childFn cs lp.setter) $pushBody $(← bindRowSlot lp (← `(Shief.Collection.RowStore.getRow cols $sT))))
+        let lets ← hoist (← `(rt)) (bound.map (·.expr))
+        let boundT ← if bound.isEmpty then `(false) else `(true)
         let modifyField ← `(Shief.Collection.KeyedComps.modifyField (Col := $colTy) (α := $ty)
-          (fun c => c.$col) (fun c x => { c with $col:ident := x }) $boundT (fun c v => $pushBody))
-        elabCommand (← `(command| def $(ns s!"set_{sf.name}"):ident (slot : Shief.Runtime.SlotId) (v : $ty) : $am Unit :=
-          $withId ($modifyField slot fun _ => v)))
-        elabCommand (← `(command| def $(ns s!"modify_{sf.name}"):ident (slot : Shief.Runtime.SlotId) (g : $ty → $ty) : $am Unit :=
-          $withId ($modifyField slot g)))
+          (fun c => c.$col) (fun c x => { c with $col:ident := x }) $boundT (fun cols $sT c => $pushBody))
+        elabCommand (← `(command| def $(ns s!"set_{sf.name}"):ident (slot : Shief.Runtime.SlotId) (v : $ty) : $am Unit := fun rt => do
+          $[$lets]*
+          ($withId:ident ($modifyField slot fun _ => v)) rt))
+        elabCommand (← `(command| def $(ns s!"modify_{sf.name}"):ident (slot : Shief.Runtime.SlotId) (g : $ty → $ty) : $am Unit := fun rt => do
+          $[$lets]*
+          ($withId:ident ($modifyField slot g)) rt))
         if sf.kind == .bool then
-          elabCommand (← `(command| def $(ns s!"toggle_{sf.name}"):ident (slot : Shief.Runtime.SlotId) : $am Unit :=
-            $withId ($modifyField slot (!·))))
+          elabCommand (← `(command| def $(ns s!"toggle_{sf.name}"):ident (slot : Shief.Runtime.SlotId) : $am Unit := fun rt => do
+            $[$lets]*
+            ($withId:ident ($modifyField slot (!·))) rt))
 
     -- User actions (with `Shief` open), then the mount hook
     let fxNs := mkIdent `Shief
@@ -998,19 +1127,47 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
           $cur:ident := { $cur with $cf:ident := default }
           let c ← ($(childFn c.sig (Name.mkSimple "shiefFlush")) c)
           $cur:ident := { $cur with $cf:ident := c }))
+    -- List props that read this component's reactives: a selector pushes to the old and
+    -- new key's instance; any other prop is recomputed for every live instance
+    for (t, cl) in compTables, li in [:compTables.size] do
+      let tf := tblField t
+      let sT ← `(s)
+      for lp in listProps[li]! do
+        let setter := childFn cl.sig lp.setter
+        match lp.sel? with
+        | some (key, k) =>
+          let dm := depMask rs key
+          if dm == 0 then continue
+          let lets ← hoist curT #[key]
+          let selF := mkIdent (Name.mkSimple s!"selPrev_{k}")
+          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
+            if ($mask &&& $(← u64Lit dm)) != 0 then
+              $[$lets]*
+              let v : UInt32 := $key
+              let p := ($cur).$selF
+              if v != p then
+                let kc := ($cur).$tf
+                $cur:ident := { $cur with $tf:ident := default }
+                $cur:ident := { $cur with
+                  $tf:ident := (kc.modifyAt (fun c => $setter c false) p).modifyAt (fun c => $setter c true) v,
+                  $selF:ident := v }))
+        | none =>
+          let dm := depMask rs lp.expr
+          if dm == 0 then continue
+          let lets ← hoist curT #[lp.expr]
+          let f ← if lp.fields.isEmpty && !lp.usesSlot then
+              `(let v := $(lp.expr); fun _ _ c => $setter c v)
+            else
+              `(fun cols $sT c => $setter c $(← listPropAt cl.rowVar cl.slotVar lp
+                  (← `(Shief.Collection.RowStore.getRow cols $sT)) sT))
+          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
+            if ($mask &&& $(← u64Lit dm)) != 0 then
+              $[$lets]*
+              let kc := ($cur).$tf
+              $cur:ident := { $cur with $tf:ident := default }
+              $cur:ident := { $cur with $tf:ident := kc.mapLive ($f) }))
     for (t, cl) in compTables do
       let tf := tblField t
-      for x in cl.sig.ctxNeeds do
-        let e := ctxValue x
-        let dm := depMask rs e
-        if dm == 0 then continue
-        let v ← withReactives curT rs e
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-          if ($mask &&& $(← u64Lit dm)) != 0 then
-            let v := $v
-            let kc := ($cur).$tf
-            $cur:ident := { $cur with $tf:ident := default }
-            $cur:ident := { $cur with $tf:ident := kc.mapLive (fun c => $(childFn cl.sig (ctxSetter x)) c v) }))
       flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
         if (($cur).$tf).hasDirty then
           let kc := ($cur).$tf
@@ -1057,6 +1214,10 @@ private def elabComponent (stx : Syntax) (nameId : Ident) (clauses : Array (TSyn
         (Shief.Runtime.NodeId.mk (baseRaw + $(lit cl.parentSlotOffset))) (hBase + $(lit listOffsets[li]!))))
     for _ in cv.children do
       stateVals := stateVals.push (← `(default))
+    -- Each selector's key, as first rendered
+    for lps in listProps do
+      for lp in lps do
+        if let some (key, _) := lp.sel? then stateVals := stateVals.push (← `(($key : UInt32)))
     -- The mount hook runs after the first render; what it changes is flushed right away
     let mountTail ← if mount?.isSome then
         `(Lean.Parser.Term.doSeqItem| let st ← (do

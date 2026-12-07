@@ -18,6 +18,8 @@ class RowStore (Cols : Type) (Row : outParam Type) where
   emptyCols : UInt32 → Cols
   pushRow   : Cols → Row → Cols
   clearCols : Cols → Cols
+  /-- The row stored at `slot`. -/
+  getRow    : @& Cols → UInt32 → Row
 
 /-- Empties an array in place, keeping its capacity. -/
 partial def clearArray {α : Type} (a : Array α) : Array α :=
@@ -448,11 +450,12 @@ def KeyedComps.clear {Row : Type} [Inhabited S] [RowStore Cols Row] (release : S
   let ⟨parent, _, sts, ord, s2v, cols, q, d, hBase⟩ := kc
   return ⟨parent, 0, clearArray sts, ord.clear, s2v.clear, RowStore.clearCols cols, q.clear, d.clear, hBase⟩
 
-/-- Updates one field of one row and, when the field is bound to a child prop, pushes
-    the new value into the instance (`push` marks it dirty) and queues it for flush. -/
+/-- Updates one field of one row. When a prop of the instance reads the field (`bound`),
+    `push cols slot st` recomputes those props from the updated columns, and the instance
+    is queued for flush. -/
 @[specialize col setCol push f]
 def KeyedComps.modifyField {Col α : Type} [Inhabited Col] [Inhabited S] [Column Col α]
-    (col : Cols → Col) (setCol : Cols → Col → Cols) (bound : Bool) (push : S → α → S)
+    (col : Cols → Col) (setCol : Cols → Col → Cols) (bound : Bool) (push : Cols → UInt32 → S → S)
     (slot : SlotId) (f : α → α) (kc : KeyedComps Cols S) : BaseIO (KeyedComps Cols S) := do
   let live := kc.isLive slot
   let ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩ := kc
@@ -460,33 +463,48 @@ def KeyedComps.modifyField {Col α : Type} [Inhabited Col] [Inhabited S] [Column
   let c := col cols
   let cols := setCol cols default
   let c ← Column.modify c slot.raw f (fun _ => pure ())
-  let v : α := Column.get c slot.raw
   let cols := setCol cols c
   if !bound then return ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩
   let i := slot.raw.toNat
   let st := sts[i]!
   let sts := sts.set! i default
-  let sts := sts.set! i (push st v)
+  let sts := sts.set! i (push cols slot.raw st)
   let (q, d) := enqueue q d slot.raw
   return ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩
 
+/-- Applies `f` to the instance at `slot`, if it is live, and queues it. -/
 @[specialize f]
-private partial def compMapLoop [Inhabited S] (f : S → S) (i len : UInt32) (ord : @& UInt32Array)
-    (sts : Array S) (q d : UInt32Array) : Array S × UInt32Array × UInt32Array :=
+def KeyedComps.modifyAt [Inhabited S] (f : S → S) (slot : UInt32) (kc : KeyedComps Cols S)
+    : KeyedComps Cols S :=
+  let live := kc.isLive ⟨slot⟩
+  let ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩ := kc
+  if !live then ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩ else
+  let i := slot.toNat
+  let st := sts[i]!
+  let sts := sts.set! i default
+  let (q, d) := enqueue q d slot
+  ⟨parent, len, sts.set! i (f st), ord, s2v, cols, q, d, hBase⟩
+
+@[specialize f]
+private partial def compMapLoop [Inhabited S] (f : Cols → UInt32 → S → S) (cols : @& Cols)
+    (i len : UInt32) (ord : @& UInt32Array) (sts : Array S) (q d : UInt32Array)
+    : Array S × UInt32Array × UInt32Array :=
   if i < len then
     let slot := ord.uget i
     let st := sts[slot.toNat]!
     let sts := sts.set! slot.toNat default
-    let sts := sts.set! slot.toNat (f st)
+    let sts := sts.set! slot.toNat (f cols slot st)
     let (q, d) := enqueue q d slot
-    compMapLoop f (i + 1) len ord sts q d
+    compMapLoop f cols (i + 1) len ord sts q d
   else (sts, q, d)
 
-/-- Applies `f` (e.g. a context setter) to every live instance and queues them all. -/
+/-- Applies `f cols slot` to every live instance and queues them all (props that read
+    the parent's reactives are pushed this way when those change). -/
 @[specialize f]
-def KeyedComps.mapLive [Inhabited S] (f : S → S) (kc : KeyedComps Cols S) : KeyedComps Cols S :=
+def KeyedComps.mapLive [Inhabited S] (f : Cols → UInt32 → S → S) (kc : KeyedComps Cols S)
+    : KeyedComps Cols S :=
   let ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩ := kc
-  let (sts, q, d) := compMapLoop f 0 len ord sts q d
+  let (sts, q, d) := compMapLoop f cols 0 len ord sts q d
   ⟨parent, len, sts, ord, s2v, cols, q, d, hBase⟩
 
 @[specialize flush]
