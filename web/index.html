@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shief (Lean 4 → WASM) — Benchmark</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.42857143;
+      color: #333;
+      background-color: #fff;
+    }
+    .container {
+      width: 100%;
+      max-width: 1170px;
+      margin: 0 auto;
+      padding: 0 15px;
+    }
+    .jumbotron {
+      padding: 36px 40px;
+      margin: 16px 0 24px;
+      background-color: #eee;
+      border-radius: 6px;
+    }
+    .jumbotron h1 {
+      margin: 0;
+      font-size: 36px;
+      font-weight: 500;
+      line-height: 1.1;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      margin: 0 -10px;
+      align-items: center;
+    }
+    .col-md-6 {
+      width: 50%;
+      padding: 0 10px;
+    }
+    .col-sm-6 {
+      width: 50%;
+      padding: 0 6px;
+    }
+    .smallpad {
+      padding-top: 5px;
+      padding-bottom: 5px;
+    }
+    .btn {
+      display: inline-block;
+      padding: 6px 12px;
+      font-size: 14px;
+      font-weight: 400;
+      line-height: 1.42857143;
+      text-align: center;
+      white-space: nowrap;
+      vertical-align: middle;
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      user-select: none;
+    }
+    .btn-primary {
+      color: #fff;
+      background-color: #337ab7;
+      border-color: #2e6da4;
+    }
+    .btn-primary:hover {
+      background-color: #286090;
+      border-color: #204d74;
+    }
+    .btn-block {
+      display: block;
+      width: 100%;
+    }
+    .table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 20px;
+    }
+    .table td {
+      padding: 8px;
+      line-height: 1.42857143;
+      vertical-align: top;
+      border-top: 1px solid #ddd;
+    }
+    .table-striped > tbody > tr:nth-of-type(odd) {
+      background-color: #f9f9f9;
+    }
+    .table-hover > tbody > tr:hover {
+      background-color: #f5f5f5;
+    }
+    .table > tbody > tr.danger > td {
+      background-color: #f2dede;
+    }
+    .table > tbody > tr.danger:hover > td {
+      background-color: #ebcccc;
+    }
+    .col-md-1 { width: 8.3333%; }
+    .col-md-4 { width: 33.3333%; }
+    .col-md-6 { width: 50%; }
+    .test-data a {
+      color: #337ab7;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .test-data a:hover {
+      color: #23527c;
+      text-decoration: underline;
+    }
+    .glyphicon {
+      display: inline-block;
+      font-style: normal;
+      font-weight: 700;
+      line-height: 1;
+    }
+    .glyphicon-remove::before {
+      content: "\00d7";
+      font-size: 16px;
+    }
+    #perf-bar {
+      position: fixed;
+      right: 12px;
+      bottom: 12px;
+      background: rgba(20, 24, 32, 0.92);
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      padding: 8px 12px;
+      border-radius: 6px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+      z-index: 1000;
+    }
+    #perf-bar .val { color: #7ee787; font-weight: 600; }
+    #perf-bar .err { color: #ff7b72; }
+    .nav-bar {
+      max-width: 1170px;
+      margin: 12px auto 0;
+      padding: 0 15px;
+      font-size: 13px;
+    }
+    .nav-bar a { color: #337ab7; text-decoration: none; font-weight: 500; }
+    .nav-bar a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="nav-bar">
+    <strong>Shief Apps:</strong>
+    <span>10k Keyed Benchmark</span> ·
+    <a href="./todo.html">Counter &amp; Todo</a>
+  </div>
+  <div id="main"></div>
+  <div id="perf-bar">Loading Shief WASM…</div>
+
+  <script type="module">
+    import { mountShief } from "./shief-host.js";
+    import * as manifest from "../dist/bench-manifest.js";
+
+    const mainEl = document.getElementById("main");
+    const perfBar = document.getElementById("perf-bar");
+
+    async function loadWasmUrl() {
+      for (const candidate of ["../dist/shief_bench.wasm", "./shief_bench.wasm"]) {
+        try {
+          const head = await fetch(candidate, { method: "HEAD" });
+          if (head.ok) return candidate;
+        } catch {
+          // Try next candidate
+        }
+      }
+      return "../dist/shief_bench.wasm";
+    }
+
+    async function boot() {
+      const t0 = performance.now();
+      const wasmUrl = await loadWasmUrl();
+      let lastFlushInfo = null;
+
+      const app = await mountShief(wasmUrl, mainEl, manifest, {
+        onFlush: (info) => { lastFlushInfo = info; },
+        onPanic: (msg) => {
+          perfBar.innerHTML = `<span class="err">PANIC: ${msg}</span>`;
+        },
+      });
+      const initMs = (performance.now() - t0).toFixed(2);
+      perfBar.innerHTML =
+        `Shief ready in <span class="val">${initMs} ms</span> | ` +
+        `flushes: <span class="val">${app.stats.flushes}</span>`;
+
+      // Measure click -> WASM+DOM synchronous time & paint frame time
+      mainEl.addEventListener("click", (e) => {
+        const start = performance.now();
+        const flushesBefore = app.stats.flushes;
+        const target = e.target.closest("button, a");
+        const label = target ? (target.id || target.textContent.trim().slice(0, 18) || "row") : "click";
+        queueMicrotask(() => {
+          const syncMs = (performance.now() - start).toFixed(2);
+          requestAnimationFrame(() => {
+            const rafMs = (performance.now() - start).toFixed(2);
+            const rows = document.getElementById("tbody")?.childElementCount ?? 0;
+            const dFlushes = app.stats.flushes - flushesBefore;
+            const ops = lastFlushInfo ? lastFlushInfo.opCount : 0;
+            perfBar.innerHTML =
+              `${label}: sync <span class="val">${syncMs} ms</span> | ` +
+              `rAF <span class="val">${rafMs} ms</span> | ` +
+              `rows <span class="val">${rows}</span> | ` +
+              `flushes <span class="val">${dFlushes}</span> (ops: ${ops})`;
+          });
+        });
+      }, true);
+
+      window.__shief = app;
+    }
+
+    boot().catch((err) => {
+      perfBar.innerHTML = `<span class="err">Boot failed: ${err.message}</span>`;
+      console.error(err);
+    });
+  </script>
+</body>
+</html>

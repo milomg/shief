@@ -1,0 +1,18 @@
+name = "shief"
+version = "0.1.0"
+defaultTargets = ["Shief", "Bench", "Examples"]
+
+[[lean_lib]]
+name = "Shief"
+
+[[lean_lib]]
+name = "Bench"
+roots = ["Bench.Main"]
+
+[[lean_lib]]
+name = "Examples"
+roots = ["Examples.CounterTodo"]
+
+[[lean_exe]]
+name = "shief-wasm"
+root = "Shief.Build"
