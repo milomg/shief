@@ -82,7 +82,7 @@ shief_app CounterTodoApp manifest:="dist/todo-manifest.js" where
         <ul id="todo-list">
           <For each={todos} as=(item, slot)>
             <li class:completed={item.completed}>
-              <input type="checkbox" prop:checked={item.completed} on:change={toggleTodo slot} />
+              <input type="checkbox" prop:checked={item.completed} on:check={toggleTodo slot} />
               <span class="todo-title">{item.title}</span>
               <button type="button" class="delete-btn" on:click={deleteTodo slot}>"×"</button>
             </li>

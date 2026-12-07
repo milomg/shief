@@ -11,8 +11,17 @@ roots = ["Bench.Main"]
 
 [[lean_lib]]
 name = "Examples"
-roots = ["Examples.CounterTodo"]
+globs = ["Examples.+"]
 
 [[lean_exe]]
 name = "shief-wasm"
-root = "Shief.Build"
+root = "Shief.Build.Main"
+
+[[lean_exe]]
+name = "shief-dev"
+root = "Shief.Dev"
+
+# Scratch module written by the playground (`lake exe shief-dev`); not a default target
+[[lean_lib]]
+name = "Playground"
+globs = ["Playground.+"]

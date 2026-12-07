@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shief — Whiteboard</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; }
+    body { font: 13px/1.4 -apple-system, system-ui, sans-serif; color: #1f2937; background: #f8f9fa; }
+    #main, .wb { height: 100%; }
+    .wb { display: grid; grid-template-rows: auto 1fr auto; }
+
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 10px; background: #fff;
+      border-bottom: 1px solid #e5e7eb; user-select: none; }
+    .toolbar button { font: inherit; height: 28px; padding: 0 10px; border: 1px solid transparent;
+      border-radius: 6px; background: transparent; cursor: pointer; }
+    .toolbar button:hover { background: #f1f3f5; }
+    .tool.active { background: #e7f5ff; border-color: #74c0fc; color: #1864ab; }
+    .swatch { flex: none; width: 22px; height: 22px; padding: 0 !important; border-radius: 50% !important;
+      border: 2px solid #fff !important; box-shadow: 0 0 0 1px #ced4da; }
+    .swatch.active { box-shadow: 0 0 0 2px #1c7ed6; }
+    .sep { width: 1px; height: 20px; margin: 0 6px; background: #e5e7eb; }
+    .nav { margin-left: auto; color: #868e96; }
+    .nav a { color: inherit; }
+
+    .canvas { width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair;
+      background-color: #f8f9fa;
+      background-image: radial-gradient(#dee2e6 1px, transparent 1px); background-size: 20px 20px; }
+    .shape .body { stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+    .shape { cursor: move; }
+    .shape .sel { fill: none; stroke: #1c7ed6; stroke-width: 1; stroke-dasharray: 4 3;
+      vector-effect: non-scaling-stroke; pointer-events: none; }
+    .marquee { fill: rgba(28, 126, 214, .08); stroke: #1c7ed6; stroke-width: 1; pointer-events: none; }
+
+    .status { padding: 4px 10px; background: #fff; border-top: 1px solid #e5e7eb;
+      color: #495057; font-variant-numeric: tabular-nums; }
+    #fps { position: fixed; right: 10px; bottom: 4px; color: #868e96; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <div id="main"></div>
+  <div id="fps"></div>
+  <script type="module">
+    import { mountShief } from "./shief-host.js";
+    import * as manifest from "../dist/whiteboard-manifest.js";
+    const app = await mountShief("../dist/shief_whiteboard.wasm", document.getElementById("main"), manifest, {
+      onPanic: (msg) => console.error("Shief panic:", msg),
+    });
+    window.__shiefWb = app;
+
+    // Links to the other examples, next to the toolbar buttons
+    const nav = document.createElement("span");
+    nav.className = "nav";
+    nav.innerHTML = '<a href="./index.html">Benchmark</a> · <a href="./todo.html">Todo</a> · <a href="./dashboard.html">Dashboard</a>';
+    document.querySelector(".toolbar").append(nav);
+
+    // Frame time of the last second (worst frame), to watch while dragging
+    const fps = document.getElementById("fps");
+    let frames = 0, worst = 0, last = performance.now(), windowStart = last;
+    const tick = (now) => {
+      worst = Math.max(worst, now - last);
+      last = now;
+      frames++;
+      if (now - windowStart >= 1000) {
+        fps.textContent = `${frames} fps · worst frame ${worst.toFixed(1)} ms`;
+        frames = 0; worst = 0; windowStart = now;
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>

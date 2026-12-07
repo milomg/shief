@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shief — Components Dashboard</title>
+  <style>
+    body { margin: 0; padding: 24px 16px; font: 15px/1.5 -apple-system, system-ui, sans-serif; color: #1f2937; background: #f3f4f6; }
+    #main { max-width: 640px; margin: 0 auto; }
+    #dash { background: #fff; border-radius: 10px; padding: 24px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+    #dash > div { margin-top: 16px; }
+    .counter { display: flex; align-items: center; gap: 10px; }
+    .counter h3 { margin: 0; width: 70px; font-size: 16px; }
+    .count { min-width: 2ch; font-weight: 600; }
+    .badge { padding: 1px 8px; border-radius: 999px; background: #e5e7eb; font-size: 12px; }
+    .badge.big { background: #2563eb; color: #fff; }
+    .todos ul { padding-left: 0; list-style: none; }
+    .todos li.done span { text-decoration: line-through; color: #9ca3af; }
+    button { cursor: pointer; }
+  </style>
+</head>
+<body>
+  <p><a href="./index.html">Benchmark</a> · <a href="./todo.html">Counter &amp; Todo</a> · <strong>Dashboard</strong> · <a href="./whiteboard.html">Whiteboard</a></p>
+  <div id="main"></div>
+  <script type="module">
+    import { mountShief } from "./shief-host.js";
+    window.__shiefDash = await mountShief("../dist/shief_dashboard.wasm", document.getElementById("main"), "../dist/dashboard-manifest.js", {
+      onPanic: (msg) => console.error("Shief panic:", msg),
+    });
+  </script>
+</body>
+</html>

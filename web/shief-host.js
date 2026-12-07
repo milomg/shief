@@ -1,26 +1,66 @@
-// shief-host.js — Sledgehammer-class monomorphic binary DOM runtime for Shief (ABI v1.1)
+// shief-host.js — Sledgehammer-class monomorphic binary DOM runtime for Shief (ABI v2)
 // Supports browser globals and injectable mock DOM (`options.document`) for Node.js testing.
+//
+// Besides patching the DOM, the host knows two generic things, both described by the
+// manifest: `EVENTS` (what to listen for and how to decode it) and `CALLS` (host functions
+// Lean can call). Everything else (pointer data, fetch, timers, window keys …) is library
+// code in those tables; see Shief/Std.lean and Shief/Std.js.
 
-const H_KEYS = ["__h0", "__h1", "__h2", "__h3", "__h4", "__h5", "__h6"];
-const EVENT_KIND_MAP = {
-  click: 0,
-  input: 1,
-  change: 2,
-  keydown: 3,
-  submit: 4,
-  focus: 5,
-  blur: 6,
-};
+const SVG_NS = "http://www.w3.org/2000/svg";
+const EMPTY_PATH = [];
+// `OP_CALL` mode of a query (its result goes back through ingress)
+const QUERY = 0xFFFFFFFF;
+// An event decoder returns this to drop the event
+const SKIP = Symbol("shief.skip");
 
+// Mounts a Shief app. `manifest` is the manifest module, or its URL (resolved against the
+// page, like a wasm URL). When the dev server's client is loaded (`globalThis.__shiefApps`)
+// and both sources are URLs, the app registers itself so the client can remount it after a
+// rebuild; the returned handle is updated in place, so references to it stay valid.
 export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
+  const base = (options.document ?? globalThis.document)?.baseURI ?? import.meta.url;
+  const isUrl = (x) => typeof x === "string" || x instanceof URL;
+  const manifestUrl = isUrl(manifest) ? new URL(manifest, base).href : null;
+  const handle = await mountModule(
+    wasmSource, rootEl, manifestUrl === null ? manifest : await import(manifestUrl), options);
+
+  const registry = globalThis.__shiefApps;
+  if (registry !== undefined && isUrl(wasmSource)) {
+    const wasmUrl = new URL(wasmSource, base).href;
+    const bust = (url) => {
+      const u = new URL(url);
+      u.searchParams.set("v", String(Date.now()));
+      return u.href;
+    };
+    registry.add({
+      wasmUrl,
+      manifestUrl,
+      // Null when the manifest was passed as a module: it can't be re-imported, so the
+      // client reloads the page instead
+      remount: manifestUrl === null ? null : async () => {
+        const mod = await import(bust(manifestUrl));
+        handle.destroy();
+        rootEl.replaceChildren();
+        Object.assign(handle, await mountModule(bust(wasmUrl), rootEl, mod, options));
+      },
+    });
+  }
+  return handle;
+}
+
+async function mountModule(wasmSource, rootEl, manifest, options) {
   const doc = options.document ?? globalThis.document;
-  const { TEMPLATES, STRINGS, HYDRATE, MOUNT_BATCH, DELEGATED_EVENTS } = manifest;
+  const { TEMPLATES, STRINGS, HYDRATE, MOUNT_BATCH, EVENTS, CALLS } = manifest;
+  const svgTemplates = new Set(manifest.SVG_TEMPLATES ?? []);
+  const raf = options.requestAnimationFrame ??
+    (typeof requestAnimationFrame === "function" ? requestAnimationFrame : null);
   const decoder = new TextDecoder("utf-8", { fatal: false });
   const encoder = new TextEncoder();
   const nodes = [rootEl]; // Monomorphic PACKED_ELEMENTS slab; nodes[0] = root
 
-  // Re-entrancy guard: queues synchronous DOM events (e.g. focus/blur from OP_FOCUS) until flush finishes
-  let inFlush = false;
+  // Re-entrancy guard: while Lean runs (`busy`), dispatches (DOM events fired by the ops it
+  // flushes, callbacks host functions call synchronously) wait in `pendingEvents`
+  let busy = false;
   const pendingEvents = [];
 
   // Lightweight runtime telemetry
@@ -40,7 +80,10 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
     if (t === undefined) {
       const el = doc.createElement("template");
       el.innerHTML = TEMPLATES[id];
-      t = tmplCache[id] = el.content.firstChild;
+      t = el.content.firstChild;
+      // SVG-rooted templates are parsed inside an <svg> wrapper so the parser creates SVG elements
+      if (svgTemplates.has(id)) t = t.firstChild;
+      tmplCache[id] = t;
     }
     return t;
   };
@@ -77,22 +120,176 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
     return frag;
   };
 
-  let memory, wasm, cachedBuf, u32, f64, u8;
+  let memory, wasm, cachedBuf, u32, f64, u8, dv;
+  let routeOff = 0; // u32 index of the route buffer
   const syncViews = () => {
     if (memory.buffer !== cachedBuf) {
       cachedBuf = memory.buffer;
       u32 = new Uint32Array(cachedBuf);
       f64 = new Float64Array(cachedBuf);
       u8 = new Uint8Array(cachedBuf);
+      dv = new DataView(cachedBuf);
     }
   };
 
-  const dispatchOrQueue = (handlerTag, rowSlotId, payload) => {
-    if (inFlush) {
-      pendingEvents.push(handlerTag, rowSlotId, payload);
-    } else {
-      wasm.shief_dispatch_event(handlerTag, rowSlotId, payload);
+  // Writer for dispatch payloads and query results. The manifest's encoders fill the ingress
+  // buffer through it; Lean reads the values back in the same order (Shief/Runtime/Host.lean).
+  let inPtr = 0, inCap = 0, wp = 0;
+  const grow = (n) => {
+    inPtr = wasm.shief_ingress_ensure(wp + n) >>> 0;
+    inCap = wasm.shief_ingress_cap() >>> 0;
+    syncViews();
+  };
+  const w = {
+    u32(v) { if (wp + 4 > inCap) grow(4); dv.setUint32(inPtr + wp, v >>> 0, true); wp += 4; },
+    f64(v) { if (wp + 8 > inCap) grow(8); dv.setFloat64(inPtr + wp, v, true); wp += 8; },
+    str(s) {
+      const max = s.length * 3;
+      if (wp + 4 + max > inCap) grow(4 + max);
+      const at = inPtr + wp;
+      const n = encoder.encodeInto(s, u8.subarray(at + 4, at + 4 + max)).written;
+      dv.setUint32(at, n, true);
+      wp += 4 + n;
+    },
+  };
+
+  // List slots of the enclosing <For> component instances, outermost first: how a dispatch
+  // finds the instance it belongs to
+  const instancePath = (el) => {
+    let path = EMPTY_PATH;
+    for (let cur = el; cur !== null && cur !== rootEl; cur = cur.parentNode) {
+      const i = cur.__i;
+      if (i !== undefined) {
+        if (path === EMPTY_PATH) path = [];
+        path.push(i);
+      }
     }
+    if (path.length > 1) path.reverse();
+    return path;
+  };
+
+  // One dispatch: the route, the payload (`enc(w, v)`), then Lean
+  const fire = (tag, slot, path, enc, v) => {
+    syncViews();
+    const n = path.length < 64 ? path.length : 64;
+    u32[routeOff] = n;
+    for (let i = 0; i < n; i++) u32[routeOff + 1 + i] = path[i];
+    wp = 0;
+    if (enc !== null) enc(w, v);
+    busy = true;
+    try {
+      wasm.shief_dispatch_event(tag, slot);
+    } finally {
+      busy = false;
+    }
+  };
+  const drain = () => {
+    while (pendingEvents.length > 0 && !busy && !destroyed) {
+      const [t, s, p, e, v] = pendingEvents.shift();
+      fire(t, s, p, e, v);
+    }
+  };
+  const dispatch = (tag, slot, path, enc, v) => {
+    if (busy) { pendingEvents.push([tag, slot, path, enc, v]); return; }
+    fire(tag, slot, path, enc, v);
+    drain();
+  };
+
+  // ---- Resources: host function calls that return a Handle ----
+  // A resource belongs to the instance that started it (the handle of its root element) and
+  // stops when that instance is freed, when Lean cancels it, or when it ends itself.
+  let destroyed = false;
+  const resources = new Map(); // id -> { id, owner, cleanup, alive }
+  const owned = new Map();     // owner handle -> Set of resources
+  let curRes = null;           // the resource whose host function is running
+  const endResource = (res) => {
+    res.alive = false;
+    resources.delete(res.id);
+    const set = owned.get(res.owner);
+    if (set !== undefined) {
+      set.delete(res);
+      if (set.size === 0) owned.delete(res.owner);
+    }
+  };
+  const stopResource = (res) => {
+    endResource(res);
+    if (res.cleanup !== null) {
+      try { res.cleanup(); } catch (err) { reportError(err); }
+    }
+  };
+  const reportError = (err) => {
+    if (options.onError) options.onError(err); else console.error("Shief host function:", err);
+  };
+
+  // A Callback as JS sees it: emit(value) dispatches it on its owner; emit.end(value) also
+  // ends the resource it belongs to. Dropped once the owner is gone.
+  const deliverCallback = (owner, el, tag, enc, v) => {
+    if (destroyed || nodes[owner] !== el || el === undefined || !el.isConnected) return;
+    dispatch(tag, 0, instancePath(el), enc, v);
+  };
+
+  // What host functions and event decoders get as their first argument
+  const rt = {
+    doc,
+    nodes,
+    options,
+    SKIP,
+    cb(owner, tag, enc) {
+      const el = nodes[owner], res = curRes;
+      const emit = (v) => {
+        if (res === null || res.alive) deliverCallback(owner, el, tag, enc, v);
+      };
+      emit.end = (v) => {
+        if (res !== null) {
+          if (!res.alive) return;
+          endResource(res);
+        }
+        deliverCallback(owner, el, tag, enc, v);
+      };
+      return emit;
+    },
+    // The slot of the outermost <For> component instance between `el` and `target`
+    instanceAt(target, el) {
+      let hit;
+      for (let cur = target; cur != null && cur !== el && cur !== rootEl; cur = cur.parentNode) {
+        if (cur.__i !== undefined) hit = cur.__i;
+      }
+      return hit;
+    },
+  };
+
+  // OP_CALL: decode the arguments and run the host function (see CALLS in the manifest)
+  const call = (ctx, fn, mode, owner) => {
+    const c = CALLS.get(fn);
+    if (c === undefined) throw new Error(`Shief host: unknown host function #${fn}`);
+    const res = mode !== 0 && mode !== QUERY ? { id: mode, owner, cleanup: null, alive: true } : null;
+    let r;
+    curRes = res;
+    try {
+      r = c.call(ctx, rt);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      curRes = null;
+    }
+    if (mode === QUERY) {
+      wp = 0;
+      if (c.enc !== null && r !== undefined) c.enc(w, r);
+    } else if (res !== null && res.alive) {
+      if (typeof r === "function") res.cleanup = r;
+      resources.set(res.id, res);
+      let set = owned.get(owner);
+      if (set === undefined) owned.set(owner, (set = new Set()));
+      set.add(res);
+    }
+  };
+
+  // Format strings for OP_SET_FMT, split once
+  const fmtCache = new Map();
+  const fmtChunks = (id) => {
+    let c = fmtCache.get(id);
+    if (c === undefined) { c = STRINGS[id].split("\u0000"); fmtCache.set(id, c); }
+    return c;
   };
 
   // Layer 2: Short-ASCII fast path (avoids TextDecoder setup floor on tiny edits)
@@ -126,8 +323,7 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
     const sLen = strByteLen >>> 0;
     const allAscii = (strFlags & 1) !== 0;
 
-    inFlush = true;
-    try {
+    {
       syncViews();
       let opIdx = opPtr >>> 2;
       const opEnd = opIdx + (opWordLen >>> 0);
@@ -178,7 +374,7 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
         fp,
       };
 
-      // Tight 4-opcode packed u32 decoder loop (0x00 NOP .. 0x1A FOCUS)
+      // Packed u8 opcode decoder loop (4 opcodes per u32 word)
       while (opIdx < opEnd) {
         const word = u32[opIdx++];
         for (let shift = 0; shift < 32; shift += 8) {
@@ -186,19 +382,14 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
           if (op === 0x00) continue; // OP_NOP
           flushOps++;
           switch (op) {
-            case 0x01: { // OP_CLONE_TMPL
-              const t = u32[ap++], p = u32[ap++], base = u32[ap++];
-              HYDRATE[t](ctx, base, nodes[p], null);
-              break;
-            }
-            case 0x02: { // OP_CLONE_TMPL_BEFORE
-              const t = u32[ap++], p = u32[ap++], anc = u32[ap++], base = u32[ap++];
-              HYDRATE[t](ctx, base, nodes[p], anc === 0xFFFFFFFF ? null : nodes[anc]);
+            case 0x01: { // OP_CLONE_TMPL (append to parent, or insert before anchor)
+              const t = u32[ap++], p = u32[ap++], anc = u32[ap++], base = u32[ap++], hBase = u32[ap++];
+              HYDRATE[t](ctx, base, nodes[p], anc === 0xFFFFFFFF ? null : nodes[anc], hBase);
               break;
             }
             case 0x03: { // OP_MOUNT_LIST_BATCH
               const t = u32[ap++], p = u32[ap++], anc = u32[ap++];
-              const count = u32[ap++], flagsStride = u32[ap++], base = u32[ap++];
+              const count = u32[ap++], flagsStride = u32[ap++], base = u32[ap++], hBase = u32[ap++];
               ctx.ap = ap;
               ctx.fp = fp;
               MOUNT_BATCH[t](
@@ -207,7 +398,8 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
                 anc === 0xFFFFFFFF ? null : nodes[anc],
                 count,
                 flagsStride,
-                base
+                base,
+                hBase
               );
               ap = ctx.ap;
               fp = ctx.fp;
@@ -238,7 +430,23 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
               break;
             }
             case 0x0E: nodes[u32[ap++]].removeAttribute(STRINGS[u32[ap++]]); break;
-            case 0x0F: nodes[u32[ap++]].className = STRINGS[u32[ap++]]; break;
+            case 0x0B: { // OP_SET_FMT
+              const n = u32[ap++], name = STRINGS[u32[ap++]], target = u32[ap++];
+              const chunks = fmtChunks(u32[ap++]), holes = u32[ap++];
+              let v = chunks[0];
+              for (let i = 0; i < holes; i++) {
+                v += u32[ap++] === 0 ? "" + f64[fp++] : readTaggedStr(u32[ap++], u32[ap++]);
+                v += chunks[i + 1];
+              }
+              if (target === 0) nodes[n].setAttribute(name, v);
+              else nodes[n].style.setProperty(name, v);
+              break;
+            }
+            case 0x0F: { // OP_SET_CLASS_STATIC
+              const el = nodes[u32[ap++]], cls = STRINGS[u32[ap++]];
+              if (el.namespaceURI === SVG_NS) el.setAttribute("class", cls); else el.className = cls;
+              break;
+            }
             case 0x10: { // OP_TOGGLE_CLASS
               const n = u32[ap++], c = u32[ap++], on = u32[ap++];
               const cls = STRINGS[c];
@@ -274,8 +482,12 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
               break;
             }
             case 0x15: nodes[u32[ap++]].remove(); break;
-            case 0x16: { // OP_FREE_NODES
+            case 0x16: { // OP_FREE_NODES (an instance's block starts with its root, which owns its resources)
               const base = u32[ap++], k = u32[ap++];
+              if (owned.size !== 0) {
+                const set = owned.get(base);
+                if (set !== undefined) for (const res of [...set]) stopResource(res);
+              }
               for (let i = 0; i < k; i++) nodes[base + i] = null;
               break;
             }
@@ -290,7 +502,21 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
               swapNodes(nodes[p], nodes[a], nodes[b]);
               break;
             }
-            case 0x1A: nodes[u32[ap++]].focus(); break;
+            case 0x1A: { // OP_CALL
+              const fn = u32[ap++], mode = u32[ap++], owner = u32[ap++];
+              ctx.ap = ap;
+              ctx.fp = fp;
+              call(ctx, fn, mode, owner);
+              ap = ctx.ap;
+              fp = ctx.fp;
+              break;
+            }
+            case 0x1B: nodes[u32[ap++]].__i = u32[ap++]; break; // OP_SET_INSTANCE
+            case 0x1E: { // OP_CANCEL
+              const res = resources.get(u32[ap++]);
+              if (res !== undefined) stopResource(res);
+              break;
+            }
             default:
               throw new Error(`Shief host: unknown opcode 0x${op.toString(16)}`);
           }
@@ -300,8 +526,6 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
       stats.flushes++;
       stats.opCount += flushOps;
       stats.lastFlushOps = flushOps;
-    } finally {
-      inFlush = false;
     }
 
     if (options.onFlush) {
@@ -312,14 +536,6 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
         strByteLen: sLen,
         allAscii,
       });
-    }
-
-    // Drain any synchronous DOM events (e.g. focus/blur fired by OP_FOCUS) in FIFO order
-    while (pendingEvents.length > 0) {
-      const h = pendingEvents.shift();
-      const s = pendingEvents.shift();
-      const p = pendingEvents.shift();
-      wasm.shief_dispatch_event(h, s, p);
     }
   };
 
@@ -377,61 +593,96 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
   memory = wasm.memory;
   syncViews();
 
-  // Root-level single-listener Event Delegation (0 per-row addEventListener calls)
-  const listeners = [];
-  for (const evtName of DELEGATED_EVENTS) {
-    const kind = EVENT_KIND_MAP[evtName];
-    if (kind === undefined) continue;
-    const hKey = H_KEYS[kind];
-    const isNonBubbling = kind === 5 || kind === 6; // focus / blur: e.target only
-    const handler = (e) => {
-      let el = e.target;
-      while (el && el !== rootEl) {
-        const handlerTag = el[hKey];
-        if (handlerTag) {
-          if (!el.isConnected) return; // guard against stale detached-node dispatch
-          const rowSlotId = el.__s | 0;
-          let payload = 0;
-          if (kind === 1 || kind === 2) {
-            if (el.type === "checkbox" || el.type === "radio") {
-              payload = el.checked ? 1 : 0;
-            } else {
-              const val = el.value ?? "";
-              const maxBytes = val.length * 3;
-              const cap = wasm.shief_ingress_cap() >>> 0;
-              const ptr = (
-                maxBytes > cap ? wasm.shief_ingress_ensure(maxBytes) : wasm.shief_ingress_ptr()
-              ) >>> 0;
-              syncViews(); // refresh u8 if shief_ingress_ensure triggered memory.grow
-              const newCap = wasm.shief_ingress_cap() >>> 0;
-              const { written } = encoder.encodeInto(val, u8.subarray(ptr, ptr + newCap));
-              payload = written;
-            }
-          } else if (kind === 3) {
-            payload = e.keyCode | 0;
-          } else if (kind === 4) {
-            if (typeof e.preventDefault === "function") e.preventDefault();
-          }
-          dispatchOrQueue(handlerTag, rowSlotId, payload);
-          return;
-        }
-        if (isNonBubbling) return;
-        el = el.parentNode;
+  routeOff = (wasm.shief_route_ptr() >>> 0) >>> 2;
+  inPtr = wasm.shief_ingress_ptr() >>> 0;
+  inCap = wasm.shief_ingress_cap() >>> 0;
+
+  // ---- DOM events (EVENTS in the manifest) ----
+  // One listener on the root per DOM event; the handler is the nearest element carrying
+  // `__h<i>` (only the target itself for events that don't bubble). The event's decoder
+  // turns the DOM event into its payload, which the event's encoder writes for Lean.
+
+  // Events with a `coalesce` function dispatch once per animation frame
+  let pending = null; // { tag, slot, path, spec, v }
+  let rafQueued = false;
+  const flushPending = () => {
+    if (pending === null) return;
+    const p = pending;
+    pending = null;
+    dispatch(p.tag, p.slot, p.path, p.spec.enc, p.v);
+  };
+  const onFrame = () => { rafQueued = false; flushPending(); };
+
+  const deliver = (spec, el, tag, e) => {
+    let v;
+    if (spec.decode !== null) {
+      v = spec.decode(rt, e, el);
+      if (v === SKIP) return;
+    }
+    const slot = el.__s | 0;
+    if (spec.coalesce !== null && raf !== null) {
+      if (pending !== null) {
+        if (pending.tag === tag && pending.slot === slot) v = spec.coalesce(pending.v, v);
+        else flushPending();
       }
-    };
-    rootEl.addEventListener(evtName, handler, isNonBubbling);
-    listeners.push([evtName, handler, isNonBubbling]);
+      if (pending === null) pending = { tag, slot, path: instancePath(el), spec, v };
+      else pending.v = v;
+      if (!rafQueued) { rafQueued = true; raf(onFrame); }
+      return;
+    }
+    flushPending(); // keep order: a pending move lands before the down/up/click that follows it
+    dispatch(tag, slot, instancePath(el), spec.enc, v);
+  };
+
+  const listeners = [];
+  for (let i = 0; i < EVENTS.length; i++) {
+    const spec = EVENTS[i];
+    const hKey = "__h" + i;
+    const handler = spec.bubbles
+      ? (e) => {
+          for (let el = e.target; el != null && el !== rootEl; el = el.parentNode) {
+            const tag = el[hKey];
+            if (tag !== undefined) {
+              if (el.isConnected) deliver(spec, el, tag, e); // skip stale detached nodes
+              return;
+            }
+          }
+        }
+      : (e) => {
+          const el = e.target;
+          const tag = el != null ? el[hKey] : undefined;
+          if (tag !== undefined && el.isConnected) deliver(spec, el, tag, e);
+        };
+    // Events that don't bubble still pass the root in the capture phase
+    const opts = { capture: !spec.bubbles, passive: spec.passive };
+    for (const type of spec.dom) {
+      rootEl.addEventListener(type, handler, opts);
+      listeners.push([rootEl, type, handler, opts]);
+    }
   }
 
   const destroy = () => {
-    for (const [evtName, handler, capture] of listeners) {
-      if (typeof rootEl.removeEventListener === "function") {
-        rootEl.removeEventListener(evtName, handler, capture);
+    destroyed = true;
+    pending = null;
+    pendingEvents.length = 0;
+    for (const res of [...resources.values()]) stopResource(res);
+    for (const [target, evtName, handler, opts] of listeners) {
+      if (typeof target.removeEventListener === "function") {
+        target.removeEventListener(evtName, handler, opts);
       }
     }
     listeners.length = 0;
   };
 
-  wasm.shief_init(0); // Mount root component into nodes[0]
-  return { wasm, memory, nodes, stats, getTmpl, getChunkTmpl, destroy };
+  // Mount the root component into nodes[0]
+  busy = true;
+  try {
+    wasm.shief_init(0);
+  } finally {
+    busy = false;
+  }
+  drain();
+  // Dispatches a coalesced event now instead of at the next frame
+  const flushInput = () => flushPending();
+  return { wasm, memory, nodes, stats, getTmpl, getChunkTmpl, destroy, flushInput };
 }

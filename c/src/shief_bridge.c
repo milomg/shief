@@ -1,5 +1,5 @@
 /*
- * Shief Generic WASM↔JS Wire Transport Bridge (ABI v1.1)
+ * Shief Generic WASM↔JS Wire Transport Bridge (ABI v1.3)
  *
  * Framework-agnostic 4-stream linear-memory transport (op bytes, u32 args,
  * f64 args, UTF-8 string bytes), growable ingress buffer, and thin WASM export
@@ -102,6 +102,105 @@ static inline uint32_t append_str(b_lean_obj_arg s, uint32_t * out_ascii, uint32
     return off;
 }
 
+/* Global DOM handle allocator (index 0 is the host root element) */
+
+static uint32_t g_node_top = 1;
+
+/* Released blocks of `count < FREE_BUCKETS` handles are kept per size and reused by
+ * `shief_nodes_alloc_reuse` (component instances); bulk row ranges always bump. */
+#define FREE_BUCKETS 64u
+static uint32_t * g_fl_data[FREE_BUCKETS];
+static uint32_t   g_fl_len[FREE_BUCKETS];
+static uint32_t   g_fl_cap[FREE_BUCKETS];
+
+static void free_lists_purge_above(uint32_t top) {
+    for (uint32_t c = 1; c < FREE_BUCKETS; c++) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < g_fl_len[c]; i++) {
+            uint32_t b = g_fl_data[c][i];
+            if (b + c <= top) g_fl_data[c][w++] = b;
+        }
+        g_fl_len[c] = w;
+    }
+}
+
+LEAN_EXPORT uint32_t shief_nodes_alloc(uint32_t count) { uint32_t b = g_node_top; g_node_top += count; return b; }
+LEAN_EXPORT uint32_t shief_nodes_top(void) { return g_node_top; }
+LEAN_EXPORT lean_obj_res shief_nodes_set_top(uint32_t top) {
+    if (top < g_node_top) free_lists_purge_above(top);
+    g_node_top = top;
+    return lean_box(0);
+}
+
+LEAN_EXPORT uint32_t shief_nodes_alloc_reuse(uint32_t count) {
+    if (count > 0 && count < FREE_BUCKETS && g_fl_len[count] > 0) return g_fl_data[count][--g_fl_len[count]];
+    return shief_nodes_alloc(count);
+}
+
+LEAN_EXPORT lean_obj_res shief_nodes_release(uint32_t base, uint32_t count) {
+    if (count == 0) return lean_box(0);
+    if (base + count == g_node_top) { g_node_top = base; return lean_box(0); }
+    if (count < FREE_BUCKETS) {
+        if (g_fl_len[count] == g_fl_cap[count]) {
+            uint32_t cap = g_fl_cap[count] ? g_fl_cap[count] * 2u : 16u;
+            uint32_t * next = (uint32_t*)shief_walloc((size_t)cap * sizeof(uint32_t));
+            if (g_fl_len[count] > 0) __builtin_memcpy(next, g_fl_data[count], (size_t)g_fl_len[count] * sizeof(uint32_t));
+            if (g_fl_data[count]) shief_wfree(g_fl_data[count]);
+            g_fl_data[count] = next; g_fl_cap[count] = cap;
+        }
+        g_fl_data[count][g_fl_len[count]++] = base;
+    }
+    return lean_box(0);
+}
+
+/* Dispatch input, written by the host right before `shief_dispatch_event`:
+ *   - the payload, encoded by the manifest's generated encoder into the ingress buffer and
+ *     read back with a cursor (`shief_in_*`; layout in `Shief/Runtime/Host.lean`);
+ *   - the route: list slots of the `<For>` component instances enclosing the dispatching
+ *     element, outermost first ([0] count, [1 ..] slots). */
+#define ROUTE_MAX 64u
+static uint32_t g_route[1u + ROUTE_MAX];
+static uint32_t g_route_cursor = 0;
+static uint32_t g_in_pos = 0;
+
+LEAN_EXPORT uint32_t shief_route_next(void) {
+    uint32_t c = g_route_cursor;
+    if (c < g_route[0] && c < ROUTE_MAX) { g_route_cursor = c + 1u; return g_route[1u + c]; }
+    return 0xFFFFFFFFu;
+}
+
+__attribute__((export_name("shief_route_ptr")))
+uint32_t shief_route_ptr(void) { return (uint32_t)(uintptr_t)g_route; }
+
+LEAN_EXPORT lean_obj_res shief_in_reset(void) { g_in_pos = 0; return lean_box(0); }
+
+LEAN_EXPORT uint32_t shief_in_u32(void) {
+    uint32_t v = 0;
+    if (LEAN_LIKELY(g_in_pos + 4u <= g_ingress_cap)) __builtin_memcpy(&v, g_ingress_buf + g_in_pos, 4);
+    g_in_pos += 4u;
+    return v;
+}
+
+LEAN_EXPORT double shief_in_f64(void) {
+    double v = 0.0;
+    if (LEAN_LIKELY(g_in_pos + 8u <= g_ingress_cap)) __builtin_memcpy(&v, g_ingress_buf + g_in_pos, 8);
+    g_in_pos += 8u;
+    return v;
+}
+
+LEAN_EXPORT lean_obj_res shief_in_str(void) {
+    uint32_t len = shief_in_u32();
+    uint32_t off = g_in_pos;
+    if (off > g_ingress_cap) off = g_ingress_cap;
+    if (len > g_ingress_cap - off) len = g_ingress_cap - off;
+    g_in_pos = off + len;
+    return lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
+}
+
+/* Handle ids (0 means none) */
+static uint32_t g_fx_next_id = 0;
+LEAN_EXPORT uint32_t shief_fx_next_id(void) { if (++g_fx_next_id == 0) g_fx_next_id = 1; return g_fx_next_id; }
+
 /* Generic Wire Transport @[extern] Primitives */
 
 LEAN_EXPORT lean_obj_res shief_wire_flush(void) { wire_flush_raw(); return lean_box(0); }
@@ -145,13 +244,24 @@ LEAN_EXPORT lean_obj_res shief_wire_str_tagged(b_lean_obj_arg s) {
     return lean_box(0);
 }
 
+/* `Shief.Runtime.firstLine` / `afterFirstLine`: the text before / after the first '\n'
+ * (the whole string / "" when there is none). Init's String functions aren't linked. */
+static size_t first_nl(b_lean_obj_arg s, size_t n) {
+    const char * p = lean_string_cstr(s);
+    for (size_t i = 0; i < n; i++) if (p[i] == '\n') return i;
+    return n;
+}
+LEAN_EXPORT lean_obj_res shief_str_first_line(b_lean_obj_arg s) {
+    size_t n = lean_string_size(s) - 1u;
+    return lean_mk_string_from_bytes(lean_string_cstr(s), first_nl(s, n));
+}
+LEAN_EXPORT lean_obj_res shief_str_after_first_line(b_lean_obj_arg s) {
+    size_t n = lean_string_size(s) - 1u, i = first_nl(s, n);
+    return i >= n ? lean_mk_string_from_bytes("", 0) : lean_mk_string_from_bytes(lean_string_cstr(s) + i + 1, n - i - 1);
+}
+
 LEAN_EXPORT lean_obj_res shief_wire_batch_begin(void) { g_in_batch = 1; return lean_box(0); }
 LEAN_EXPORT lean_obj_res shief_wire_batch_end(void)   { g_in_batch = 0; return lean_box(0); }
-
-LEAN_EXPORT lean_obj_res shief_ingress_read_str(uint32_t byteLen) {
-    if (byteLen > g_ingress_cap) byteLen = g_ingress_cap;
-    return lean_mk_string_from_bytes((const char*)g_ingress_buf, (size_t)byteLen);
-}
 
 /* Ingress Buffer & Thin WASM Export Trampolines */
 
@@ -167,35 +277,21 @@ uint32_t shief_ingress_ensure(uint32_t needed) {
         uint32_t cap = g_ingress_cap;
         while (cap < needed) cap *= 2u;
         uint8_t * next = (uint8_t*)shief_walloc((size_t)cap);
+        __builtin_memcpy(next, g_ingress_buf, g_ingress_cap); /* keep what the host wrote so far */
         if (g_ingress_buf != g_ingress_inline) shief_wfree(g_ingress_buf);
         g_ingress_buf = next; g_ingress_cap = cap;
     }
     return (uint32_t)(uintptr_t)g_ingress_buf;
 }
 
-/* Compile-time-only module stubs (ZERO Lean/MetaM code enters WASM) */
-extern lean_obj_res initialize_shief_Shief_Runtime_Types(uint8_t builtin);
-extern lean_obj_res initialize_shief_Shief_Runtime_OpBuf(uint8_t builtin);
-extern lean_obj_res initialize_shief_Shief_Collection(uint8_t builtin);
-
-LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler(uint8_t builtin) {
-    lean_obj_res r = initialize_shief_Shief_Runtime_Types(builtin);
-    if (lean_io_result_is_error(r)) return r; lean_dec_ref(r);
-    r = initialize_shief_Shief_Runtime_OpBuf(builtin);
-    if (lean_io_result_is_error(r)) return r; lean_dec_ref(r);
-    return initialize_shief_Shief_Collection(builtin);
-}
-LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_Store(uint8_t b)        { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
-LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_ViewAst(uint8_t b)      { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
-LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_ManifestEmit(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
-LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_App(uint8_t b)          { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
+/* Compile-time-only module stubs are generated per app by `lake exe shief-wasm`. */
 
 #ifndef SHIEF_APP_INIT
 #define SHIEF_APP_INIT initialize_shief_Bench_Main
 #endif
 extern lean_obj_res SHIEF_APP_INIT(uint8_t builtin);
 extern lean_obj_res shief_lean_init(uint32_t rootNodeId);
-extern lean_obj_res shief_lean_dispatch_event(uint32_t tag, uint32_t slot, uint32_t payload);
+extern lean_obj_res shief_lean_dispatch_event(uint32_t tag, uint32_t slot);
 
 static bool g_shief_inited = false;
 
@@ -206,7 +302,9 @@ void shief_init(uint32_t rootNodeId) {
 }
 
 __attribute__((export_name("shief_dispatch_event")))
-void shief_dispatch_event(uint32_t tag, uint32_t slot, uint32_t payload) {
-    lean_dec(shief_lean_dispatch_event(tag, slot, payload));
+void shief_dispatch_event(uint32_t tag, uint32_t slot) {
+    g_route_cursor = 0;
+    g_in_pos = 0;
+    lean_dec(shief_lean_dispatch_event(tag, slot));
 }
 

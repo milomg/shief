@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Playground app</title>
+  <style>
+    body { margin: 0; padding: 20px; font: 15px/1.5 -apple-system, system-ui, sans-serif; color: #1f2937; }
+    button { font: inherit; cursor: pointer; }
+    .big { color: #2563eb; }
+    #panic { color: #b91c1c; white-space: pre-wrap; font: 12px ui-monospace, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <div id="main"></div>
+  <pre id="panic"></pre>
+  <script type="module">
+    // Loaded in the playground's frame; `?v=` is the build number, used to bypass caches
+    import { mountShief } from "./shief-host.js";
+    const v = new URLSearchParams(location.search).get("v") ?? "0";
+    const show = (msg) => { document.getElementById("panic").textContent += msg + "\n"; };
+    if (v !== "0") {
+      try {
+        await mountShief(`../dist/playground/user.wasm?v=${v}`, document.getElementById("main"),
+          `../dist/Playground.User-manifest.js?v=${v}`, { onPanic: (msg) => show("panic: " + msg) });
+      } catch (err) {
+        show(String(err?.stack ?? err));
+      }
+    }
+  </script>
+</body>
+</html>

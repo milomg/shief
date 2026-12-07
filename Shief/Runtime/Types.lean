@@ -27,7 +27,24 @@ structure StrId where
 
 /-- Well-known handle sentinels & constants (Shief ABI v1.1). -/
 @[inline] def NodeId.none     : NodeId     := ⟨INVALID_ID⟩
+
+/-- Where a component type's strings and templates landed in the linked manifest.
+    Written once by the app's init export before anything mounts. -/
+structure Link where
+  strBase  : UInt32 := 0
+  tmplBase : UInt32 := 0
+  deriving Inhabited
 @[inline] def SlotId.none     : SlotId     := ⟨INVALID_ID⟩
+
+/-- A message a component leaves for its parent: an event (`tag` = 1 + event index) or a
+    context write (`tag` = the context id, high bit set). The payload sits in the field
+    that matches its type. -/
+structure OutMsg where
+  tag : UInt32
+  u   : UInt32 := 0
+  f   : Float := 0
+  s   : String := ""
+  deriving Inhabited
 
 /-! ### Packed Unboxed `UInt32Array` (`lean_sarray_object`, `elem_size = 4`) -/
 

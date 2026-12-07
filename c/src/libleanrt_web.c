@@ -1367,7 +1367,7 @@ LEAN_EXPORT bool lean_nat_big_lt(lean_object * a1, lean_object * a2) { return na
 LEAN_EXPORT lean_object * lean_nat_big_land(lean_object * a1, lean_object * a2) { return mk_mpz_u64(nat_to_u64(a1) & nat_to_u64(a2)); }
 LEAN_EXPORT lean_object * lean_nat_big_lor(lean_object * a1, lean_object * a2) { return mk_mpz_u64(nat_to_u64(a1) | nat_to_u64(a2)); }
 LEAN_EXPORT lean_object * lean_nat_big_xor(lean_object * a1, lean_object * a2) { return mk_mpz_u64(nat_to_u64(a1) ^ nat_to_u64(a2)); }
-LEAN_EXPORT lean_obj_res lean_nat_shiftl(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+LEAN_EXPORT lean_obj_res lean_nat_big_shiftl(b_lean_obj_arg a1, b_lean_obj_arg a2) { /* slow path of lean.h's inline lean_nat_shiftl (v4.37+) */
     uint64_t sh = nat_to_u64(a2);
     return sh >= 64 ? lean_box(0) : mk_mpz_u64(nat_to_u64(a1) << sh);
 }
@@ -1443,8 +1443,95 @@ LEAN_EXPORT uint8_t  lean_float32_isfinite(float a) { return !lean_float32_isnan
 LEAN_EXPORT float    lean_float32_of_bits(uint32_t u) { float d; __builtin_memcpy(&d, &u, 4); return d; }
 LEAN_EXPORT uint32_t lean_float32_to_bits(float d) { uint32_t u; __builtin_memcpy(&u, &d, 4); return u; }
 
+/* The few Init definitions (not externs) that generated code references. Init's own
+   object code is not linked, so they are provided here. */
+LEAN_EXPORT lean_object * l_FloatArray_empty = NULL;
+
+/* `Float.ofScientific m sign e` = m * 10^(sign ? -e : e) (used by decimal literals) */
+LEAN_EXPORT double l_Float_ofScientific(lean_object * m, uint8_t sign, lean_object * e) {
+    double v = lean_is_scalar(m) ? (double)lean_unbox(m) : (double)nat_to_u64(m);
+    uint64_t k = lean_is_scalar(e) ? (uint64_t)lean_unbox(e) : nat_to_u64(e);
+    double p = 1.0, b = 10.0;
+    if (k > 400) k = 400;
+    while (k > 0) { if (k & 1u) p *= b; b *= b; k >>= 1; }
+    return sign ? v / p : v * p;
+}
+
 /* Minimal Init stub: prevents pulling 400KB of Init.Data.Format / IO.FS / Repr */
 LEAN_EXPORT lean_object * initialize_Init(uint8_t builtin) {
     (void)builtin;
+    if (l_FloatArray_empty == NULL) {
+        l_FloatArray_empty = lean_alloc_sarray(sizeof(double), 0, 0);
+        lean_mark_persistent(l_FloatArray_empty);
+    }
     return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* =========================================================================
+ * Float math (wasm has native f64 sqrt/floor/ceil/trunc/nearest/abs) and
+ * compact number formatting (at most 3 decimals, trailing zeros dropped).
+ * ========================================================================= */
+
+double sqrt(double x)  { return __builtin_sqrt(x); }
+double floor(double x) { return __builtin_floor(x); }
+double ceil(double x)  { return __builtin_ceil(x); }
+double trunc(double x) { return __builtin_trunc(x); }
+double fabs(double x)  { return __builtin_fabs(x); }
+double round(double x) { return x < 0 ? -__builtin_floor(-x + 0.5) : __builtin_floor(x + 0.5); }
+
+static size_t fmt_num(char * buf, double v) {
+    size_t n = 0;
+    if (v != v) { buf[0] = 'N'; buf[1] = 'a'; buf[2] = 'N'; return 3; }
+    if (v < 0) { buf[n++] = '-'; v = -v; }
+    if (v > 9.0e15) { /* out of fixed-point range */
+        const char * s = "Infinity"; while (*s) buf[n++] = *s++; return n;
+    }
+    uint64_t scaled = (uint64_t)(v * 1000.0 + 0.5);
+    uint64_t ip = scaled / 1000u;
+    uint32_t fp = (uint32_t)(scaled % 1000u);
+    char tmp[24]; size_t t = 0;
+    do { tmp[t++] = (char)('0' + (ip % 10u)); ip /= 10u; } while (ip > 0);
+    if (n == 1 && t == 1 && tmp[0] == '0' && fp == 0) n = 0; /* "-0" -> "0" */
+    while (t > 0) buf[n++] = tmp[--t];
+    if (fp != 0) {
+        buf[n++] = '.';
+        char d[3] = { (char)('0' + fp / 100u), (char)('0' + (fp / 10u) % 10u), (char)('0' + fp % 10u) };
+        size_t k = 3; while (k > 0 && d[k - 1] == '0') k--;
+        for (size_t i = 0; i < k; i++) buf[n++] = d[i];
+    }
+    return n;
+}
+
+LEAN_EXPORT lean_obj_res lean_float_to_string(double v) {
+    char buf[48];
+    size_t n = fmt_num(buf, v);
+    return lean_mk_string_unchecked(buf, n, n);
+}
+
+/* `s ++ toString v`, in place when `s` is exclusive. */
+LEAN_EXPORT lean_obj_res shief_str_append_num(lean_obj_arg s, double v) {
+    char buf[48];
+    size_t n = fmt_num(buf, v);
+    lean_object * t = lean_mk_string_unchecked(buf, n, n);
+    lean_object * r = lean_string_append(s, t);
+    lean_dec(t);
+    return r;
+}
+
+/* Nat → Float (`Float.ofNat`, used by `0`/`1` Float literals) and `Float.scaleB`
+   (used by `Float.ofScientific` for decimal literals). */
+LEAN_EXPORT double lean_float_of_nat(b_lean_obj_arg a) {
+    return lean_is_scalar(a) ? (double)lean_unbox(a) : (double)nat_to_u64(a);
+}
+
+LEAN_EXPORT double lean_float_scaleb(double a, b_lean_obj_arg b) {
+    int64_t e = lean_is_scalar(b) ? (int64_t)lean_scalar_to_int64(b) : int_to_i64(b);
+    if (e > 2100) e = 2100;
+    if (e < -2100) e = -2100;
+    double r = a;
+    while (e >= 64)  { r *= 18446744073709551616.0; e -= 64; }
+    while (e <= -64) { r *= (1.0 / 18446744073709551616.0); e += 64; }
+    if (e > 0) r *= (double)((uint64_t)1 << e);
+    else if (e < 0) r /= (double)((uint64_t)1 << (-e));
+    return r;
 }

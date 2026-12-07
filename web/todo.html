@@ -158,14 +158,14 @@
   <div class="nav-bar">
     <strong>Shief Apps:</strong>
     <a href="./index.html">10k Keyed Benchmark</a> ·
-    <span>Counter &amp; Todo</span>
+    <span>Counter &amp; Todo</span> ·
+    <a href="./dashboard.html">Components Dashboard</a>
   </div>
   <div id="main"></div>
   <div id="perf-bar">Loading Shief Todo WASM…</div>
 
   <script type="module">
     import { mountShief } from "./shief-host.js";
-    import * as manifest from "../dist/todo-manifest.js";
 
     const mainEl = document.getElementById("main");
     const perfBar = document.getElementById("perf-bar");
@@ -187,7 +187,7 @@
       const wasmUrl = await loadWasmUrl();
       let lastFlushInfo = null;
 
-      const app = await mountShief(wasmUrl, mainEl, manifest, {
+      const app = await mountShief(wasmUrl, mainEl, "../dist/todo-manifest.js", {
         onFlush: (info) => { lastFlushInfo = info; },
         onPanic: (msg) => {
           perfBar.innerHTML = `<span class="err">PANIC: ${msg}</span>`;

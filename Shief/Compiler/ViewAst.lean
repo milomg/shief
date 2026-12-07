@@ -8,8 +8,8 @@
   - Dynamic class `class={if cond then "a" else "b"}` and `class:clsName={cond}`
   - Dynamic properties `prop:value={expr}` and `prop:checked={expr}` (plus any bool prop)
   - Dynamic attributes `attr={expr}`
-  - Event handlers `on:click`, `on:input`, `on:change`, `on:keydown`, `on:submit`,
-    `on:focus`, `on:blur`
+  - Event handlers `on:<event>={handler}`, for any event declared with `shief_event`
+  - Element refs `ref={name}` (then `name.get : NodeRef` in actions)
   - `<Show when={condExpr}> ... </Show>` (lowered to `OP_SET_PROP_BOOL("hidden", !cond)`)
   - `<For each={tableName} as=(rowVar, slotVar)> ... </For>` (lowered to a dedicated
     chunk-cloned `MOUNT_BATCH` template + per-field reactive bindings + optional O(1) selector)
@@ -57,6 +57,7 @@ inductive ViewAttr where
   | dynClass    (expr : Term) (stx : Syntax)
   | toggleClass (cls : String) (expr : Term) (stx : Syntax)
   | dynProp     (propName : String) (expr : Term) (stx : Syntax)
+  | styleProp   (prop : String) (expr : Term) (stx : Syntax)
   | event       (evt : String) (expr : Term) (stx : Syntax)
   deriving Inhabited
 
@@ -67,6 +68,9 @@ inductive ViewNode where
   | showNode  (cond : Term) (children : Array ViewNode) (stx : Syntax)
   | forNode   (tableName : Name) (rowVar : Name) (slotVar : Name) (children : Array ViewNode) (stx : Syntax)
   deriving Inhabited
+
+def ViewNode.stx : ViewNode → Syntax
+  | .text _ s | .splice _ s | .elem _ _ _ s | .showNode _ _ s | .forNode _ _ _ _ s => s
 
 def parseTagName (stx : TSyntax `shiefTagName) : CommandElabM String := do
   match stx with
@@ -138,15 +142,12 @@ def isSafeUrl (s : String) : Bool :=
     else
       scanRelativeSafe trimmed
 
-def eventNameToKind? : String → Option Nat
-  | "click"   => some 0
-  | "input"   => some 1
-  | "change"  => some 2
-  | "keydown" => some 3
-  | "submit"  => some 4
-  | "focus"   => some 5
-  | "blur"    => some 6
-  | _         => none
+/-- Elements that only exist in the SVG namespace. A template rooted at one is parsed
+    inside an `<svg>` wrapper so the browser creates SVG elements. -/
+def isSvgOnlyTag (t : String) : Bool :=
+  ["g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan",
+   "defs", "use", "marker", "foreignObject", "clipPath", "linearGradient", "radialGradient",
+   "stop", "pattern", "mask", "symbol", "image"].contains t
 
 def parseViewAttr (stx : TSyntax `shiefViewAttr) : CommandElabM ViewAttr := do
   match stx with
@@ -171,12 +172,10 @@ def parseViewAttr (stx : TSyntax `shiefViewAttr) : CommandElabM ViewAttr := do
     match pfx with
     | "class" => return .toggleClass subName e stx
     | "prop"  => return .dynProp subName e stx
-    | "on"    =>
-      if (eventNameToKind? subName).isNone then
-        throwErrorAt sub s!"Shief: unsupported event 'on:{subName}' (supported: click, input, change, keydown, submit, focus, blur)"
-      return .event subName e stx
+    | "style" => return .styleProp subName e stx
+    | "on"    => return .event subName e stx  -- DOM event names are checked when lowering
     | other   =>
-      throwErrorAt ns s!"Shief: unknown attribute namespace '{other}:' (expected class:, prop:, or on:)"
+      throwErrorAt ns s!"Shief: unknown attribute namespace '{other}:' (expected class:, prop:, style: or on:)"
   | _ => throwErrorAt stx "Shief: invalid HTML attribute syntax"
 
 partial def parseViewNode (stx : TSyntax `shiefViewNode) : CommandElabM ViewNode := do
@@ -260,7 +259,7 @@ structure WalkNode where
   nodeId     : Nat
   childPos   : Nat
   slotOffset : Option Nat
-  events     : Array (Nat × Nat)   -- (eventKind, handlerTag)
+  events     : Array (Nat × Nat)   -- (index into the component's events, handlerTag)
   initOps    : Array RowInitOp
   children   : Array WalkNode
   deriving Inhabited
@@ -278,6 +277,9 @@ inductive ShellBindingKind where
   | propValue     (expr : Term)
   | propBool      (propStrId : Nat) (expr : Term)
   | dynAttr       (attrStrId : Nat) (expr : Term)
+  | styleProp     (propStrId : Nat) (expr : Term)
+  /-- `<Show>` on an SVG element: `display="none"` while hidden. -/
+  | showSvg       (cond : Term) (displayStrId : Nat) (noneStrId : Nat)
   deriving Inhabited
 
 structure ShellBinding where
@@ -301,7 +303,7 @@ inductive RowFieldBindingKind where
 
 structure RowFieldBinding where
   fieldName  : Name
-  fieldKind  : FieldKind
+  fieldKind  : ValKind
   slotOffset : Nat
   kind       : RowFieldBindingKind
   deriving BEq, Repr, Inhabited
@@ -317,8 +319,8 @@ structure RowSelectionBinding where
 /-- Registered event handler across shell and `<For>` templates. -/
 structure HandlerBinding where
   tag        : Nat              -- 1-based HandlerTag
-  eventName  : String
-  eventKind  : Nat
+  /-- The `shief_event` constant (`Shief.Event α`). -/
+  event      : Name
   expr       : Term
   forTable?  : Option Name
   rowVar?    : Option Name
@@ -326,11 +328,62 @@ structure HandlerBinding where
   stx        : Syntax
   deriving Inhabited
 
+/-- A context declared with `shief_context`. `id` (high bit set) tags writes in outboxes. -/
+structure CtxRef where
+  fullName : Name
+  kind     : ValKind
+  id       : Nat
+  deriving Inhabited, BEq
+
+/-- What a parent needs to know about a component type to instantiate it. -/
+structure CompSig where
+  fullName     : Name
+  props        : Array (Name × ValKind)
+  events       : Array (Name × Option ValKind)
+  /-- Handler tags used by one instance, including its whole subtree. -/
+  handlerCount : Nat
+  /-- Contexts the instance must be given: the ones it reads plus the ones its
+      subtree reads and it does not provide. Passed after the props. -/
+  ctxNeeds     : Array CtxRef := #[]
+  deriving Inhabited
+
+/-- One `<Child prop={expr} on:event={handler} />` instance in a view. -/
+structure ChildBinding where
+  sig        : CompSig
+  slotOffset : Nat                      -- placeholder comment handle
+  props      : Array (Name × Term)      -- in `sig.props` order
+  events     : Array (Nat × Term)       -- (index into `sig.events`, handler)
+  stx        : Syntax
+  deriving Inhabited
+
+/-- Where a component-list instance's prop comes from. -/
+inductive PropSrc where
+  /-- A row field (`row.f`): pushed into the instance when the field changes. -/
+  | field (name : Name)
+  /-- A constant expression (no row or reactive references). -/
+  | const (e : Term)
+  deriving Inhabited
+
+/-- `<For each={t} as=(row, slot)><Comp p={row.f} on:e={h slot} /></For>`. -/
+structure CompListBinding where
+  tableName        : Name
+  rowSchema        : StoreSchema
+  rowVar           : Name
+  slotVar          : Name
+  parentSlotOffset : Nat
+  sig              : CompSig
+  props            : Array (Name × PropSrc)   -- in `sig.props` order
+  events           : Array (Nat × Term)
+  stx              : Syntax
+  deriving Inhabited
+
 structure CompiledTemplate where
   id     : Nat
   html   : String
   stride : Nat
   root   : WalkNode
+  /-- Parse the HTML inside an `<svg>` wrapper (the root is an SVG element). -/
+  svg    : Bool := false
   deriving Inhabited
 
 structure CompiledForLoop where
@@ -347,11 +400,16 @@ structure CompiledForLoop where
 
 structure CompiledView where
   strings         : Array String
-  delegatedEvents : Array String
+  /-- `shief_event`s used by handlers in this view (`WalkNode.events` index into it). -/
+  events          : Array Name
+  /-- `ref={name}`: the name and its handle offset in the shell. -/
+  refs            : Array (Name × Nat)
   handlers        : Array HandlerBinding
   shellTmpl       : CompiledTemplate
   shellBindings   : Array ShellBinding
   forLoops        : Array CompiledForLoop
+  children        : Array ChildBinding
+  compLists       : Array CompListBinding := #[]
   deriving Inhabited
 
 /-! ### 4. Expression Pattern Recognizers (Generic AST Inspection) -/
@@ -404,10 +462,13 @@ partial def collectSyntaxIdents (s : Syntax) (acc : Array Name := #[]) : Array N
 
 private structure LowerState where
   strings         : Array String := #[""]
-  delegatedEvents : Array String := #[]
+  events          : Array Name := #[]
+  refs            : Array (Name × Nat) := #[]
   handlers        : Array HandlerBinding := #[]
   shellBindings   : Array ShellBinding := #[]
   forLoops        : Array CompiledForLoop := #[]
+  children        : Array ChildBinding := #[]
+  compLists       : Array CompListBinding := #[]
   nextTmplId      : Nat := 1
   -- Per-template scratch state
   nextNodeId      : Nat := 0
@@ -420,8 +481,19 @@ private structure LowerState where
   curBatchFields  : Array StoreField := #[]
   curFieldBinds   : Array RowFieldBinding := #[]
   curSelection?   : Option RowSelectionBinding := none
+  /-- Inside an `<svg>` element (or a component rooted at an SVG-only element). -/
+  inSvg           : Bool := false
 
 private abbrev LowerM := StateT LowerState CommandElabM
+
+/-- Looks up a component type by the name used in a view tag. -/
+abbrev CompResolver := Name → CommandElabM (Option CompSig)
+
+/-- How a view finds the components and events it names. -/
+structure Resolvers where
+  comp  : CompResolver
+  /-- The `shief_event` constant for `on:<name>`. -/
+  event : String → CommandElabM (Option Name)
 
 private def internStr (s : String) : LowerM Nat := do
   let st ← get
@@ -432,20 +504,20 @@ private def internStr (s : String) : LowerM Nat := do
     set { st with strings := st.strings.push s }
     return idx
 
-private def registerEvent (evtName : String) (expr : Term) (stx : Syntax) : LowerM (Nat × Nat) := do
-  let some kind := eventNameToKind? evtName
-    | throwErrorAt stx s!"Shief: unsupported event '{evtName}'"
+private def registerEvent (r : Resolvers) (evtName : String) (expr : Term) (stx : Syntax) : LowerM (Nat × Nat) := do
+  let some event ← r.event evtName
+    | throwErrorAt stx s!"Shief: unknown event '{evtName}' (declare it with `shief_event`)"
   let st ← get
-  let delegated :=
-    if st.delegatedEvents.contains evtName then st.delegatedEvents
-    else st.delegatedEvents.push evtName
+  let (events, idx) := match st.events.findIdx? (· == event) with
+    | some i => (st.events, i)
+    | none => (st.events.push event, st.events.size)
   let tag := st.handlers.size + 1
   let hb : HandlerBinding := {
-    tag, eventName := evtName, eventKind := kind, expr,
+    tag, event, expr,
     forTable? := st.curForTable?, rowVar? := st.curRowVar?, slotVar? := st.curSlotVar?, stx
   }
-  set { st with delegatedEvents := delegated, handlers := st.handlers.push hb }
-  return (kind, tag)
+  set { st with events, handlers := st.handlers.push hb }
+  return (idx, tag)
 
 private def allocNodeId : LowerM Nat := do
   let st ← get
@@ -493,7 +565,83 @@ private def expectRowField (stx : Syntax) (expr : Term) : LowerM StoreField := d
   | none =>
     throwErrorAt expr s!"Shief: unknown field '{fieldName}' on store '{schema.shortName}'"
 
-private partial def lowerNode
+/-- Lowers `<Child ... />` to a `<!---->` placeholder the child is mounted before. -/
+private def lowerChild (r : Resolvers) (tag : String) (attrs : Array ViewAttr)
+    (children : Array ViewNode) (childPos : Nat) (stx : Syntax) : LowerM (String × WalkNode) := do
+  if (← get).curForTable?.isSome then
+    throwErrorAt stx "Shief: components inside <For> are not supported yet"
+  unless children.isEmpty do
+    throwErrorAt stx s!"Shief: <{tag}> does not take children"
+  let some sig ← r.comp tag.toName
+    | throwErrorAt stx s!"Shief: unknown component <{tag}> (declare it with `shief_component {tag} where ...`)"
+  let mut given : Array (Name × Term × Syntax) := #[]
+  let mut events : Array (Nat × Term) := #[]
+  for a in attrs do
+    match a with
+    | .staticAttr k v astx => given := given.push (Name.mkSimple k, ⟨Syntax.mkStrLit v⟩, astx)
+    | .dynAttr k e astx => given := given.push (Name.mkSimple k, e, astx)
+    | .dynClass e astx => given := given.push (`class, e, astx)
+    | .event ev e astx =>
+      let some idx := sig.events.findIdx? (·.1 == Name.mkSimple ev)
+        | throwErrorAt astx s!"Shief: <{tag}> has no event '{ev}'"
+      events := events.push (idx, e)
+    | .toggleClass _ _ astx | .dynProp _ _ astx | .styleProp _ _ astx =>
+      throwErrorAt astx s!"Shief: class:/prop:/style: bindings are not allowed on component <{tag}>"
+  for (k, _, astx) in given do
+    unless sig.props.any (·.1 == k) do
+      throwErrorAt astx s!"Shief: <{tag}> has no prop '{k}'"
+  let props ← sig.props.mapM fun (k, _) => do
+    let some (_, e, _) := given.find? (·.1 == k)
+      | throwErrorAt stx s!"Shief: <{tag}> is missing prop '{k}'"
+    pure (k, e)
+  let nid ← allocNodeId
+  let slot ← allocSlotOffset
+  modify fun st => { st with children := st.children.push { sig, slotOffset := slot, props, events, stx } }
+  return ("<!---->", { nodeId := nid, childPos, slotOffset := some slot, events := #[], initOps := #[], children := #[] })
+
+/-- Lowers a `<For>` whose body is a component: one instance per row. -/
+private def lowerCompList (r : Resolvers) (tblName : Name) (schema : StoreSchema)
+    (rowVar slotVar : Name) (tag : String) (attrs : Array ViewAttr) (children : Array ViewNode)
+    (parentSlot : Nat) (stx : Syntax) : LowerM CompListBinding := do
+  unless children.isEmpty do
+    throwErrorAt stx s!"Shief: <{tag}> does not take children"
+  let some sig ← r.comp tag.toName
+    | throwErrorAt stx s!"Shief: unknown component <{tag}>"
+  let mut given : Array (Name × PropSrc × Syntax) := #[]
+  let mut events : Array (Nat × Term) := #[]
+  for a in attrs do
+    match a with
+    | .staticAttr k v astx => given := given.push (Name.mkSimple k, .const ⟨Syntax.mkStrLit v⟩, astx)
+    | .dynAttr k e astx =>
+      let src : PropSrc := match matchRowField? rowVar e with
+        | some f => .field f
+        | none => .const e
+      if let .const ce := src then
+        if (collectSyntaxIdents ce.raw).any (fun n => n == rowVar || n.getRoot == rowVar || n == slotVar) then
+          throwErrorAt astx s!"Shief: a prop of <{tag}> inside <For> must be a row field ('{rowVar}.field') or a constant"
+      given := given.push (Name.mkSimple k, src, astx)
+    | .event ev e astx =>
+      let some idx := sig.events.findIdx? (·.1 == Name.mkSimple ev)
+        | throwErrorAt astx s!"Shief: <{tag}> has no event '{ev}'"
+      events := events.push (idx, e)
+    | .dynClass _ astx | .toggleClass _ _ astx | .dynProp _ _ astx | .styleProp _ _ astx =>
+      throwErrorAt astx s!"Shief: class:/prop:/style: bindings are not allowed on component <{tag}>"
+  for (k, _, astx) in given do
+    unless sig.props.any (·.1 == k) do
+      throwErrorAt astx s!"Shief: <{tag}> has no prop '{k}'"
+  let props ← sig.props.mapM fun (k, kind) => do
+    let some (_, src, astx) := given.find? (·.1 == k)
+      | throwErrorAt stx s!"Shief: <{tag}> is missing prop '{k}'"
+    if let .field f := src then
+      let some sf := schema.findField? f
+        | throwErrorAt astx s!"Shief: unknown field '{f}' on store '{schema.shortName}'"
+      unless sf.kind == kind do
+        throwErrorAt astx s!"Shief: field '{f}' does not have the type of prop '{k}'"
+    pure (k, src)
+  return { tableName := tblName, rowSchema := schema, rowVar, slotVar, parentSlotOffset := parentSlot,
+           sig, props, events, stx }
+
+private partial def lowerNode (r : Resolvers)
     (tableSchemas : Array (Name × StoreSchema))
     (node : ViewNode) (childPos : Nat) (isTemplateRoot : Bool)
     : LowerM (String × WalkNode) := do
@@ -512,7 +660,7 @@ private partial def lowerNode
       let bfIdx ← internBatchField sf
       let (initOp, rfbKind) ←
         match sf.kind with
-        | .u32  => pure (RowInitOp.setTextU32 bfIdx, RowFieldBindingKind.textU32)
+        | .u32 | .i32 => pure (RowInitOp.setTextU32 bfIdx, RowFieldBindingKind.textU32)
         | .u64  => pure (RowInitOp.setTextU64 bfIdx, RowFieldBindingKind.textU64)
         | .f64  => pure (RowInitOp.setTextF64 bfIdx, RowFieldBindingKind.textF64)
         | .str  => pure (RowInitOp.setTextStr bfIdx, RowFieldBindingKind.textStr)
@@ -529,27 +677,39 @@ private partial def lowerNode
   | .showNode cond children stx =>
     if inFor then
       throwErrorAt stx "Shief: <Show> inside <For> is not yet supported; use class:hidden on a row element"
-    let hiddenStrId ← internStr "hidden"
-    -- If single element child, attach `hidden` directly to it; otherwise wrap in `<span style="display:contents">`
+    -- A single element child gets the binding itself; otherwise the children are wrapped
+    -- (`<g>` in SVG, `<span style="display:contents">` in HTML).
+    let wrapper : ViewNode :=
+      if st.inSvg then .elem "g" #[] children stx
+      else .elem "span" #[.staticAttr "style" "display:contents" stx] children stx
     let targetNode : ViewNode :=
       if children.size == 1 then
         match children[0]! with
-        | .elem .. => children[0]!
-        | _ => .elem "span" #[.staticAttr "style" "display:contents" stx] children stx
-      else
-        .elem "span" #[.staticAttr "style" "display:contents" stx] children stx
-    let (html, walk) ← lowerNode tableSchemas targetNode childPos isTemplateRoot
+        | .elem t .. => if t.front.isUpper then wrapper else children[0]!
+        | _ => wrapper
+      else wrapper
+    let svgTarget := st.inSvg || (match targetNode with | .elem t .. => t == "svg" | _ => false)
+    let (html, walk) ← lowerNode r tableSchemas targetNode childPos isTemplateRoot
     let slot ← ensureSlot walk.slotOffset
-    addShellBinding { slotOffset := slot, kind := .showHidden cond hiddenStrId, stx }
+    if svgTarget then
+      let d ← internStr "display"
+      let n ← internStr "none"
+      addShellBinding { slotOffset := slot, kind := .showSvg cond d n, stx }
+    else
+      let hiddenStrId ← internStr "hidden"
+      addShellBinding { slotOffset := slot, kind := .showHidden cond hiddenStrId, stx }
     return (html, { walk with slotOffset := some slot })
 
   | .forNode _ _ _ _ fstx =>
     throwErrorAt fstx "Shief: <For> must be a direct child of a container element (e.g. <tbody> or <ul>)"
 
   | .elem tag attrs children stx =>
+    if tag.front.isUpper then
+      return ← lowerChild r tag attrs children childPos stx
     let nid ← allocNodeId
     let mut slot? : Option Nat := none
-    if inFor && isTemplateRoot then
+    -- Template roots always own handle 0 (row roots for keyed moves, component roots for unmount)
+    if isTemplateRoot then
       slot? := some (← allocSlotOffset)
     let mut staticAttrStr := ""
     let mut events : Array (Nat × Nat) := #[]
@@ -560,8 +720,8 @@ private partial def lowerNode
       | .staticAttr k v _ =>
         staticAttrStr := staticAttrStr ++ s!" {k}=\"{escapeHtmlAttr v}\""
       | .event evName expr astx =>
-        let (kind, evTag) ← registerEvent evName expr astx
-        events := events.push (kind, evTag)
+        let (idx, evTag) ← registerEvent r evName expr astx
+        events := events.push (idx, evTag)
       | .toggleClass clsName expr astx =>
         let clsStrId ← internStr clsName
         let s ← ensureSlot slot?
@@ -636,6 +796,15 @@ private partial def lowerNode
           else
             let pId ← internStr propName
             addShellBinding { slotOffset := s, kind := .propBool pId expr, stx := astx }
+      | .dynAttr "ref" expr astx =>
+        unless expr.raw.isIdent do
+          throwErrorAt expr "Shief: ref takes a name, as in ref=\{canvas}"
+        let x := expr.raw.getId
+        if inFor then
+          throwErrorAt astx "Shief: ref inside <For> rows is not supported; render a component per row instead"
+        let s ← ensureSlot slot?
+        slot? := some s
+        modify fun st => { st with refs := st.refs.push (x, s) }
       | .dynAttr attrName expr astx =>
         let attrId ← internStr attrName
         let s ← ensureSlot slot?
@@ -649,6 +818,13 @@ private partial def lowerNode
           addRowFieldBinding { fieldName := sf.name, fieldKind := sf.kind, slotOffset := s, kind := .dynAttr attrId }
         else
           addShellBinding { slotOffset := s, kind := .dynAttr attrId expr, stx := astx }
+      | .styleProp propName expr astx =>
+        if inFor then
+          throwErrorAt astx "Shief: style: bindings inside <For> rows are not supported; render a component per row instead"
+        let pId ← internStr propName
+        let s ← ensureSlot slot?
+        slot? := some s
+        addShellBinding { slotOffset := s, kind := .styleProp pId expr, stx := astx }
 
     -- Check if this element is a `<For>` container!
     let hasForChild := children.any (fun c => match c with | .forNode .. => true | _ => false)
@@ -666,10 +842,16 @@ private partial def lowerNode
         let rowRootNode := forChildren[0]!
         match rowRootNode with
         | .elem .. => pure ()
-        | _ => throwErrorAt fstx "Shief: <For> body root must be an HTML element (e.g. <tr> or <li>)"
+        | _ => throwErrorAt fstx "Shief: <For> body root must be an HTML element (e.g. <tr> or <li>) or a component"
 
         let parentSlot ← ensureSlot slot?
         slot? := some parentSlot
+        if let .elem ctag cattrs cchildren cstx := rowRootNode then
+          if ctag.front.isUpper then
+            let cl ← lowerCompList r tblName rowSchema rowVar slotVar ctag cattrs cchildren parentSlot cstx
+            modify fun st => { st with compLists := st.compLists.push cl }
+            let html := s!"<{tag}{staticAttrStr}></{tag}>"
+            return (html, { nodeId := nid, childPos, slotOffset := slot?, events, initOps, children := #[] })
 
         -- Save shell template scratch state and lower `<For>` row template cleanly
         let saved ← get
@@ -686,10 +868,13 @@ private partial def lowerNode
           curFieldBinds  := #[]
           curSelection?  := none
         }
-        let (rowHtml, rowWalk) ← lowerNode tableSchemas rowRootNode 0 true
+        let rowSvg := tag == "svg" || saved.inSvg
+        modify fun st => { st with inSvg := rowSvg }
+        let (rowHtml, rowWalk) ← lowerNode r tableSchemas rowRootNode 0 true
         let afterRow ← get
         let rowTmpl : CompiledTemplate := {
           id := tmplId, html := rowHtml, stride := afterRow.nextSlotOffset, root := rowWalk
+          svg := rowSvg
         }
         let compiledFor : CompiledForLoop := {
           tableName        := tblName
@@ -705,6 +890,7 @@ private partial def lowerNode
         -- Restore shell template scratch state while preserving global tables
         set { afterRow with
           forLoops       := afterRow.forLoops.push compiledFor
+          inSvg          := saved.inSvg
           nextNodeId     := saved.nextNodeId
           nextSlotOffset := saved.nextSlotOffset
           curForTable?   := none
@@ -723,12 +909,24 @@ private partial def lowerNode
       let mut innerHtml := ""
       let mut walkChildren : Array WalkNode := #[]
       let mut domChildIdx : Nat := 0
+      let outerSvg := (← get).inSvg
+      if tag == "svg" then modify fun st => { st with inSvg := true }
+      let isTextual : ViewNode → Bool
+        | .text .. | .splice .. => true
+        | _ => false
+      let mut prevTextual := false
       for ch in children do
-        let (chHtml, chWalk) ← lowerNode tableSchemas ch domChildIdx false
+        -- The HTML parser merges adjacent text nodes (`"Count: " {n}`), so separate them
+        if prevTextual && isTextual ch then
+          innerHtml := innerHtml ++ "<!---->"
+          domChildIdx := domChildIdx + 1
+        prevTextual := isTextual ch
+        let (chHtml, chWalk) ← lowerNode r tableSchemas ch domChildIdx false
         innerHtml := innerHtml ++ chHtml
         if chWalk.isNeeded then
           walkChildren := walkChildren.push chWalk
         domChildIdx := domChildIdx + 1
+      modify fun st => { st with inSvg := outerSvg }
       let html :=
         if isVoidHtmlTag tag && children.isEmpty then
           s!"<{tag}{staticAttrStr}>"
@@ -736,19 +934,29 @@ private partial def lowerNode
           s!"<{tag}{staticAttrStr}>{innerHtml}</{tag}>"
       return (html, { nodeId := nid, childPos, slotOffset := slot?, events, initOps, children := walkChildren })
 
-def lowerView (tableSchemas : Array (Name × StoreSchema)) (rootNode : ViewNode)
-    : CommandElabM CompiledView := do
-  let ((shellHtml, shellWalk), st) ← (lowerNode tableSchemas rootNode 0 true).run {}
+def lowerView (r : Resolvers) (tableSchemas : Array (Name × StoreSchema))
+    (rootNode : ViewNode) : CommandElabM CompiledView := do
+  match rootNode with
+  | .elem tag .. => if tag.front.isUpper then
+      throwErrorAt rootNode.stx "Shief: a view's root must be an HTML element, not a component"
+  | _ => pure ()
+  let rootSvg := match rootNode with
+    | .elem tag .. => isSvgOnlyTag tag
+    | _ => false
+  let ((shellHtml, shellWalk), st) ← (lowerNode r tableSchemas rootNode 0 true).run { inSvg := rootSvg }
   let shellTmpl : CompiledTemplate := {
-    id := 0, html := shellHtml, stride := st.nextSlotOffset, root := shellWalk
+    id := 0, html := shellHtml, stride := st.nextSlotOffset, root := shellWalk, svg := rootSvg
   }
   return {
     strings         := st.strings
-    delegatedEvents := st.delegatedEvents
+    events          := st.events
+    refs            := st.refs
     handlers        := st.handlers
     shellTmpl       := shellTmpl
     shellBindings   := st.shellBindings
     forLoops        := st.forLoops
+    children        := st.children
+    compLists       := st.compLists
   }
 
 end Shief.Compiler

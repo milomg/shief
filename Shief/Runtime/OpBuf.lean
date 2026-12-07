@@ -1,5 +1,5 @@
 /-
-  Shief.Runtime.OpBuf — Pure-Lean Binary DOM OpCode Encoder (Shief ABI v1.1)
+  Shief.Runtime.OpBuf — Pure-Lean Binary DOM OpCode Encoder (Shief ABI v1.3)
 
   All DOM opcodes are encoded in pure Lean 4 (`@[inline]`) over 10 generic
   linear-memory wire transport primitives in `c/src/shief_bridge.c`.
@@ -42,37 +42,49 @@ opaque wireBatchBegin : BaseIO Unit
 @[extern "shief_wire_batch_end"]
 opaque wireBatchEnd : BaseIO Unit
 
-/-- Reads `byteLen` UTF-8 bytes staged by the JS host in `g_ingress_buf` into a Lean `String`. -/
-@[extern "shief_ingress_read_str"]
-opaque ingressReadStr (byteLen : UInt32) : BaseIO String
+/-! ### Global DOM handle allocator (`nodes[]` indices shared by every component) -/
 
-/-! ### Shief ABI v1.1 DOM Opcodes (100% Pure Lean 4) -/
+/-- Reserves `count` consecutive handles and returns the first one. -/
+@[extern "shief_nodes_alloc"]
+opaque allocNodes (count : UInt32) : BaseIO UInt32
+
+/-- One past the highest handle handed out so far. -/
+@[extern "shief_nodes_top"]
+opaque nodesTop : BaseIO UInt32
+
+/-- Lowers the allocation top (used to reclaim a range that ends at the top). -/
+@[extern "shief_nodes_set_top"]
+opaque setNodesTop (top : UInt32) : BaseIO Unit
+
+/-- Like `allocNodes`, but reuses a block released with `releaseNodes` when one of the same size is free. -/
+@[extern "shief_nodes_alloc_reuse"]
+opaque allocNodesReuse (count : UInt32) : BaseIO UInt32
+
+@[extern "shief_nodes_release"]
+opaque releaseNodesRaw (base count : UInt32) : BaseIO Unit
+
+/-! ### Shief ABI v1.2 DOM Opcodes (100% Pure Lean 4) -/
 
 /-- Flush all buffered DOM commands in one single `env.shief_flush(...)` crossing. -/
 @[inline] def flush : BaseIO Unit := wireFlush
 
-/-- 0x01 `OP_CLONE_TMPL`: clone template `t` into `parent` with contiguous handles `[base .. base+stride-1]`. -/
-@[inline] def cloneTmpl (t : TemplateId) (parent base : NodeId) : BaseIO Unit := do
-  wireReserve 1 3 0
+/-- 0x01 `OP_CLONE_TMPL`: clone template `t` with handles `[base .. base+stride-1]` and
+    handler tags offset by `hBase`. Inserted before `anchor` when it is set, otherwise
+    appended to `parent`. -/
+@[inline] def cloneTmpl (t : TemplateId) (parent anchor base : NodeId) (hBase : UInt32) : BaseIO Unit := do
+  wireReserve 1 5 0
   wireOp 0x01
-  wireU32 t.raw.toUInt32
-  wireU32 parent.raw
-  wireU32 base.raw
-
-/-- 0x02 `OP_CLONE_TMPL_BEFORE`: clone template `t` into `parent` before `anchor` (`NodeId.none` = append). -/
-@[inline] def cloneTmplBefore (t : TemplateId) (parent anchor base : NodeId) : BaseIO Unit := do
-  wireReserve 1 4 0
-  wireOp 0x02
   wireU32 t.raw.toUInt32
   wireU32 parent.raw
   wireU32 anchor.raw
   wireU32 base.raw
+  wireU32 hBase
 
 /-- 0x03 `OP_MOUNT_LIST_BATCH` header. Reserves `6 + count * wordsPerRow` `u32` args upfront
     and disables mid-batch auto-subflush until `mountListBatchEnd`. -/
 @[inline] def mountListBatchHead (t : TemplateId) (parent anchor : NodeId)
-    (count flagsAndStride : UInt32) (base : NodeId) (wordsPerRow : UInt32) : BaseIO Unit := do
-  wireReserve 1 (6 + count * wordsPerRow) 0
+    (count flagsAndStride : UInt32) (base : NodeId) (wordsPerRow hBase : UInt32) : BaseIO Unit := do
+  wireReserve 1 (7 + count * wordsPerRow) 0
   wireBatchBegin
   wireOp 0x03
   wireU32 t.raw.toUInt32
@@ -81,6 +93,7 @@ opaque ingressReadStr (byteLen : UInt32) : BaseIO String
   wireU32 count
   wireU32 flagsAndStride
   wireU32 base.raw
+  wireU32 hBase
 
 /-- Generic batch writer: push one `UInt32` field (e.g. `rowBase`, `rowSlot`, numeric field). -/
 @[inline] def mountBatchPushU32 (val : UInt32) : BaseIO Unit :=
@@ -235,10 +248,38 @@ opaque ingressReadStr (byteLen : UInt32) : BaseIO String
   wireU32 a.raw
   wireU32 b.raw
 
-/-- 0x1A `OP_FOCUS` -/
-@[inline] def focus (n : NodeId) : BaseIO Unit := do
-  wireReserve 1 1 0
-  wireOp 0x1A
+/-- 0x0B `OP_SET_FMT` header: sets attribute (`target = 0`) or style property (`target = 1`)
+    `name` to the chunks of format string `fmt` (split on `\u0000`) interleaved with
+    `holes` values, each written next by `fmtNum` or `fmtStr`. -/
+@[inline] def setFmtHead (n : NodeId) (name : StrId) (target : UInt32) (fmt : StrId) (holes : UInt32) : BaseIO Unit := do
+  wireReserve 1 5 0
+  wireOp 0x0B
   wireU32 n.raw
+  wireU32 name.raw.toUInt32
+  wireU32 target
+  wireU32 fmt.raw.toUInt32
+  wireU32 holes
+
+@[inline] def fmtNum (v : Float) : BaseIO Unit := do
+  wireReserve 0 1 1
+  wireU32 0
+  wireF64 v
+
+@[inline] def fmtStr (s : @& String) : BaseIO Unit := do
+  wireReserve 0 3 0
+  wireU32 1
+  wireStrTagged s
+
+/-- 0x1B `OP_SET_INSTANCE`: marks `n` as the root of `<For>` component instance `slot`. -/
+@[inline] def setInstance (n : NodeId) (slot : UInt32) : BaseIO Unit := do
+  wireReserve 1 2 0
+  wireOp 0x1B
+  wireU32 n.raw
+  wireU32 slot
+
+/-- Drops the host's references to `count` handles and makes the block reusable. -/
+@[inline] def releaseNodes (base : NodeId) (count : UInt32) : BaseIO Unit := do
+  freeNodes base count
+  releaseNodesRaw base.raw count
 
 end Shief.Runtime.OpBuf
