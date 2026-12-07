@@ -1,6 +1,6 @@
 # One `<For>`: every row is a component
 
-Status: draft proposal, 2026-12-06
+Status: implemented, 2026-12-06 (see [Outcome](#outcome))
 
 ## The problem
 
@@ -298,3 +298,56 @@ action are coalesced.
 - **Local state in inline bodies** (a `signal` inside `<For>`): use a named component.
 - **Keep `appendBatchSeed`-style seeds in the public API?** They exist so the generator's
   state isn't boxed. The seed-threading `append` stays as the primitive either way.
+
+## Outcome
+
+All five phases landed. Phase 4 regressed (mostly creation and memory: one `State` per row),
+so phase 5 went in too, in a more general form than planned: any leaf component without
+signals, memos, vars or provides is stateless in a list, generated inline bodies included.
+
+What changed from the design:
+
+- **Stateless rows keep no props at all**, not a copy of them in columns. The list stores
+  one dirty mask per slot (bit *i* = the row's *i*-th prop). Flush and dispatch recompute
+  the props from the table's columns and the parent's state. Dispatch builds a temporary
+  `State` with `shiefInit`, so the component's actions are unchanged.
+- **Clear and remove always unmount.** The "leaf" fast path only skips the DOM removals, and
+  the handles are always released (handle reuse broke without that).
+- **The list flush takes an explicit environment** (`flushDirty env f`): the closure must be
+  closed for Lean's specializer to inline it, otherwise every row's props are boxed.
+- **An empty class string emits nothing.** `class={if sel then "danger" else ""}` used to
+  emit `setClass(el, "")` on every new row.
+
+Measured in the same browser session against phase 3 (median script time, ms):
+
+| Operation | Phase 3 | Phase 5 |
+|---|---|---|
+| replace 1k | 3.79 | 3.79 |
+| append 1k | 1.80 | 1.77 |
+| run 1k | 1.66 | 1.63 |
+| create 10k | 15.24 | 15.04 |
+| clear 1k | 1.97 | 1.99 |
+| update every 10th | 0.024 | 0.024 |
+| swap | 0.004 | 0.004 |
+| remove | 0.014 | 0.014 |
+| select | 0.006 | 0.008 |
+| whiteboard: add 5,000 | 17.1 | 16.9 |
+| whiteboard: select all 5,000 | 3.9 | 3.8 |
+| whiteboard: clear 6,000 | 2.9 | 2.8 |
+
+Select is 2 µs slower: the click goes through the row's forwarded event and a deferred
+flush. WASM memory at 10,000 rows is 2.5 MB (phase 3: 2.25 MB, phase 4: 3.0 MB).
+
+The cost is code size. Every list gets the full operation set and a generated patch
+function, and the dispatch export is inlined:
+
+| App | Phase 3 (raw) | Phase 5 (raw / gzip) |
+|---|---|---|
+| bench | 41,525 | 56,815 / 14,353 |
+| todo | 32,213 | 47,054 / 11,917 |
+| dashboard | 54,072 | 68,756 / 15,848 |
+| whiteboard | 318,936 | 311,249 / 56,579 |
+| interop | 38,876 | 39,405 / 9,949 |
+
+Still open: value-keyed selectors, nested `<For>`, `ref` in rows, and generating only the
+list operations a component calls (which would win most of the size back).

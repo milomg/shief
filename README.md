@@ -175,7 +175,7 @@ shief_component Search where
 ### Contexts
 
 ```lean
-shief_context tool : UInt32 := 0        -- UInt32, Bool, Float or String
+shief_context tool : UInt32 := 0        -- UInt32, Int32, UInt64, Bool, Float or String
 
 shief_component ToolButton where
   prop id : UInt32
@@ -219,15 +219,25 @@ otherwise it is dropped.
   whose root is an SVG element can be used inside an `<svg>`. `<Show>` inside SVG toggles
   `display="none"` instead of removing nodes.
 - `<Show when={bool}> … </Show>`
-- `<For each={table} as=(row, slot)> … </For>`. Inside, `{row.field}`, `class:x={row.boolField}`
-  and `class={if table.isSelected slot then "a" else "b"}` work.
+- `<For each={table} as=(row, slot)> … </For>`. The body can be any view: elements,
+  `<Show>`, `style:`, components and handlers. Expressions can mix `row.field`, `slot`, the
+  parent's props, signals, memos and contexts, and `table.isSelected slot`. Handlers can pass
+  `slot` and the event's payload (`on:click={remove slot}`, `on:pointerdown={grab slot}`) but
+  can't read `row` (read it in the action with `t.get_f slot`). A `<For>` can't contain
+  another `<For>` or a `ref`.
 - `<Component prop={expr} prop2="static" on:event={handler} />`. Tags that start with an
   uppercase letter are components, resolved by the current namespace, then its parents,
   then a unique short name.
-- `<For each={table} as=(row, slot)><Component p={row.field} q={3} on:e={h slot} /></For>`
-  mounts one component instance per row. Props must be row fields or constants. Setting a
-  bound field (`t.set_f slot v`) pushes the value into that instance only, and flushes only
-  the instances that changed.
+- Every `<For>` row is a component instance. An inline body is compiled to a generated row
+  component whose props are the row fields, `slot` and parent values it reads, so
+  `<For …><Component p={row.field} q={count + 1} on:e={h slot} /></For>` and an inline body
+  work the same way. Setting a field (`t.set_f slot v`) marks only the props that read it,
+  in that row only, and the flush patches only the rows that changed. A parent signal read
+  by the rows marks every live row; `t.isSelected slot` marks only the old and new row.
+- A row component with no signals, memos, vars, provides or children is *stateless*: the
+  list stores no per-row `State`, only the row's columns and a dirty mask, and rebuilds its
+  props from the columns when it flushes or handles an event. Inline bodies are stateless
+  unless they contain a stateful component.
 - To hit-test thousands of instances with one handler on the container, declare an event
   whose decoder calls `rt.instanceAt(e.target, el)`. That returns the slot of the `<For>`
   instance under the pointer (see `press` in `Examples/Whiteboard.lean`).
@@ -235,18 +245,18 @@ otherwise it is dropped.
 ### Tables
 
 `shief_store Row where f : T …` declares a row type and its column storage. For
-`table t : Row`, a component gets: `t.push row`, `t.clear`,
-`t.replaceAll n gen`, `t.appendBatch n gen`, `t.replaceAllSeed n seed step` and
-`t.appendBatchSeed n seed step` (which thread an unboxed seed through the generator),
-`t.swapVisual i j`, `t.removeSlot slot`, `t.selectSlot slot` and `t.isSelected slot`.
-Per field `f` it also gets `t.set_f slot v`, `t.modify_f slot fn`, `t.updateEvery_f k fn`
-and, for Bool fields, `t.toggle_f slot`.
+`table t : Row` (rendered by exactly one `<For>`), a component gets:
 
-A table whose `<For>` renders a component has a smaller set: `t.add row` (returns the
-`SlotId`), `t.push`, `t.appendBatch n gen`, `t.replaceAll n gen`, `t.clear`,
-`t.removeSlot slot`, `t.moveToEnd slot` (moves the instance to the end, i.e. on top in SVG),
-`t.size`, `t.slotAt i`, `t.isLive slot`, and per field `t.get_f`, `t.set_f`, `t.modify_f`
-and `t.toggle_f`.
+- adding: `t.add row` (returns the `SlotId`), `t.push row`, `t.appendBatch n gen`,
+  `t.replaceAll n gen`, and `t.appendBatchSeed n seed step` / `t.replaceAllSeed n seed step`,
+  which thread an unboxed seed through the generator;
+- removing and reordering: `t.clear`, `t.removeSlot slot`, `t.moveToEnd slot` (on top in
+  SVG) and `t.swapVisual i j`;
+- reading: `t.size`, `t.slotAt i`, `t.isLive slot`, and `t.get_f slot` per field;
+- writing, per field: `t.set_f slot v`, `t.modify_f slot fn`, `t.updateEvery_f k fn` and,
+  for Bool fields, `t.toggle_f slot`;
+- selection, when the view reads `t.isSelected slot`: `t.selectSlot slot`,
+  `t.isSelected slot` and `t.selected`.
 
 ## How components work
 
@@ -264,14 +274,18 @@ and `t.toggle_f`.
   from its `Link`. The same compiled code therefore serves any number of instances.
 - Dirty tracking is one `UInt64` per instance, with one bit per prop, context, signal, memo and
   selection. Bit 63 means "a child or list instance needs a flush". The parent flushes itself,
-  pushes changed props and contexts into children, then flushes the dirty children.
+  pushes changed props and contexts into children, then flushes the dirty children. A list
+  keeps a queue of dirty slots with a mask per slot; for a stateless row the mask is the
+  row's whole dirty state.
 - A child is mounted at a `<!---->` anchor comment and inserted before it.
 - Events and context writes from a child go into its outbox. After the child's dispatch, the
   parent delivers each message: to the handler bound with `on:e`, to the signal behind a
   `provide`, or up to its own parent.
 - Each `<For>` instance root is stamped with its slot. For an event, the host collects the
-  slots on the path from `e.target` up to the root. Dispatch uses the outer entries to reach the
-  instance that owns the handler.
+  slots on the path from `e.target` up to the root. Dispatch takes only the handler tag and uses
+  the outer entries to reach the instance that owns the handler.
+- A list mounts its new rows in one batch: one op carries a record of values per row, and
+  the manifest's JS clones the row template and fills it in.
 - DOM handles of removed instances go on a free list and are reused by the next mount.
 
 ## Whiteboard performance
@@ -286,14 +300,12 @@ Measured in Chrome (the Claude desktop app's browser pane, 60 Hz display) with 5
 | Drag one shape | 0.1 / 0.2 ms | 16.7 / 16.8 ms |
 | Drag all 5,000 selected shapes | 4.0 / 4.9 ms | 16.7 / 18.6 ms |
 
-Adding 5,000 shapes takes about 28 ms of script (about 70 ms to the next paint). Clearing them
-takes about 3 ms. Panning and zooming change one `transform` attribute. Moving a shape changes
+Adding 5,000 shapes takes about 17 ms of script. Clearing them takes about 3 ms. Panning and zooming change one `transform` attribute. Moving a shape changes
 only that shape's `transform`.
 
 ## Limitations
 
 - Components can't take children (slots).
-- Props of a component inside `<For>` must be row fields or constants, not expressions.
 - At most 63 reactive bits per component. Split larger components into children.
 - Event handler injection fills only the single trailing parameter, and callbacks take at most
   one parameter.
@@ -309,8 +321,12 @@ only that shape's `transform`.
   not. Runtime primitives (`lean_*`) still have to exist in `c/src/libleanrt_web.c`.
 - `Std.fetch` has no streaming, and request headers are limited to `Content-Type` (write your
   own `host_fn` for more).
-- `shief_context` supports only `UInt32`, `Bool`, `Float` and `String`.
-- The whiteboard WASM is much larger than the other examples (about 312 KB raw, 54 KB gzip),
+- Contexts, props and signals are limited to `UInt32`, `Int32`, `UInt64`, `Bool`, `Float`
+  and `String`.
+- Row handlers in an inline `<For>` body can't read `row`, and can pass on an event's payload
+  only if its type is a single constant (such as `Pointer`). Use a named component for
+  anything else.
+- The whiteboard WASM is much larger than the other examples (about 311 KB raw, 57 KB gzip),
   because the generated Lean code for its actions and list operations is large. The boxing
   audit also reports warnings for it: `SlotId` in an `Array`, the batch generator closure and
   `for` range loops.
@@ -327,7 +343,7 @@ only that shape's `transform`.
 | `Shief/Compiler/Context.lean` | `shief_context` |
 | `Shief/Compiler/Store.lean` | `shief_store`, value kinds |
 | `Shief/Compiler/ManifestEmit.lean` | component registry, linker, JS manifest emitter |
-| `Shief/Collection.lean` | `KeyedList` (rows of elements) and `KeyedComps` (rows of component instances) |
+| `Shief/Collection.lean` | `KeyedComps`: the one list type (rows of component instances, stateful or stateless) |
 | `Shief/Runtime/` | ID types, op buffer externs, the host codec and `Handle` / `Callback` (`Host.lean`) |
 | `Shief/Compiler/Host.lean` | `shief_event`, `host_fn`, `deriving HostRepr`, shapes for the JS codec |
 | `Shief/Std.lean`, `Shief/Std.js` | standard events, fetch, timers, global keys, focus, pointer capture |
