@@ -1,7 +1,7 @@
 /-
   Shief.Runtime.OpBuf — Pure-Lean Binary DOM OpCode Encoder (Shief ABI v1.1)
 
-  All 27 DOM opcodes are encoded in pure Lean 4 (`@[inline]`) over 10 generic
+  All DOM opcodes are encoded in pure Lean 4 (`@[inline]`) over 10 generic
   linear-memory wire transport primitives in `c/src/shief_bridge.c`.
   Under Zig/Clang `-O3 -flto=thin`, every opcode inlines directly to flat
   linear-memory writes with zero Lean heap allocations and zero scalar boxing.
@@ -137,32 +137,6 @@ opaque ingressReadStr (byteLen : UInt32) : BaseIO String
   wireU32 n.raw
   wireStrBytes s
 
-/-- 0x0A `OP_APPEND_TEXT_STATIC` (`node.appendData(STRINGS[s])`). -/
-@[inline] def appendTextStatic (n : NodeId) (s : StrId) : BaseIO Unit := do
-  wireReserve 1 2 0
-  wireOp 0x0A
-  wireU32 n.raw
-  wireU32 s.raw.toUInt32
-
-/-- 0x0B `OP_SET_TEXT_PARTS` header + tagged part pushers. -/
-@[inline] def setTextPartsBegin (n : NodeId) (partCount : UInt32) : BaseIO Unit := do
-  wireReserve 1 (2 + partCount * 3) 0
-  wireOp 0x0B
-  wireU32 n.raw
-  wireU32 partCount
-
-@[inline] def setTextPartsPushStatic (s : StrId) : BaseIO Unit := do
-  wireU32 0
-  wireU32 s.raw.toUInt32
-
-@[inline] def setTextPartsPushU32 (v : UInt32) : BaseIO Unit := do
-  wireU32 1
-  wireU32 v
-
-@[inline] def setTextPartsPushStr (s : @& String) : BaseIO Unit := do
-  wireU32 (if strIsAscii s then 2 else 3)
-  wireStrBytes s
-
 /-- 0x0C `OP_SET_ATTR_STATIC` -/
 @[inline] def setAttrStatic (n : NodeId) (attr val : StrId) : BaseIO Unit := do
   wireReserve 1 3 0
@@ -260,14 +234,6 @@ opaque ingressReadStr (byteLen : UInt32) : BaseIO String
   wireU32 parent.raw
   wireU32 a.raw
   wireU32 b.raw
-
-/-- 0x19 `OP_BIND_EVENT` -/
-@[inline] def bindEvent (n : NodeId) (kind : EventKind) (handler : HandlerTag) (slot : SlotId) : BaseIO Unit := do
-  wireReserve 1 3 0
-  wireOp 0x19
-  wireU32 n.raw
-  wireU32 ((kind.raw.toUInt32 <<< 16) ||| handler.raw.toUInt32)
-  wireU32 slot.raw
 
 /-- 0x1A `OP_FOCUS` -/
 @[inline] def focus (n : NodeId) : BaseIO Unit := do

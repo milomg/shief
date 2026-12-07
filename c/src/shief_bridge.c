@@ -189,8 +189,6 @@ LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_Store(uint8_t b)       
 LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_ViewAst(uint8_t b)      { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_ManifestEmit(uint8_t b) { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res initialize_shief_Shief_Compiler_App(uint8_t b)          { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
-LEAN_EXPORT lean_obj_res initialize_shief_Shief_View(uint8_t b)                  { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
-LEAN_EXPORT lean_obj_res initialize_shief_Shief_Reactive(uint8_t b)              { (void)b; return lean_io_result_mk_ok(lean_box(0)); }
 
 #ifndef SHIEF_APP_INIT
 #define SHIEF_APP_INIT initialize_shief_Bench_Main
@@ -198,8 +196,6 @@ LEAN_EXPORT lean_obj_res initialize_shief_Shief_Reactive(uint8_t b)             
 extern lean_obj_res SHIEF_APP_INIT(uint8_t builtin);
 extern lean_obj_res shief_lean_init(uint32_t rootNodeId);
 extern lean_obj_res shief_lean_dispatch_event(uint32_t tag, uint32_t slot, uint32_t payload);
-extern lean_obj_res shief_lean_flush_tick(double nowMs);
-extern lean_obj_res shief_lean_on_async_resolve(uint32_t reqId, uint32_t status, uint32_t len);
 
 static bool g_shief_inited = false;
 
@@ -214,10 +210,3 @@ void shief_dispatch_event(uint32_t tag, uint32_t slot, uint32_t payload) {
     lean_dec(shief_lean_dispatch_event(tag, slot, payload));
 }
 
-__attribute__((export_name("shief_flush_tick")))
-void shief_flush_tick(double nowMs) { lean_dec(shief_lean_flush_tick(nowMs)); }
-
-__attribute__((export_name("shief_on_async_resolve")))
-void shief_on_async_resolve(uint32_t reqId, uint32_t status, uint32_t byteLen) {
-    lean_dec(shief_lean_on_async_resolve(reqId, status, byteLen));
-}

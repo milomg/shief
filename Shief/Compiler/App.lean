@@ -1547,8 +1547,6 @@ def elabShiefAppDecl : CommandElab := fun stx => do
 
     let flushLocalIdent := q (Name.mkSimple ("flush_" ++ appName.toString))
     let expDispatchId := mkIdent `shief_lean_dispatch_event
-    let expTickId := mkIdent `shief_lean_flush_tick
-    let expAsyncId := mkIdent `shief_lean_on_async_resolve
     elabCommand (← `(command| namespace $appIdent:ident))
     try
       elabCommand (← `(command|
@@ -1560,17 +1558,6 @@ def elabShiefAppDecl : CommandElab := fun stx => do
           let rt ← if rt.dirtyMask != 0 then ($flushLocalIdent rt rt.dirtyMask) else pure rt
           ($refIdent).set rt
           Shief.Runtime.OpBuf.flush
-      ))
-      elabCommand (← `(command|
-        @[export $expTickId:ident]
-        def shiefLeanFlushTick (_nowMs : Float) : BaseIO Unit :=
-          pure ()
-      ))
-      elabCommand (← `(command|
-        @[export $expAsyncId:ident]
-        def shiefLeanOnAsyncResolve (_reqId : UInt32) (_statusCode : UInt32) (_byteLen : UInt32)
-            : BaseIO Unit :=
-          pure ()
       ))
     finally
       elabCommand (← `(command| end $appIdent:ident))

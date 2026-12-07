@@ -891,15 +891,6 @@ LEAN_EXPORT lean_obj_res shief_u32arr_pop(lean_obj_arg a) {
     return r;
 }
 
-LEAN_EXPORT lean_obj_res shief_u32arr_swap(lean_obj_arg a, uint32_t i, uint32_t j) {
-    lean_object * r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
-    uint32_t * p = u32arr_ptr(r);
-    uint32_t tmp = p[i];
-    p[i] = p[j];
-    p[j] = tmp;
-    return r;
-}
-
 LEAN_EXPORT lean_obj_res shief_u32arr_clear(lean_obj_arg a) {
     if (LEAN_LIKELY(lean_is_exclusive(a))) {
         lean_to_sarray(a)->m_size = 0;
@@ -908,28 +899,6 @@ LEAN_EXPORT lean_obj_res shief_u32arr_clear(lean_obj_arg a) {
     size_t cap = lean_sarray_capacity(a);
     lean_dec_ref(a);
     return lean_alloc_sarray(sizeof(uint32_t), 0, cap);
-}
-
-LEAN_EXPORT lean_obj_res shief_u32arr_shrink(lean_obj_arg a, uint32_t new_len) {
-    lean_object * r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
-    if ((size_t)new_len < lean_sarray_size(r)) {
-        lean_to_sarray(r)->m_size = (size_t)new_len;
-    }
-    return r;
-}
-
-LEAN_EXPORT lean_obj_res shief_u32arr_erase_shift(lean_obj_arg a, uint32_t idx) {
-    lean_object * r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
-    size_t sz = lean_sarray_size(r);
-    if ((size_t)idx < sz) {
-        uint32_t * p = u32arr_ptr(r);
-        size_t tail = sz - (size_t)idx - 1u;
-        if (tail > 0) {
-            __builtin_memmove(p + idx, p + idx + 1u, tail * sizeof(uint32_t));
-        }
-        lean_to_sarray(r)->m_size = sz - 1u;
-    }
-    return r;
 }
 
 /* UInt64Array */
@@ -974,43 +943,6 @@ LEAN_EXPORT lean_obj_res shief_u64arr_clear(lean_obj_arg a) {
     size_t cap = lean_sarray_capacity(a);
     lean_dec_ref(a);
     return lean_alloc_sarray(sizeof(uint64_t), 0, cap);
-}
-
-LEAN_EXPORT lean_obj_res shief_u64arr_set_bit(lean_obj_arg a, uint32_t bit_idx) {
-    uint32_t word = bit_idx >> 6;
-    uint64_t mask = 1ULL << (bit_idx & 63u);
-    size_t sz = lean_sarray_size(a);
-    lean_object * r;
-    if ((size_t)word >= sz) {
-        size_t needed = (size_t)word + 1u;
-        size_t cap = lean_sarray_capacity(a);
-        if (lean_is_exclusive(a) && needed <= cap) {
-            r = a;
-        } else {
-            size_t new_cap = cap == 0 ? 8u : cap;
-            while (new_cap < needed) new_cap *= 2u;
-            r = lean_copy_sarray(a, new_cap);
-        }
-        uint64_t * p = u64arr_ptr(r);
-        for (size_t i = sz; i < needed; i++) p[i] = 0;
-        lean_to_sarray(r)->m_size = needed;
-    } else {
-        r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
-    }
-    u64arr_ptr(r)[word] |= mask;
-    return r;
-}
-
-LEAN_EXPORT lean_obj_res shief_u64arr_clear_bit(lean_obj_arg a, uint32_t bit_idx) {
-    uint32_t word = bit_idx >> 6;
-    if ((size_t)word >= lean_sarray_size(a)) return a;
-    lean_object * r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
-    u64arr_ptr(r)[word] &= ~(1ULL << (bit_idx & 63u));
-    return r;
-}
-
-LEAN_EXPORT uint32_t shief_u64arr_ctz(uint64_t x) {
-    return x == 0 ? 64u : (uint32_t)__builtin_ctzll(x);
 }
 
 /* =========================================================================

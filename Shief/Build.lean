@@ -49,9 +49,7 @@ def expectedExports : Array String := #[
   "shief_dispatch_event",
   "shief_ingress_ptr",
   "shief_ingress_cap",
-  "shief_ingress_ensure",
-  "shief_flush_tick",
-  "shief_on_async_resolve"
+  "shief_ingress_ensure"
 ]
 
 private def hasSubstr (haystack needle : String) : Bool :=
@@ -420,8 +418,6 @@ private def buildTarget (t : Target) (optLevel : String) (leanInclude : System.F
     "-Wl,--export=shief_ingress_ptr",
     "-Wl,--export=shief_ingress_cap",
     "-Wl,--export=shief_ingress_ensure",
-    "-Wl,--export=shief_flush_tick",
-    "-Wl,--export=shief_on_async_resolve",
     "-o", t.outWasm.toString
   ]
   runCmd "zig" (ldflags ++ objs)

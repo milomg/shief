@@ -227,25 +227,6 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
               nodes[n].data = readUtf8(off, len);
               break;
             }
-            case 0x0A: nodes[u32[ap++]].appendData(STRINGS[u32[ap++]]); break;
-            case 0x0B: { // OP_SET_TEXT_PARTS
-              const n = u32[ap++], k = u32[ap++];
-              let out = "";
-              for (let i = 0; i < k; i++) {
-                const tag = u32[ap++];
-                if (tag === 0) out += STRINGS[u32[ap++]];
-                else if (tag === 1) out += u32[ap++];
-                else if (tag === 2) {
-                  const o = u32[ap++], l = u32[ap++];
-                  out += readAscii(o, l);
-                } else {
-                  const o = u32[ap++], l = u32[ap++];
-                  out += readUtf8(o, l);
-                }
-              }
-              nodes[n].data = out;
-              break;
-            }
             case 0x0C: { // OP_SET_ATTR_STATIC
               const n = u32[ap++], a = u32[ap++], v = u32[ap++];
               nodes[n].setAttribute(STRINGS[a], STRINGS[v]);
@@ -307,13 +288,6 @@ export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
             case 0x18: { // OP_SWAP_NODES
               const p = u32[ap++], a = u32[ap++], b = u32[ap++];
               swapNodes(nodes[p], nodes[a], nodes[b]);
-              break;
-            }
-            case 0x19: { // OP_BIND_EVENT
-              const el = nodes[u32[ap++]];
-              const packed = u32[ap++];
-              el[H_KEYS[packed >>> 16]] = packed & 0xFFFF;
-              el.__s = u32[ap++];
               break;
             }
             case 0x1A: nodes[u32[ap++]].focus(); break;

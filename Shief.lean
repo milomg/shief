@@ -3,7 +3,5 @@
 -/
 import Shief.Runtime.Types
 import Shief.Runtime.OpBuf
-import Shief.Reactive
 import Shief.Collection
-import Shief.View
 import Shief.Compiler

@@ -13,10 +13,9 @@
   - `<Show when={condExpr}> ... </Show>` (lowered to `OP_SET_PROP_BOOL("hidden", !cond)`)
   - `<For each={tableName} as=(rowVar, slotVar)> ... </For>` (lowered to a dedicated
     chunk-cloned `MOUNT_BATCH` template + per-field reactive bindings + optional O(1) selector)
-  - Compile-time `href` validation via `Shief.Html.isSafeUrl` (throws on `javascript:` / `//evil.com`)
+  - Compile-time `href` validation via `isSafeUrl` (throws on `javascript:` / `//evil.com`)
 -/
 import Lean
-import Shief.View
 import Shief.Compiler.Store
 
 namespace Shief.Compiler
@@ -85,6 +84,60 @@ def parseAttrName (stx : TSyntax `shiefAttrName) : CommandElabM String := do
   | `(shiefAttrName| $a:ident - $b:ident - $c:ident) => return s!"{a.getId}-{b.getId}-{c.getId}"
   | _ => throwErrorAt stx "Shief: invalid HTML attribute name"
 
+/-! ### Compile-time URL allowlist for static `href` values -/
+
+private def asciiLowerChar (c : Char) : Char :=
+  let n := c.toNat
+  if 65 ≤ n && n ≤ 90 then Char.ofNat (n + 32) else c
+
+private def listStartsWith (cs pfx : List Char) : Bool :=
+  match pfx, cs with
+  | [], _ => true
+  | _, [] => false
+  | p :: ps, c :: rest => p == c && listStartsWith rest ps
+
+private def dropLeadingSpaces : List Char → List Char
+  | ' ' :: rest => dropLeadingSpaces rest
+  | cs          => cs
+
+private def scanRelativeSafe : List Char → Bool
+  | []        => true
+  | ':' :: _  => false
+  | '/' :: _  => true
+  | '?' :: _  => true
+  | '#' :: _  => true
+  | _ :: rest => scanRelativeSafe rest
+
+/-- Strict allowlist URL validator (pure `List Char` for kernel `decide` reduction):
+    1. Rejects all ASCII control characters (`< 0x20` or `0x7F`), blocking `java\tscript:` / `java\nscript:`.
+    2. Permits ONLY explicit safe schemes (`https://`, `http://`, `mailto:`, `tel:`)
+       OR safe relative URLs (`/path` excluding protocol-relative `//`, `./`, `../`, `#`, `?`,
+       or a relative segment containing no `:` before `/`, `?`, `#`).
+    3. Rejects `javascript:`, `vbscript:`, `data:`, `file:`, and `//evil.com`. -/
+def isSafeUrl (s : String) : Bool :=
+  let chars := s.toList
+  if chars.any (fun c => c.toNat < 0x20 || c.toNat == 0x7F) then
+    false
+  else
+    let trimmed := dropLeadingSpaces chars
+    let lower := trimmed.map asciiLowerChar
+    if listStartsWith trimmed "//".toList then
+      false
+    else if listStartsWith lower "https://".toList ||
+       listStartsWith lower "http://".toList ||
+       listStartsWith lower "mailto:".toList ||
+       listStartsWith lower "tel:".toList then
+      true
+    else if listStartsWith trimmed "/".toList then
+      true
+    else if listStartsWith trimmed "#".toList ||
+            listStartsWith trimmed "?".toList ||
+            listStartsWith trimmed "./".toList ||
+            listStartsWith trimmed "../".toList then
+      true
+    else
+      scanRelativeSafe trimmed
+
 def eventNameToKind? : String → Option Nat
   | "click"   => some 0
   | "input"   => some 1
@@ -101,7 +154,7 @@ def parseViewAttr (stx : TSyntax `shiefViewAttr) : CommandElabM ViewAttr := do
     let name ← parseAttrName k
     let val := v.getString
     if name == "href" then
-      if !Shief.Html.isSafeUrl val then
+      if !isSafeUrl val then
         throwErrorAt v s!"Shief XSS guard: unsafe static href URL rejected at compile time: \"{val}\""
     return .staticAttr name val stx
   | `(shiefViewAttr| $k:shiefAttrName = { $e:term }) =>

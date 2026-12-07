@@ -12,7 +12,6 @@
     - `structure <Name>.Columns` (`UInt32 -> UInt32Array`, `UInt64 -> UInt64Array`,
       `Bool -> UInt32Array`, `Float -> FloatArray`, `String -> Array String`)
     - `<Name>.Columns.empty`, `<Name>.Columns.push`, `<Name>.Columns.clear` (FBIP-clean)
-    - `<Name>.FieldBit.<field> : UInt64`
   and registers the row schema in `shiefStoreExt` for generic inspection by `shief_app`.
 -/
 import Lean
@@ -241,16 +240,6 @@ def elabShiefStoreDecl : CommandElab := fun stx => do
         ⟨$[$clearVals],*⟩
     )
     elabCommand clearCmd
-
-    -- 7. Generate `<Name>.FieldBit.<field> : UInt64`
-    let fbNs := shortName ++ `FieldBit
-    let mut bitIdx : Nat := 0
-    for f in fields do
-      let fbIdent := mkIdent (fbNs ++ f.name)
-      let shiftLit : TSyntax `num := Syntax.mkNumLit (toString bitIdx)
-      let fbCmd ← `(command| def $fbIdent:ident : UInt64 := (1 : UInt64) <<< $shiftLit)
-      elabCommand fbCmd
-      bitIdx := bitIdx + 1
 
     -- 8. Register schema in persistent EnvironmentExtension
     let schema : StoreSchema := { fullName, shortName, fields }
