@@ -291,7 +291,7 @@ uint32_t shief_ingress_ensure(uint32_t needed) {
 #endif
 extern lean_obj_res SHIEF_APP_INIT(uint8_t builtin);
 extern lean_obj_res shief_lean_init(uint32_t rootNodeId);
-extern lean_obj_res shief_lean_dispatch_event(uint32_t tag, uint32_t slot);
+extern lean_obj_res shief_lean_dispatch_event(uint32_t tag);
 
 static bool g_shief_inited = false;
 
@@ -302,9 +302,9 @@ void shief_init(uint32_t rootNodeId) {
 }
 
 __attribute__((export_name("shief_dispatch_event")))
-void shief_dispatch_event(uint32_t tag, uint32_t slot) {
+void shief_dispatch_event(uint32_t tag) {
     g_route_cursor = 0;
     g_in_pos = 0;
-    lean_dec(shief_lean_dispatch_event(tag, slot));
+    lean_dec(shief_lean_dispatch_event(tag));
 }
 

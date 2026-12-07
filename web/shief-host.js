@@ -169,7 +169,7 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
   };
 
   // One dispatch: the route, the payload (`enc(w, v)`), then Lean
-  const fire = (tag, slot, path, enc, v) => {
+  const fire = (tag, path, enc, v) => {
     syncViews();
     const n = path.length < 64 ? path.length : 64;
     u32[routeOff] = n;
@@ -178,20 +178,20 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
     if (enc !== null) enc(w, v);
     busy = true;
     try {
-      wasm.shief_dispatch_event(tag, slot);
+      wasm.shief_dispatch_event(tag);
     } finally {
       busy = false;
     }
   };
   const drain = () => {
     while (pendingEvents.length > 0 && !busy && !destroyed) {
-      const [t, s, p, e, v] = pendingEvents.shift();
-      fire(t, s, p, e, v);
+      const [t, p, e, v] = pendingEvents.shift();
+      fire(t, p, e, v);
     }
   };
-  const dispatch = (tag, slot, path, enc, v) => {
-    if (busy) { pendingEvents.push([tag, slot, path, enc, v]); return; }
-    fire(tag, slot, path, enc, v);
+  const dispatch = (tag, path, enc, v) => {
+    if (busy) { pendingEvents.push([tag, path, enc, v]); return; }
+    fire(tag, path, enc, v);
     drain();
   };
 
@@ -225,7 +225,7 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
   // ends the resource it belongs to. Dropped once the owner is gone.
   const deliverCallback = (owner, el, tag, enc, v) => {
     if (destroyed || nodes[owner] !== el || el === undefined || !el.isConnected) return;
-    dispatch(tag, 0, instancePath(el), enc, v);
+    dispatch(tag, instancePath(el), enc, v);
   };
 
   // What host functions and event decoders get as their first argument
@@ -600,13 +600,13 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
   // turns the DOM event into its payload, which the event's encoder writes for Lean.
 
   // Events with a `coalesce` function dispatch once per animation frame
-  let pending = null; // { tag, slot, path, spec, v }
+  let pending = null; // { tag, el, path, spec, v }
   let rafQueued = false;
   const flushPending = () => {
     if (pending === null) return;
     const p = pending;
     pending = null;
-    dispatch(p.tag, p.slot, p.path, p.spec.enc, p.v);
+    dispatch(p.tag, p.path, p.spec.enc, p.v);
   };
   const onFrame = () => { rafQueued = false; flushPending(); };
 
@@ -616,19 +616,18 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
       v = spec.decode(rt, e, el);
       if (v === SKIP) return;
     }
-    const slot = el.__s | 0;
     if (spec.coalesce !== null && raf !== null) {
       if (pending !== null) {
-        if (pending.tag === tag && pending.slot === slot) v = spec.coalesce(pending.v, v);
+        if (pending.tag === tag && pending.el === el) v = spec.coalesce(pending.v, v);
         else flushPending();
       }
-      if (pending === null) pending = { tag, slot, path: instancePath(el), spec, v };
+      if (pending === null) pending = { tag, el, path: instancePath(el), spec, v };
       else pending.v = v;
       if (!rafQueued) { rafQueued = true; raf(onFrame); }
       return;
     }
     flushPending(); // keep order: a pending move lands before the down/up/click that follows it
-    dispatch(tag, slot, instancePath(el), spec.enc, v);
+    dispatch(tag, instancePath(el), spec.enc, v);
   };
 
   const listeners = [];

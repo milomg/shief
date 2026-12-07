@@ -9,7 +9,7 @@
 
   - `STRINGS[]`, `TEMPLATES[]`
   - `MOUNT_BATCH[t](ctx, parent, anchor, count, flagsStride, firstBase, hBase)`: `OP_MOUNT`
-    for template `t` (component shells, and `<For>` template rows)
+    for component `t`'s shell (one record per instance)
   - `EVENTS[]`: the `shief_event`s the app's views use. An element with a handler for event
     `i` carries `__h<i> = hBase + localTag`.
   - `CALLS`: every `host_fn` in scope, by hash: `{ call(ctx, rt), enc }`. `call` decodes the
@@ -35,7 +35,6 @@ structure JsFragment where
   shell           : CompiledTemplate
   /-- The shell's mount record, in order. -/
   record          : Array RecField := #[]
-  rows            : Array (CompiledTemplate × Array StoreField)
   deriving Inhabited
 
 structure CompDesc where
@@ -78,7 +77,7 @@ partial def link (env : Environment) (root : CompDesc) : Except String (Array Li
   for d in order do
     out := out.push { desc := d, strBase := sb, tmplBase := tb }
     sb := sb + d.js.strings.size
-    tb := tb + 1 + d.js.rows.size
+    tb := tb + 1
   return out
 
 private def jsString (s : String) : String :=
@@ -99,19 +98,10 @@ private def jsString (s : String) : String :=
 private def repeatStr (s : String) (n : Nat) : String :=
   String.join (List.replicate n s)
 
-private def emitInitOp (indent v : String) (sb : Nat) : RowInitOp → String
-  | .setTextU32 i | .setTextU64 i | .setTextF64 i => s!"{indent}{v}.data = \"\" + f{i};\n"
-  | .setTextStr i      => s!"{indent}{v}.data = f{i};\n"
-  | .setTextBool i     => s!"{indent}{v}.data = f{i} ? \"true\" : \"false\";\n"
-  | .toggleClass c i   => s!"{indent}if (f{i}) {v}.classList.toggle(STRINGS[{sb + c}], true);\n"
-  | .setPropBool p i   => s!"{indent}{v}[STRINGS[{sb + p}]] = f{i};\n"
-  | .setInputValue i   => s!"{indent}{v}.value = f{i};\n"
-  | .setAttrStr a i    => s!"{indent}{v}.setAttribute(STRINGS[{sb + a}], f{i});\n"
-
-/-- Minimal `firstChild`/`nextSibling` walk that stores handles, applies row init ops
-    and stamps event expandos (`__h<event> = hBase + tag`; `ev` maps the component's
-    event indices to `EVENTS` indices). -/
-private partial def emitWalk (indent : String) (sb : Nat) (ev : Array Nat) (isRow : Bool) (w : WalkNode) : String := Id.run do
+/-- Minimal `firstChild`/`nextSibling` walk that stores handles and stamps event expandos
+    (`__h<event> = hBase + tag`; `ev` maps the component's event indices to `EVENTS`
+    indices). -/
+private partial def emitWalk (indent : String) (ev : Array Nat) (w : WalkNode) : String := Id.run do
   let v := s!"n{w.nodeId}"
   let mut out := ""
   let mut prev : Option (String × Nat) := none
@@ -119,28 +109,12 @@ private partial def emitWalk (indent : String) (sb : Nat) (ev : Array Nat) (isRo
     let step := match prev with
       | none => s!"{v}.firstChild" ++ repeatStr ".nextSibling" ch.childPos
       | some (pv, pp) => pv ++ repeatStr ".nextSibling" (ch.childPos - pp)
-    out := out ++ s!"{indent}const n{ch.nodeId} = {step};\n" ++ emitWalk indent sb ev isRow ch
+    out := out ++ s!"{indent}const n{ch.nodeId} = {step};\n" ++ emitWalk indent ev ch
     prev := some (s!"n{ch.nodeId}", ch.childPos)
-  for op in w.initOps do
-    out := out ++ emitInitOp indent v sb op
-  unless w.events.isEmpty do
-    for (i, tag) in w.events do
-      out := out ++ s!"{indent}{v}.__h{ev[i]!} = hBase + {tag};\n"
-    if isRow then out := out ++ s!"{indent}{v}.__s = rowSlot;\n"
+  for (i, tag) in w.events do
+    out := out ++ s!"{indent}{v}.__h{ev[i]!} = hBase + {tag};\n"
   if let some off := w.slotOffset then
     out := out ++ s!"{indent}nodes[base + {off}] = {v};\n"
-  return out
-
-private def emitFieldReads (indent : String) (fields : Array StoreField) : String := Id.run do
-  let mut out := ""
-  for f in fields, i in [:fields.size] do
-    out := out ++ match f.kind with
-      | .u32 => s!"{indent}const f{i} = u32[ap++];\n"
-      | .i32 => s!"{indent}const f{i} = u32[ap++] | 0;\n"
-      | .u64 => s!"{indent}const f{i} = u32[ap++] + u32[ap++] * 4294967296;\n"
-      | .bool => s!"{indent}const f{i} = u32[ap++] !== 0;\n"
-      | .f64 => s!"{indent}const f{i} = f64[fp++];\n"
-      | .str => s!"{indent}const f{i} = readTaggedStr(u32[ap++], u32[ap++]);\n"
   return out
 
 /-- Handle offset → the walk variable holding that node. -/
@@ -157,14 +131,18 @@ private def recRead : RecEnc → String
   | .str => "readTaggedStr(u32[ap++], u32[ap++])"
   | .bool => "u32[ap++] !== 0"
 
-/-- JS applying a record field's values `xs` to element `v` (`S i` is local string `i`). -/
-private def recApply (S : Nat → String) (v : String) (xs : Array String) : RecOp → String
+/-- JS applying a record field's values `xs` to element `v` (`S i` is local string `i`, whose
+    value is `str i`). The element is a fresh clone, so an empty class is not written. -/
+private def recApply (S : Nat → String) (str : Nat → String) (v : String) (xs : Array String) : RecOp → String
   | .textNum _ => s!"{v}.data = \"\" + {xs[0]!};"
   | .textStr => s!"{v}.data = {xs[0]!};"
   | .textBool t f => s!"{v}.data = {xs[0]!} ? {S t} : {S f};"
   | .propHidden p => s!"if (!{xs[0]!}) {v}[{S p}] = true;"
   | .toggleClass c => s!"if ({xs[0]!}) {v}.classList.add({S c});"
-  | .classIf t f => s!"setClass({v}, {xs[0]!} ? {S t} : {S f});"
+  | .classIf t f =>
+    if str f == "" then s!"if ({xs[0]!}) setClass({v}, {S t});"
+    else if str t == "" then s!"if (!{xs[0]!}) setClass({v}, {S f});"
+    else s!"setClass({v}, {xs[0]!} ? {S t} : {S f});"
   | .attrStr a => s!"{v}.setAttribute({S a}, {xs[0]!});"
   | .propValue => s!"{v}.value = {xs[0]!};"
   | .propBool p => s!"{v}[{S p}] = {xs[0]!};"
@@ -200,7 +178,7 @@ private def emitMount (l : Linked) (ev : Array Nat) : String := Id.run do
     let op := match f.op with
       | .fmt n tg fid hs => RecOp.fmt n tg (sb + fid) hs
       | o => o
-    applies := applies ++ s!"        {recApply S v xs op}\n"
+    applies := applies ++ s!"        {recApply S (fun i => l.desc.js.strings.getD i "") v xs op}\n"
   return s!"  function mount_{l.tmplBase}(ctx, parent, anchor, count, flagsStride, firstBase, hBase) \{\n" ++
     "    const { nodes, STRINGS, getTmpl, getChunkTmpl, readTaggedStr, u32, f64, setClass, fmtChunks } = ctx;\n" ++
     "    const isList = (flagsStride & 0x20000) !== 0;\n" ++
@@ -215,7 +193,7 @@ private def emitMount (l : Linked) (ev : Array Nat) : String := Id.run do
     "      for (let j = 0; j < chunkSize; j++) {\n" ++
     s!"        if (isList) {root}.__i = u32[ap++];\n" ++
     reads ++
-    emitWalk "        " sb ev false t.root ++
+    emitWalk "        " ev t.root ++
     applies ++
     "        base += stride;\n" ++
     s!"        {root} = {root}.nextSibling;\n" ++
@@ -225,35 +203,6 @@ private def emitMount (l : Linked) (ev : Array Nat) : String := Id.run do
     "    }\n" ++
     "    ctx.ap = ap; ctx.fp = fp;\n" ++
     "  }"
-
-private def emitMountBatch (l : Linked) (ev : Array Nat) (gid : Nat) (t : CompiledTemplate) (fields : Array StoreField) : String :=
-  let hasF64 := fields.any (·.kind == .f64)
-  s!"  function mountBatch_{gid}(ctx, parent, anchor, count, flagsStride, firstBase, hBase) \{\n" ++
-  "    const { nodes, STRINGS, getChunkTmpl, readTaggedStr, u32, f64 } = ctx;\n" ++
-  "    const contiguous = (flagsStride & 0x10000) !== 0;\n" ++
-  "    const stride = flagsStride & 0xFFFF;\n" ++
-  "    let ap = ctx.ap;\n" ++
-  (if hasF64 then "    let fp = ctx.fp;\n" else "") ++
-  "    let base = firstBase;\n" ++
-  "    let rem = count;\n" ++
-  "    while (rem > 0) {\n" ++
-  "      const chunkSize = rem >= 64 ? 64 : rem >= 16 ? 16 : rem >= 8 ? 8 : 1;\n" ++
-  s!"      const frag = getChunkTmpl({gid}, chunkSize).cloneNode(true);\n" ++
-  s!"      let n{t.root.nodeId} = frag.firstChild;\n" ++
-  "      for (let j = 0; j < chunkSize; j++) {\n" ++
-  "        if (!contiguous) base = u32[ap++];\n" ++
-  "        const rowSlot = u32[ap++];\n" ++
-  emitFieldReads "        " fields ++
-  emitWalk "        " l.strBase ev true t.root ++
-  "        if (contiguous) base += stride;\n" ++
-  s!"        n{t.root.nodeId} = n{t.root.nodeId}.nextSibling;\n" ++
-  "      }\n" ++
-  "      if (anchor === null) parent.appendChild(frag); else parent.insertBefore(frag, anchor);\n" ++
-  "      rem -= chunkSize;\n" ++
-  "    }\n" ++
-  "    ctx.ap = ap;\n" ++
-  (if hasF64 then "    ctx.fp = fp;\n" else "") ++
-  "  }"
 
 /-! ### Value codecs
 
@@ -403,10 +352,6 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
     if js.shell.svg then svgIds := svgIds.push (toString l.tmplBase)
     tmpls := tmpls.push s!"  {tmplHtml js.shell}"
     batch := batch.push (emitMount l ev)
-    for (t, fields) in js.rows, i in [:js.rows.size] do
-      if t.svg then svgIds := svgIds.push (toString (l.tmplBase + 1 + i))
-      tmpls := tmpls.push s!"  {tmplHtml t}"
-      batch := batch.push (emitMountBatch l ev (l.tmplBase + 1 + i) t fields)
   let comps := linked.map (·.desc.sig.fullName.toString) |>.toList
   let imports := mods.toList.zipIdx.map fun (m, i) =>
     s!"import * as m{i} from {jsString (relSpecifier manifestDir m)};\n"

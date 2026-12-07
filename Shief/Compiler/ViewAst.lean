@@ -142,6 +142,10 @@ def isSafeUrl (s : String) : Bool :=
     else
       scanRelativeSafe trimmed
 
+/-- A component tag's name (`String.toName` would reject generated names such as `For✝A✝t`). -/
+def tagName (tag : String) : Name :=
+  (tag.splitOn ".").foldl Name.mkStr .anonymous
+
 /-- Elements that only exist in the SVG namespace. A template rooted at one is parsed
     inside an `<svg>` wrapper so the browser creates SVG elements. -/
 def isSvgOnlyTag (t : String) : Bool :=
@@ -241,31 +245,17 @@ def escapeHtmlAttr (s : String) : String :=
     | _   => acc.push c
   ) ""
 
-/-- Initial per-row DOM update emitted inside `MOUNT_BATCH`. -/
-inductive RowInitOp where
-  | setTextU32    (batchFieldIdx : Nat)
-  | setTextU64    (batchFieldIdx : Nat)
-  | setTextF64    (batchFieldIdx : Nat)
-  | setTextStr    (batchFieldIdx : Nat)
-  | setTextBool   (batchFieldIdx : Nat)
-  | toggleClass   (clsStrId : Nat) (batchFieldIdx : Nat)
-  | setPropBool   (propStrId : Nat) (batchFieldIdx : Nat)
-  | setInputValue (batchFieldIdx : Nat)
-  | setAttrStr    (attrStrId : Nat) (batchFieldIdx : Nat)
-  deriving BEq, Repr, Inhabited
-
-/-- Pruned DOM walk tree emitted into JS `HYDRATE` and `MOUNT_BATCH`. -/
+/-- Pruned DOM walk tree emitted into a component's JS mount function. -/
 structure WalkNode where
   nodeId     : Nat
   childPos   : Nat
   slotOffset : Option Nat
   events     : Array (Nat × Nat)   -- (index into the component's events, handlerTag)
-  initOps    : Array RowInitOp
   children   : Array WalkNode
   deriving Inhabited
 
 def WalkNode.isNeeded (w : WalkNode) : Bool :=
-  w.slotOffset.isSome || !w.events.isEmpty || !w.initOps.isEmpty || !w.children.isEmpty
+  w.slotOffset.isSome || !w.events.isEmpty || !w.children.isEmpty
 
 /-- Shell-level reactive DOM binding (updated in `flush_<App>` & initial render). -/
 inductive ShellBindingKind where
@@ -329,43 +319,12 @@ structure RecField where
   op         : RecOp
   deriving BEq, Repr, Inhabited
 
-/-- Per-field DOM binding inside a `<For>` row (updated by `table.set_<f>`, `modify_<f>`, `updateEvery_<f>`). -/
-inductive RowFieldBindingKind where
-  | textU32
-  | textU64
-  | textF64
-  | textStr
-  | textBool    (trueStrId : Nat) (falseStrId : Nat)
-  | toggleClass (clsStrId : Nat)
-  | propBool    (propStrId : Nat)
-  | propValue
-  | dynAttr     (attrStrId : Nat)
-  deriving BEq, Repr, Inhabited
-
-structure RowFieldBinding where
-  fieldName  : Name
-  fieldKind  : ValKind
-  slotOffset : Nat
-  kind       : RowFieldBindingKind
-  deriving BEq, Repr, Inhabited
-
-/-- O(1) row selection binding (`table.isSelected slot`) discovered inside a `<For>` row. -/
-structure RowSelectionBinding where
-  slotOffset    : Nat
-  useToggle     : Bool
-  activeStrId   : Nat
-  inactiveStrId : Nat
-  deriving BEq, Repr, Inhabited
-
-/-- Registered event handler across shell and `<For>` templates. -/
+/-- A DOM event handler in a component's view. -/
 structure HandlerBinding where
   tag        : Nat              -- 1-based HandlerTag
   /-- The `shief_event` constant (`Shief.Event α`). -/
   event      : Name
   expr       : Term
-  forTable?  : Option Name
-  rowVar?    : Option Name
-  slotVar?   : Option Name
   stx        : Syntax
   deriving Inhabited
 
@@ -380,13 +339,16 @@ structure CtxRef where
 structure CompSig where
   fullName     : Name
   props        : Array (Name × ValKind)
-  /-- Event names, and whether each carries a payload. -/
-  events       : Array (Name × Bool)
+  /-- Event names, and each one's payload type (a constant), if it carries one. -/
+  events       : Array (Name × Option Name)
   /-- Handler tags used by one instance, including its whole subtree. -/
   handlerCount : Nat
   /-- Contexts the instance must be given: the ones it reads plus the ones its
       subtree reads and it does not provide. Passed after the props. -/
   ctxNeeds     : Array CtxRef := #[]
+  /-- Only props and contexts (at most 32), no state, children, lists or mount hook: in a
+      list, an instance is its row (see `KeyedComps`), patched with `shiefPatch`. -/
+  stateless    : Bool := false
   deriving Inhabited
 
 /-- One `<Child prop={expr} on:event={handler} />` instance in a view. -/
@@ -422,18 +384,6 @@ structure CompiledTemplate where
   svg    : Bool := false
   deriving Inhabited
 
-structure CompiledForLoop where
-  tableName        : Name
-  rowSchema        : StoreSchema
-  rowVar           : Name
-  slotVar          : Name
-  parentSlotOffset : Nat
-  tmpl             : CompiledTemplate
-  batchFields      : Array StoreField          -- deduplicated row fields in wire order
-  fieldBindings    : Array RowFieldBinding
-  selection?       : Option RowSelectionBinding
-  deriving Inhabited
-
 structure CompiledView where
   strings         : Array String
   /-- `shief_event`s used by handlers in this view (`WalkNode.events` index into it). -/
@@ -443,7 +393,6 @@ structure CompiledView where
   handlers        : Array HandlerBinding
   shellTmpl       : CompiledTemplate
   shellBindings   : Array ShellBinding
-  forLoops        : Array CompiledForLoop
   children        : Array ChildBinding
   compLists       : Array CompListBinding := #[]
   deriving Inhabited
@@ -456,23 +405,7 @@ def matchIfStrLit? (t : Term) : Option (Term × String × String) :=
   | `(if $cond then $a:str else $b:str) => some (cond, a.getString, b.getString)
   | _ => none
 
-/-- Recognizes `<rowVar>.<fieldName>` as a direct row column projection. -/
-def matchRowField? (rowVar : Name) (t : Term) : Option Name :=
-  -- Handles both dot-ident (`row.id` parsed as a single ident `` `row.id ``)
-  -- and projection syntax (`(row).id` or `Term.proj`).
-  match t.raw with
-  | .ident _ _ val _ =>
-    match val with
-    | .str p fieldStr =>
-      if p == rowVar then some (Name.mkSimple fieldStr) else none
-    | _ => none
-  | _ =>
-    match t with
-    | `($base:ident . $fld:ident) =>
-      if base.getId == rowVar then some fld.getId else none
-    | _ => none
-
-/-- Recognizes `<tableName>.isSelected <slotVar>` (for O(1) `Selector` lowering). -/
+/-- Recognizes `<tableName>.isSelected <slotVar>` (a keyed selector). -/
 def matchIsSelected? (tableName : Name) (slotVar : Name) (t : Term) : Bool :=
   match t with
   | `($fn:ident $arg:ident) =>
@@ -502,21 +435,10 @@ private structure LowerState where
   refs            : Array (Name × Nat) := #[]
   handlers        : Array HandlerBinding := #[]
   shellBindings   : Array ShellBinding := #[]
-  forLoops        : Array CompiledForLoop := #[]
   children        : Array ChildBinding := #[]
   compLists       : Array CompListBinding := #[]
-  nextTmplId      : Nat := 1
-  -- Per-template scratch state
   nextNodeId      : Nat := 0
   nextSlotOffset  : Nat := 0
-  -- Active `<For>` context (if currently lowering a row template)
-  curForTable?    : Option Name := none
-  curRowSchema?   : Option StoreSchema := none
-  curRowVar?      : Option Name := none
-  curSlotVar?     : Option Name := none
-  curBatchFields  : Array StoreField := #[]
-  curFieldBinds   : Array RowFieldBinding := #[]
-  curSelection?   : Option RowSelectionBinding := none
   /-- Inside an `<svg>` element (or a component rooted at an SVG-only element). -/
   inSvg           : Bool := false
 
@@ -548,10 +470,7 @@ private def registerEvent (r : Resolvers) (evtName : String) (expr : Term) (stx 
     | some i => (st.events, i)
     | none => (st.events.push event, st.events.size)
   let tag := st.handlers.size + 1
-  let hb : HandlerBinding := {
-    tag, event, expr,
-    forTable? := st.curForTable?, rowVar? := st.curRowVar?, slotVar? := st.curSlotVar?, stx
-  }
+  let hb : HandlerBinding := { tag, event, expr, stx }
   set { st with events, handlers := st.handlers.push hb }
   return (idx, tag)
 
@@ -572,43 +491,15 @@ private def ensureSlot (cur : Option Nat) : LowerM Nat := do
   | some s => return s
   | none   => allocSlotOffset
 
-private def internBatchField (sf : StoreField) : LowerM Nat := do
-  let st ← get
-  match st.curBatchFields.findIdx? (fun f => f.name == sf.name) with
-  | some idx => return idx
-  | none =>
-    let idx := st.curBatchFields.size
-    set { st with curBatchFields := st.curBatchFields.push sf }
-    return idx
-
-private def addRowFieldBinding (b : RowFieldBinding) : LowerM Unit :=
-  modify fun st => { st with curFieldBinds := st.curFieldBinds.push b }
-
 private def addShellBinding (b : ShellBinding) : LowerM Unit :=
   modify fun st => { st with shellBindings := st.shellBindings.push b }
-
-/-- Looks up a row field from an expression inside `<For>` (`rowVar.field`). -/
-private def expectRowField (stx : Syntax) (expr : Term) : LowerM StoreField := do
-  let st ← get
-  let some rv := st.curRowVar?
-    | throwErrorAt stx "Shief: internal error (no active <For> row variable)"
-  let some schema := st.curRowSchema?
-    | throwErrorAt stx "Shief: internal error (no active <For> table schema)"
-  let some fieldName := matchRowField? rv expr
-    | throwErrorAt expr s!"Shief: dynamic expression inside <For> must reference a field of '{rv}' (e.g. '{rv}.field') or '<tableName>.isSelected {st.curSlotVar?.getD `slot}'"
-  match schema.findField? fieldName with
-  | some sf => return sf
-  | none =>
-    throwErrorAt expr s!"Shief: unknown field '{fieldName}' on store '{schema.shortName}'"
 
 /-- Lowers `<Child ... />` to a `<!---->` placeholder the child is mounted before. -/
 private def lowerChild (r : Resolvers) (tag : String) (attrs : Array ViewAttr)
     (children : Array ViewNode) (childPos : Nat) (stx : Syntax) : LowerM (String × WalkNode) := do
-  if (← get).curForTable?.isSome then
-    throwErrorAt stx "Shief: components inside <For> are not supported yet"
   unless children.isEmpty do
     throwErrorAt stx s!"Shief: <{tag}> does not take children"
-  let some sig ← r.comp tag.toName
+  let some sig ← r.comp (tagName tag)
     | throwErrorAt stx s!"Shief: unknown component <{tag}> (declare it with `shief_component {tag} where ...`)"
   let mut given : Array (Name × Term × Syntax) := #[]
   let mut events : Array (Nat × Term) := #[]
@@ -633,7 +524,7 @@ private def lowerChild (r : Resolvers) (tag : String) (attrs : Array ViewAttr)
   let nid ← allocNodeId
   let slot ← allocSlotOffset
   modify fun st => { st with children := st.children.push { sig, slotOffset := slot, props, events, stx } }
-  return ("<!---->", { nodeId := nid, childPos, slotOffset := some slot, events := #[], initOps := #[], children := #[] })
+  return ("<!---->", { nodeId := nid, childPos, slotOffset := some slot, events := #[], children := #[] })
 
 /-- Lowers a `<For>` whose body is a component: one instance per row. -/
 private def lowerCompList (r : Resolvers) (tblName : Name) (schema : StoreSchema)
@@ -641,7 +532,7 @@ private def lowerCompList (r : Resolvers) (tblName : Name) (schema : StoreSchema
     (parentSlot : Nat) (stx : Syntax) : LowerM CompListBinding := do
   unless children.isEmpty do
     throwErrorAt stx s!"Shief: <{tag}> does not take children"
-  let some sig ← r.comp tag.toName
+  let some sig ← r.comp (tagName tag)
     | throwErrorAt stx s!"Shief: unknown component <{tag}>"
   let mut given : Array (Name × Term × Syntax) := #[]
   let mut events : Array (Nat × Term) := #[]
@@ -670,37 +561,18 @@ private partial def lowerNode (r : Resolvers)
     (node : ViewNode) (childPos : Nat) (isTemplateRoot : Bool)
     : LowerM (String × WalkNode) := do
   let st ← get
-  let inFor := st.curForTable?.isSome
   match node with
   | .text val _ =>
     let nid ← allocNodeId
-    return (escapeHtmlText val, { nodeId := nid, childPos, slotOffset := none, events := #[], initOps := #[], children := #[] })
+    return (escapeHtmlText val, { nodeId := nid, childPos, slotOffset := none, events := #[], children := #[] })
 
   | .splice expr stx =>
     let nid ← allocNodeId
     let slot ← allocSlotOffset
-    if inFor then
-      let sf ← expectRowField stx expr
-      let bfIdx ← internBatchField sf
-      let (initOp, rfbKind) ←
-        match sf.kind with
-        | .u32 | .i32 => pure (RowInitOp.setTextU32 bfIdx, RowFieldBindingKind.textU32)
-        | .u64  => pure (RowInitOp.setTextU64 bfIdx, RowFieldBindingKind.textU64)
-        | .f64  => pure (RowInitOp.setTextF64 bfIdx, RowFieldBindingKind.textF64)
-        | .str  => pure (RowInitOp.setTextStr bfIdx, RowFieldBindingKind.textStr)
-        | .bool =>
-          let tId ← internStr "true"
-          let fId ← internStr "false"
-          pure (RowInitOp.setTextBool bfIdx, RowFieldBindingKind.textBool tId fId)
-      addRowFieldBinding { fieldName := sf.name, fieldKind := sf.kind, slotOffset := slot, kind := rfbKind }
-      return (" ", { nodeId := nid, childPos, slotOffset := some slot, events := #[], initOps := #[initOp], children := #[] })
-    else
-      addShellBinding { slotOffset := slot, kind := .textSplice expr, stx }
-      return (" ", { nodeId := nid, childPos, slotOffset := some slot, events := #[], initOps := #[], children := #[] })
+    addShellBinding { slotOffset := slot, kind := .textSplice expr, stx }
+    return (" ", { nodeId := nid, childPos, slotOffset := some slot, events := #[], children := #[] })
 
   | .showNode cond children stx =>
-    if inFor then
-      throwErrorAt stx "Shief: <Show> inside <For> is not yet supported; use class:hidden on a row element"
     -- A single element child gets the binding itself; otherwise the children are wrapped
     -- (`<g>` in SVG, `<span style="display:contents">` in HTML).
     let wrapper : ViewNode :=
@@ -732,17 +604,18 @@ private partial def lowerNode (r : Resolvers)
       return ← lowerChild r tag attrs children childPos stx
     let nid ← allocNodeId
     let mut slot? : Option Nat := none
-    -- Template roots always own handle 0 (row roots for keyed moves, component roots for unmount)
+    -- Template roots always own handle 0 (instance roots, for keyed moves and unmount)
     if isTemplateRoot then
       slot? := some (← allocSlotOffset)
     let mut staticAttrStr := ""
     let mut events : Array (Nat × Nat) := #[]
-    let mut initOps : Array RowInitOp := #[]
 
     for attr in attrs do
       match attr with
       | .staticAttr k v _ =>
-        staticAttrStr := staticAttrStr ++ s!" {k}=\"{escapeHtmlAttr v}\""
+        -- A dynamic class replaces the static one when the element is mounted
+        unless k == "class" && attrs.any (fun a => match a with | .dynClass .. => true | _ => false) do
+          staticAttrStr := staticAttrStr ++ s!" {k}=\"{escapeHtmlAttr v}\""
       | .event evName expr astx =>
         let (idx, evTag) ← registerEvent r evName expr astx
         events := events.push (idx, evTag)
@@ -750,184 +623,63 @@ private partial def lowerNode (r : Resolvers)
         let clsStrId ← internStr clsName
         let s ← ensureSlot slot?
         slot? := some s
-        if inFor then
-          let curTbl := (← get).curForTable?.getD .anonymous
-          let curSlot := (← get).curSlotVar?.getD `slot
-          if matchIsSelected? curTbl curSlot expr then
-            modify fun st => { st with
-              curSelection? := some {
-                slotOffset := s, useToggle := true, activeStrId := clsStrId, inactiveStrId := 0
-              }
-            }
-          else
-            let sf ← expectRowField astx expr
-            if sf.kind != .bool then
-              throwErrorAt expr s!"Shief: class:{clsName} requires a Bool field, got '{sf.name}'"
-            let bfIdx ← internBatchField sf
-            initOps := initOps.push (.toggleClass clsStrId bfIdx)
-            addRowFieldBinding { fieldName := sf.name, fieldKind := sf.kind, slotOffset := s, kind := .toggleClass clsStrId }
-        else
-          addShellBinding { slotOffset := s, kind := .toggleClass clsStrId expr, stx := astx }
+        addShellBinding { slotOffset := s, kind := .toggleClass clsStrId expr, stx := astx }
       | .dynClass expr astx =>
         let s ← ensureSlot slot?
         slot? := some s
-        if inFor then
-          let curTbl := (← get).curForTable?.getD .anonymous
-          let curSlot := (← get).curSlotVar?.getD `slot
-          match matchIfStrLit? expr with
-          | some (cond, trueStr, falseStr) =>
-            if matchIsSelected? curTbl curSlot cond then
-              let tId ← internStr trueStr
-              let fId ← internStr falseStr
-              modify fun st => { st with
-                curSelection? := some {
-                  slotOffset := s, useToggle := false, activeStrId := tId, inactiveStrId := fId
-                }
-              }
-            else
-              throwErrorAt expr s!"Shief: dynamic class inside <For> currently supports '{curTbl}.isSelected {curSlot}'; for row Bool fields use class:<name>"
-          | none =>
-            throwErrorAt expr s!"Shief: dynamic class inside <For> must use '{curTbl}.isSelected {curSlot}' or class:<name>"
-        else
-          match matchIfStrLit? expr with
-          | some (cond, trueStr, falseStr) =>
-            let tId ← internStr trueStr
-            let fId ← internStr falseStr
-            addShellBinding { slotOffset := s, kind := .dynClassIf cond tId fId, stx := astx }
-          | none =>
-            let clsAttrId ← internStr "class"
-            addShellBinding { slotOffset := s, kind := .dynClassStr expr clsAttrId, stx := astx }
+        match matchIfStrLit? expr with
+        | some (cond, trueStr, falseStr) =>
+          let tId ← internStr trueStr
+          let fId ← internStr falseStr
+          addShellBinding { slotOffset := s, kind := .dynClassIf cond tId fId, stx := astx }
+        | none =>
+          let clsAttrId ← internStr "class"
+          addShellBinding { slotOffset := s, kind := .dynClassStr expr clsAttrId, stx := astx }
       | .dynProp propName expr astx =>
         let s ← ensureSlot slot?
         slot? := some s
-        if inFor then
-          let sf ← expectRowField astx expr
-          let bfIdx ← internBatchField sf
-          if propName == "value" then
-            if sf.kind != .str then
-              throwErrorAt expr s!"Shief: prop:value requires a String field, got '{sf.name}'"
-            initOps := initOps.push (.setInputValue bfIdx)
-            addRowFieldBinding { fieldName := sf.name, fieldKind := sf.kind, slotOffset := s, kind := .propValue }
-          else
-            if sf.kind != .bool then
-              throwErrorAt expr s!"Shief: prop:{propName} requires a Bool field, got '{sf.name}'"
-            let pId ← internStr propName
-            initOps := initOps.push (.setPropBool pId bfIdx)
-            addRowFieldBinding { fieldName := sf.name, fieldKind := sf.kind, slotOffset := s, kind := .propBool pId }
+        if propName == "value" then
+          addShellBinding { slotOffset := s, kind := .propValue expr, stx := astx }
         else
-          if propName == "value" then
-            addShellBinding { slotOffset := s, kind := .propValue expr, stx := astx }
-          else
-            let pId ← internStr propName
-            addShellBinding { slotOffset := s, kind := .propBool pId expr, stx := astx }
-      | .dynAttr "ref" expr astx =>
+          let pId ← internStr propName
+          addShellBinding { slotOffset := s, kind := .propBool pId expr, stx := astx }
+      | .dynAttr "ref" expr _ =>
         unless expr.raw.isIdent do
           throwErrorAt expr "Shief: ref takes a name, as in ref=\{canvas}"
-        let x := expr.raw.getId
-        if inFor then
-          throwErrorAt astx "Shief: ref inside <For> rows is not supported; render a component per row instead"
         let s ← ensureSlot slot?
         slot? := some s
-        modify fun st => { st with refs := st.refs.push (x, s) }
+        modify fun st => { st with refs := st.refs.push (expr.raw.getId, s) }
       | .dynAttr attrName expr astx =>
         let attrId ← internStr attrName
         let s ← ensureSlot slot?
         slot? := some s
-        if inFor then
-          let sf ← expectRowField astx expr
-          if sf.kind != .str then
-            throwErrorAt expr s!"Shief: dynamic attribute '{attrName}' requires a String field, got '{sf.name}'"
-          let bfIdx ← internBatchField sf
-          initOps := initOps.push (.setAttrStr attrId bfIdx)
-          addRowFieldBinding { fieldName := sf.name, fieldKind := sf.kind, slotOffset := s, kind := .dynAttr attrId }
-        else
-          addShellBinding { slotOffset := s, kind := .dynAttr attrId expr, stx := astx }
+        addShellBinding { slotOffset := s, kind := .dynAttr attrId expr, stx := astx }
       | .styleProp propName expr astx =>
-        if inFor then
-          throwErrorAt astx "Shief: style: bindings inside <For> rows are not supported; render a component per row instead"
         let pId ← internStr propName
         let s ← ensureSlot slot?
         slot? := some s
         addShellBinding { slotOffset := s, kind := .styleProp pId expr, stx := astx }
 
-    -- Check if this element is a `<For>` container!
+    -- A `<For>` container: one component instance per row (inline bodies were turned into
+    -- components before lowering)
     let hasForChild := children.any (fun c => match c with | .forNode .. => true | _ => false)
     if hasForChild then
-      if inFor then
-        throwErrorAt stx "Shief: nested <For> inside <For> is not supported"
       if children.size != 1 then
         throwErrorAt stx "Shief: <For> must be the sole child of its container element (e.g. <tbody> or <ul>)"
-      match children[0]! with
-      | .forNode tblName rowVar slotVar forChildren fstx =>
-        let some (_, rowSchema) := tableSchemas.find? (fun p => p.1 == tblName)
-          | throwErrorAt fstx s!"Shief: <For> references undeclared table '{tblName}'"
-        if forChildren.size != 1 then
-          throwErrorAt fstx "Shief: <For> body must have exactly one root element (e.g. <tr> or <li>)"
-        let rowRootNode := forChildren[0]!
-        match rowRootNode with
-        | .elem .. => pure ()
-        | _ => throwErrorAt fstx "Shief: <For> body root must be an HTML element (e.g. <tr> or <li>) or a component"
-
-        let parentSlot ← ensureSlot slot?
-        slot? := some parentSlot
-        if let .elem ctag cattrs cchildren cstx := rowRootNode then
-          if ctag.front.isUpper then
-            let cl ← lowerCompList r tblName rowSchema rowVar slotVar ctag cattrs cchildren parentSlot cstx
-            modify fun st => { st with compLists := st.compLists.push cl }
-            let html := s!"<{tag}{staticAttrStr}></{tag}>"
-            return (html, { nodeId := nid, childPos, slotOffset := slot?, events, initOps, children := #[] })
-
-        -- Save shell template scratch state and lower `<For>` row template cleanly
-        let saved ← get
-        let tmplId := saved.nextTmplId
-        set { saved with
-          nextTmplId     := tmplId + 1
-          nextNodeId     := 0
-          nextSlotOffset := 0
-          curForTable?   := some tblName
-          curRowSchema?  := some rowSchema
-          curRowVar?     := some rowVar
-          curSlotVar?    := some slotVar
-          curBatchFields := #[]
-          curFieldBinds  := #[]
-          curSelection?  := none
-        }
-        let rowSvg := tag == "svg" || saved.inSvg
-        modify fun st => { st with inSvg := rowSvg }
-        let (rowHtml, rowWalk) ← lowerNode r tableSchemas rowRootNode 0 true
-        let afterRow ← get
-        let rowTmpl : CompiledTemplate := {
-          id := tmplId, html := rowHtml, stride := afterRow.nextSlotOffset, root := rowWalk
-          svg := rowSvg
-        }
-        let compiledFor : CompiledForLoop := {
-          tableName        := tblName
-          rowSchema        := rowSchema
-          rowVar           := rowVar
-          slotVar          := slotVar
-          parentSlotOffset := parentSlot
-          tmpl             := rowTmpl
-          batchFields      := afterRow.curBatchFields
-          fieldBindings    := afterRow.curFieldBinds
-          selection?       := afterRow.curSelection?
-        }
-        -- Restore shell template scratch state while preserving global tables
-        set { afterRow with
-          forLoops       := afterRow.forLoops.push compiledFor
-          inSvg          := saved.inSvg
-          nextNodeId     := saved.nextNodeId
-          nextSlotOffset := saved.nextSlotOffset
-          curForTable?   := none
-          curRowSchema?  := none
-          curRowVar?     := none
-          curSlotVar?    := none
-          curBatchFields := #[]
-          curFieldBinds  := #[]
-          curSelection?  := none
-        }
-        let html := s!"<{tag}{staticAttrStr}></{tag}>"
-        return (html, { nodeId := nid, childPos, slotOffset := slot?, events, initOps, children := #[] })
-      | _ => throwErrorAt stx "Shief: internal error lowering <For>"
+      let .forNode tblName rowVar slotVar forChildren fstx := children[0]!
+        | throwErrorAt stx "Shief: internal error lowering <For>"
+      let some (_, rowSchema) := tableSchemas.find? (fun p => p.1 == tblName)
+        | throwErrorAt fstx s!"Shief: <For> references undeclared table '{tblName}'"
+      let .elem ctag cattrs cchildren cstx := forChildren[0]!
+        | throwErrorAt fstx "Shief: <For> body must have exactly one root element (e.g. <tr> or <li>) or a component"
+      unless forChildren.size == 1 && ctag.front.isUpper do
+        throwErrorAt fstx "Shief: <For> body must have exactly one root element (e.g. <tr> or <li>) or a component"
+      let parentSlot ← ensureSlot slot?
+      slot? := some parentSlot
+      let cl ← lowerCompList r tblName rowSchema rowVar slotVar ctag cattrs cchildren parentSlot cstx
+      modify fun st => { st with compLists := st.compLists.push cl }
+      let html := s!"<{tag}{staticAttrStr}></{tag}>"
+      return (html, { nodeId := nid, childPos, slotOffset := slot?, events, children := #[] })
     else
       -- Normal element children
       let mut innerHtml := ""
@@ -956,15 +708,17 @@ private partial def lowerNode (r : Resolvers)
           s!"<{tag}{staticAttrStr}>"
         else
           s!"<{tag}{staticAttrStr}>{innerHtml}</{tag}>"
-      return (html, { nodeId := nid, childPos, slotOffset := slot?, events, initOps, children := walkChildren })
+      return (html, { nodeId := nid, childPos, slotOffset := slot?, events, children := walkChildren })
 
+/-- Lowers a component's view. `svgRoot` parses the root as SVG even when its tag is not
+    SVG-only (a `<For>` row inside `<svg>`). -/
 def lowerView (r : Resolvers) (tableSchemas : Array (Name × StoreSchema))
-    (rootNode : ViewNode) : CommandElabM CompiledView := do
+    (rootNode : ViewNode) (svgRoot : Bool := false) : CommandElabM CompiledView := do
   match rootNode with
   | .elem tag .. => if tag.front.isUpper then
       throwErrorAt rootNode.stx "Shief: a view's root must be an HTML element, not a component"
   | _ => pure ()
-  let rootSvg := match rootNode with
+  let rootSvg := svgRoot || match rootNode with
     | .elem tag .. => isSvgOnlyTag tag
     | _ => false
   let ((shellHtml, shellWalk), st) ← (lowerNode r tableSchemas rootNode 0 true).run { inSvg := rootSvg }
@@ -978,7 +732,6 @@ def lowerView (r : Resolvers) (tableSchemas : Array (Name × StoreSchema))
     handlers        := st.handlers
     shellTmpl       := shellTmpl
     shellBindings   := st.shellBindings
-    forLoops        := st.forLoops
     children        := st.children
     compLists       := st.compLists
   }
