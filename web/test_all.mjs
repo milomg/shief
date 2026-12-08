@@ -1651,7 +1651,20 @@ async function runInteropTests(results) {
     return "1 interval left";
   });
 
-  await runCase("Interop", "7. destroy clears every resource", async () => {
+  await runCase("Interop", "7. clearing leaf rows stops their resources", async () => {
+    $(".add-ping").dispatchEvent({ type: "click", bubbles: true });
+    $(".add-ping").dispatchEvent({ type: "click", bubbles: true });
+    for (const li of document.querySelectorAll(".pinger")) click($("button", li));
+    assert(intervals.size === 3, `intervals=${intervals.size}`);
+    tickAll();
+    assert(text($(".pinged")) === "2", `pinged=${text($(".pinged"))}`);
+    $(".clear-pings").dispatchEvent({ type: "click", bubbles: true });
+    assert(document.querySelectorAll(".pinger").length === 0, "pingers cleared");
+    assert(intervals.size === 1, `intervals after clear=${intervals.size}`);
+    return "2 intervals stopped by clear";
+  });
+
+  await runCase("Interop", "8. destroy clears every resource", async () => {
     app.destroy();
     assert(intervals.size === 0, `intervals=${intervals.size}`);
     return "0 intervals";
@@ -1866,41 +1879,27 @@ async function runTreeTests(results) {
     return "f7.lean under util";
   });
 
-  const bumps = () => $$(".bump", $("#mutual")).map(text).join("|");
-  const bump = (n) => $$(".bump", $("#mutual")).find((e) => text(e).startsWith(n + ":"));
   const onames = () => $$(".oname", $("#outline")).map(text).join("|");
   const olActive = () => $$(".ol", $("#outline")).filter((e) => e.classList.contains("active")).map((e) => text($(".oname", e))).join("|");
 
-  await runCase("Tree", "5. two components that render each other", async () => {
-    assert(bumps() === "src:0|main.lean:0|util:0|a.lean:0|b.lean:0|f7.lean:0|README.md:0", `bumps ${bumps()}`);
-    click(bump("a.lean"));
-    assert(text(bump("a.lean")) === "a.lean:1" && text($("#hit")) === "a.lean", `hit=${text($("#hit"))}`);
-    click(bump("util"));
-    click(bump("util"));
-    assert(text(bump("util")) === "util:2" && text($("#hit")) === "util", "util bumped");
-    click($("#add"));
-    assert(bumps() === "src:0|main.lean:0|util:2|a.lean:1|b.lean:0|f7.lean:0|f8.lean:0|README.md:0", `bumps ${bumps()}`);
-    return "events through 4 levels";
-  });
-
-  await runCase("Tree", "6. a component in its own slot content", async () => {
-    assert(onames() === "top|src|main.lean|util|a.lean|b.lean|f7.lean|f8.lean|README.md", `onames ${onames()}`);
+  await runCase("Tree", "5. a component in its own slot content", async () => {
+    assert(onames() === "top|src|main.lean|util|a.lean|b.lean|f7.lean|README.md", `onames ${onames()}`);
     assert(olActive() === "f7.lean", `active ${olActive()}`);
     click(nameEl("a.lean"));
     assert(olActive() === "a.lean", `active ${olActive()}`);
     return "context at depth 3";
   });
 
-  await runCase("Tree", "7. dropping a subtree unmounts it", async () => {
+  await runCase("Tree", "6. dropping a subtree unmounts it", async () => {
     click($("#drop"));
     assert(names().join("|") === "README.md", `names ${names()}`);
     click(nameEl("README.md"));
     assert(text($("#last")) === "README.md" && actives().join("|") === "README.md", "root item picks");
-    assert(bumps() === "README.md:0" && onames() === "top|README.md", `mutual ${bumps()}, outline ${onames()}`);
+    assert(onames() === "top|README.md", `outline ${onames()}`);
     return "1 item left";
   });
 
-  await runCase("Tree", "8. teardown", async () => {
+  await runCase("Tree", "7. teardown", async () => {
     app.destroy();
     return "ok";
   });

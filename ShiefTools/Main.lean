@@ -1,7 +1,7 @@
 /-
-  `lake exe shief-wasm`: builds the WASM apps (see `Shief.Build`).
+  `lake exe shief-wasm`: builds the WASM apps (see `ShiefTools.Build`).
 -/
-import Shief.Build
+import ShiefTools.Build
 
 open Shief.Build
 

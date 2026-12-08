@@ -1,27 +1,13 @@
 /-
   Shief.Compiler.Host — declaring JS functions and DOM events from Lean.
-
     host_fn focus (el : NodeRef) : Unit                       -- buffered call
     host_fn fetch (req : Request) (done : Callback Response) : Handle   -- resource
     host_fn measure (el : NodeRef) : Rect                     -- synchronous query
-
-    shief_event pointerdown : Pointer := pointer on "pointerdown"
     shief_event wheel : Wheel := wheel on "wheel" with passive := false, coalesce := sumWheel
-
-  The JS side lives next to the Lean file: `Foo/Bar.lean` binds the exports of
-  `Foo/Bar.js`. A host function `f` is the export `f`, called as `f(rt, …args)`; an event's
-  decoder `d` is called as `d(rt, event, element)` when the event reaches an element with a
-  handler, and returns the payload (or `rt.SKIP` to drop the event).
-
-  What a host function's result type means:
-  - `Unit`: the call is queued with the DOM ops and runs at the next flush.
-  - `Handle`: as `Unit`, and JS may return a cleanup function. `cancel h` runs it, and so
-    does unmounting the instance that made the call.
-  - anything else: a query. Pending ops are flushed, the function runs right away, and its
-    result comes back.
-
-  Values cross with `HostRepr` (see `Shief.Runtime.Host`). `Shape` is the compile-time view
-  of a `HostRepr` type that the manifest's JS encoders and decoders are generated from.
+  JS lives next to the Lean file (`Foo/Bar.lean` binds `Foo/Bar.js`): host fn `f` is export
+  `f(rt, …args)`; event decoder `d(rt, event, element)` returns the payload or `rt.SKIP`.
+  Result `Unit`: queued until flush. `Handle`: as `Unit`, JS may return a cleanup run by
+  `cancel` or unmount. Anything else: a query, flushed and answered immediately.
 -/
 import Lean
 import Shief.Runtime.Host
@@ -31,7 +17,6 @@ namespace Shief.Compiler
 
 open Lean Elab Command Term Meta
 
-/-- How a `HostRepr` type looks on the wire. -/
 inductive Shape where
   | u32 | i32 | u64 | f64 | bool | str | unit
   /-- An element handle: an `Element` in JS. Lean → JS only. -/
@@ -43,8 +28,6 @@ inductive Shape where
   | struct (fields : Array (String × Shape))
   deriving Inhabited, BEq, Repr
 
-/-- The `u32` and `f64` words a value takes on the wire (an `Option` counted as present, an
-    `Array` as empty): an estimate for reserving space. -/
 partial def Shape.words : Shape → Nat × Nat
   | .u32 | .i32 | .bool | .node => (1, 0)
   | .u64 | .str | .cb _ => (2, 0)
@@ -54,15 +37,12 @@ partial def Shape.words : Shape → Nat × Nat
   | .arr _ => (1, 0)
   | .struct fs => fs.foldl (fun (a, b) (_, f) => let (x, y) := f.words; (a + x, b + y)) (0, 0)
 
-/-- Whether JS can send this value to Lean (no elements or callbacks inside). -/
 partial def Shape.fromJs : Shape → Bool
   | .node | .cb _ => false
   | .opt s | .arr s => s.fromJs
   | .struct fs => fs.all (·.2.fromJs)
   | _ => true
 
-/-- The shape of a type with a `HostRepr` instance: the base instances of
-    `Shief.Runtime.Host`, or a structure (whose instance comes from `deriving HostRepr`). -/
 partial def shapeOf (ty : Expr) : MetaM Shape := do
   let ty ← whnfR (← instantiateMVars ty)
   let fn := ty.getAppFn
@@ -94,15 +74,12 @@ partial def shapeOf (ty : Expr) : MetaM Shape := do
         fields := fields.push (f.toString, ← shapeOf (← inferType x))
       return .struct fields
 
-/-! ### Registries -/
 
-/-- A `shief_event`. -/
 structure DomEventDecl where
   fullName  : Name
   shortName : Name
   payload   : Shape
   dom       : Array String
-  /-- `passive` listener option (a passive listener cannot prevent the default). -/
   passive   : Bool := false
   bubbles   : Bool := true
   /-- The JS module (absolute path) holding `decode?` and `coalesce?`. -/
@@ -141,7 +118,6 @@ initialize shiefHostExt : SimplePersistentEnvExtension HostFnDecl (Array HostFnD
 def findEvent? (env : Environment) (currNs query : Name) : Option DomEventDecl :=
   resolveIn (shiefEventExt.getState env) (·.fullName) (·.shortName) currNs query
 
-/-- The JS module next to the Lean file being elaborated. -/
 def siblingJs (ref : Syntax) : CommandElabM String := do
   let file : System.FilePath := ← getFileName
   let js := file.withExtension "js"
@@ -149,7 +125,6 @@ def siblingJs (ref : Syntax) : CommandElabM String := do
     throwErrorAt ref s!"Shief: '{js}' not found (the JS side of a module lives next to its .lean file)"
   return (← IO.FS.realPath js).toString
 
-/-! ### `host_fn` -/
 
 syntax hostParam := "(" ident " : " term ")"
 syntax (name := hostFnCmd) (docComment)? "host_fn " ident hostParam* " : " term : command
@@ -202,7 +177,6 @@ def elabHostFn : CommandElab := fun stx => do
       StateT σ BaseIO $res := $body))
   modifyEnv (shiefHostExt.addEntry · { fullName, hash, js, jsName := x.getId.toString, args, mode })
 
-/-! ### `shief_event` -/
 
 syntax eventOpt := ident " := " ident
 syntax (name := eventCmd)
@@ -240,7 +214,6 @@ def elabEvent : CommandElab := fun stx => do
   elabCommand (← `(command| $[$doc?:docComment]? def $x:ident : Shief.Event $ty := {}))
   modifyEnv (shiefEventExt.addEntry · d)
 
-/-! ### `deriving HostRepr` (structures: their fields in order) -/
 
 def mkHostReprInstance (n : Name) : CommandElabM Unit := do
   let env ← getEnv

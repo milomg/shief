@@ -410,6 +410,12 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
             }
             case 0x17: { // OP_CLEAR_CHILDREN
               const p = u32[ap++], base = u32[ap++], k = u32[ap++];
+              // rows freed here may own resources started by their actions: stop them
+              if (owned.size !== 0 && k !== 0) {
+                for (const [o, set] of [...owned]) {
+                  if (o >= base && o < base + k) for (const res of [...set]) stopResource(res);
+                }
+              }
               nodes[p].textContent = "";
               for (let i = 0; i < k; i++) nodes[base + i] = null;
               break;

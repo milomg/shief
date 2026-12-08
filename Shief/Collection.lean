@@ -1,18 +1,10 @@
 /-
-  Shief.Collection — keyed lists of component instances, and the table API on top of them.
-
-  `KeyedComps` is the one list type: every `<For>` (and, through it, every table) is one.
-  `Table` is what the compiler generates for a `table` clause: how its list is stored in
-  the component's state and how its instances are mounted. Every table operation
-  (`add`, `append`, `clear`, `remove`, `move`, field reads and writes, `setAll`) is library
-  code here, specialized to the table by inlining.
-
-  Every operation destructures `KeyedComps` explicitly and rebuilds it, so the
-  arrays inside stay exclusive (`m_rc == 1`) and are updated in place.
-
-  Slots: a list numbers its rows `slot0, slot0 + 1, …` and never reuses a number, not even
-  after `clear` (which moves `slot0` past every slot handed out). A `SlotId` kept after its
-  row was removed is never live again.
+  Shief.Collection — keyed lists of component instances and the table API on top of them.
+  `KeyedComps` is the one list type (every `<For>` and table). `Table` is what the compiler
+  generates for a `table` clause. Operations destructure and rebuild `KeyedComps` so its arrays
+  stay exclusive (`m_rc == 1`) and update in place.
+  Slots: rows are numbered `slot0, slot0 + 1, …` and a number is never reused (not even after
+  `clear`), so a stale `SlotId` is never live again.
 -/
 import Shief.Runtime.Types
 import Shief.Runtime.OpBuf
@@ -21,14 +13,12 @@ namespace Shief.Collection
 
 open Shief.Runtime
 
-/-- Empties an array in place, keeping its capacity. -/
 partial def clearArray {α : Type} (a : Array α) : Array α :=
   if a.size == 0 then a else clearArray a.pop
 
 /-! ### Columns -/
 
-/-- How values of type `α` are stored in a table column: packed arrays for scalars, an
-    `Array α` for anything else. -/
+/-- How values of type `α` are stored in a table column -/
 class Columnar (α : Type) where
   Col   : Type
   empty : UInt32 → Col
@@ -95,19 +85,16 @@ instance (priority := low) {α : Type} [Inhabited α] : Columnar α where
   set c i v := c.set! i.toNat v
   clear := clearArray
 
-/-- Row ↔ structure-of-arrays columns. Implemented by `shief_store`. -/
 class RowStore (Cols : Type) (Row : outParam Type) where
   emptyCols : UInt32 → Cols
   pushRow   : Cols → Row → Cols
   clearCols : Cols → Cols
-  /-- The row at index `i`. -/
   getRow    : @& Cols → UInt32 → Row
   /-- Writes the row at index `i`; bit `k` of the result is set when field `k` changed. -/
   writeRow  : Cols → UInt32 → Row → Cols × UInt32
 
 variable {Cols : Type}
 
-/-- The row of a `<Show>`'s region (a list of 0 or 1 instances): no fields. -/
 structure ShowRow where
   deriving Inhabited
 
@@ -121,22 +108,15 @@ instance : RowStore ShowRow.Columns ShowRow where
   getRow _ _ := {}
   writeRow c _ _ := (c, 0)
 
-/-- The `State` of a component that is used (by itself, through a list) while it is being
-    defined: any component `State`, behind the functions of its erased interface. -/
+/-- The `State` of a component that is used (by itself, through a list) while it is being defined -/
 abbrev AnyState := NonScalar
 
 /-! ### Keyed lists of component instances -/
 
-/-- A keyed list of component instances. Each row has an index `i` (into every array
-    below) and a slot `slot0 + i` (what user code and event routing see). An index holds
-    the instance's `State` (`Unit` for a stateless type, whose props are computed from the
-    columns when it is patched) and the first handle of its DOM (`bases`). `queued` holds
-    each index's dirty bits (`1` for a stateful instance, which keeps its own), non-zero
-    while the index is in `dirty`. While `contiguous`, every instance's handles lie in
-    `[rangeBase, rangeEnd)`, so a list of leaf instances is cleared with one op.
-
-    The instances are children of `parentNode`, before `anchor` (`NodeId.none`: the list
-    owns `parentNode` and is its last content). -/
+/-- A keyed list of component instances: row index `i` (into every array) and slot `slot0 + i`.
+    `queued` holds dirty bits (non-zero while the index is in `dirty`); while `contiguous`, all
+    handles lie in `[rangeBase, rangeEnd)`. Children of `parentNode` before `anchor`
+    (`NodeId.none`: the list owns `parentNode`). -/
 structure KeyedComps (Cols S : Type) where
   parentNode   : NodeId
   anchor       : NodeId
@@ -167,7 +147,6 @@ variable {S : Type}
   ⟨parent, anchor, 0, 0, Array.mkEmpty cap.toNat, .mkEmpty cap, .mkEmpty cap, .mkEmpty cap,
    RowStore.emptyCols cap, .mkEmpty cap, .mkEmpty 16, hBase, 0, 0, true⟩
 
-/-- The index of a live slot. -/
 @[inline] def KeyedComps.index? (kc : @& KeyedComps Cols S) (slot : SlotId) : Option UInt32 :=
   let i := slot.raw - kc.slot0
   if slot.raw >= kc.slot0 && i < kc.slotToVisual.size && kc.slotToVisual.uget i != INVALID_ID then some i
@@ -180,23 +159,19 @@ variable {S : Type}
 
 @[inline] def KeyedComps.hasDirty (kc : @& KeyedComps Cols S) : Bool := kc.dirty.size != 0
 
-/-- The slot shown at visual position `p` (`SlotId.none` past the end). -/
 @[inline] def KeyedComps.slotAt (kc : @& KeyedComps Cols S) (p : UInt32) : SlotId :=
   if p < kc.len then ⟨kc.slot0 + kc.order.uget p⟩ else .none
 
-/-- Reads one field of a live row (`default` for a removed slot). -/
 @[inline] def KeyedComps.getField {α : Type} [Columnar α] [Inhabited α] (col : Cols → Columnar.Col α)
     (kc : @& KeyedComps Cols S) (slot : SlotId) : α :=
   match kc.index? slot with
   | some i => Columnar.get (col kc.cols) i
   | none => default
 
-/-- Adds dirty bits to an index, queueing it if it was clean. -/
 @[inline] private def enqueue (q d : UInt32Array) (i bits : UInt32) : UInt32Array × UInt32Array :=
   let m := q.uget i
   if m == 0 then (q.uset i bits, d.push i) else (q.uset i (m ||| bits), d)
 
-/-- Applies `f` to the state at index `i` (kept exclusive) and adds `bits` to its dirty bits. -/
 @[inline] private def touchAt [Inhabited S] (f : S → S) (bits : UInt32) (i : UInt32) (sts : Array S)
     (q d : UInt32Array) : Array S × UInt32Array × UInt32Array :=
   let st := sts[i.toNat]!
@@ -204,11 +179,9 @@ variable {S : Type}
   let (q, d) := enqueue q d i bits
   (sts.set! i.toNat (f st), q, d)
 
-/-- How a component type is mounted (generated for each component, see `shiefInit`). -/
 structure MountInfo where
   tmpl   : TemplateId
   stride : UInt32
-  /-- Record size of one instance (`u32` words and `f64`s). -/
   recU32 : UInt32
   recF64 : UInt32
   /-- Nothing to do after the record and nothing to release: no children, lists or mount hook. -/
@@ -252,10 +225,7 @@ private partial def compRestLoop [Inhabited S] (rest : S → BaseIO S) (i n : Na
   else
     return sts
 
-/-- Mounts one instance per row produced by `step` (threading `seed`) at the end of the
-    list, in one `OP_MOUNT`: `mount slot base row` writes an instance's record and returns
-    its state. Then `rest` mounts what each instance contains (skipped for leaf types).
-    Returns the seed; the first new slot is `slot0 + states.size` before the call. -/
+/-- Mounts one instance per row produced by `step` (threading `seed`) at the end, in one `OP_MOUNT` -/
 @[specialize mount rest step]
 def KeyedComps.append {α Row : Type} [Inhabited S] [RowStore Cols Row] (mi : MountInfo)
     (mount : UInt32 → UInt32 → Row → BaseIO S) (rest : S → BaseIO S)
@@ -278,23 +248,19 @@ def KeyedComps.append {α Row : Type} [Inhabited S] [RowStore Cols Row] (mi : Mo
   return (acc.seed, ⟨parent, anchor, slot0, len + count, sts, acc.bases, acc.ord, acc.s2v, acc.cols, acc.q, d,
           hBase, rBase, rEnd, contig⟩)
 
-/-- Moves `ord[k + 1 … last]` down one place (`k` is overwritten). -/
 private partial def shiftDown (ord s2v : UInt32Array) (k last : UInt32) : UInt32Array × UInt32Array :=
   if k < last then
     let x := ord.uget (k + 1)
     shiftDown (ord.uset k x) (s2v.uset x k) (k + 1) last
   else (ord, s2v)
 
-/-- Moves `ord[first … k - 1]` up one place (`k` is overwritten). -/
 private partial def shiftUp (ord s2v : UInt32Array) (k first : UInt32) : UInt32Array × UInt32Array :=
   if k > first then
     let x := ord.uget (k - 1)
     shiftUp (ord.uset k x) (s2v.uset x k) (k - 1) first
   else (ord, s2v)
 
-/-- Unmounts one instance (`unmount base st` removes its DOM and releases its handles, which
-    may then be reused, so the list's handles are no longer one range it owns). Its slot is
-    tombstoned, so stale events for it are ignored. -/
+/-- Unmounts one instance; its handles may be reused, so the list is no longer `contiguous`. -/
 @[specialize unmount]
 def KeyedComps.removeSlot [Inhabited S] (unmount : UInt32 → S → BaseIO Unit) (slot : SlotId)
     (kc : KeyedComps Cols S) : BaseIO (KeyedComps Cols S) := do
@@ -309,7 +275,6 @@ def KeyedComps.removeSlot [Inhabited S] (unmount : UInt32 → S → BaseIO Unit)
   let (ord, s2v) := shiftDown ord (s2v.uset i INVALID_ID) vis (len - 1)
   return ⟨parent, anchor, slot0, len - 1, sts, bases, ord.pop, s2v, cols, q, d, hBase, rBase, rEnd, false⟩
 
-/-- Moves the instance at `slot` to visual position `to` (the end when past it). -/
 def KeyedComps.move (slot : SlotId) (to : UInt32) (kc : KeyedComps Cols S) : BaseIO (KeyedComps Cols S) := do
   let idx? := kc.index? slot
   let ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩ := kc
@@ -334,18 +299,13 @@ private partial def compEachLoop [Inhabited S] (f : Bool → UInt32 → S → Ba
     f detach (bases.uget i) sts[i.toNat]!
     compEachLoop f detach (p + 1) len ord bases sts
 
-/-- Runs `f detach base st` on every live instance (`unmount`, to release the handles of a
-    list being cleared or of a parent being unmounted). -/
+/-- Runs `f detach base st` on every live instance (to release handles). -/
 @[specialize f]
 def KeyedComps.forEach [Inhabited S] (f : Bool → UInt32 → S → BaseIO Unit) (detach : Bool)
     (kc : @& KeyedComps Cols S) : BaseIO Unit :=
   compEachLoop f detach 0 kc.len kc.order kc.bases kc.states
 
-/-- Removes every instance. A list that owns its parent clears it with one `CLEAR_CHILDREN`;
-    when its instances are leaves whose handles are one contiguous range, that op also
-    frees the range (and the allocator's top is lowered when the range is on top).
-    Otherwise `unmount detach base st` runs on each instance. The next slot handed out is
-    one no earlier row had. -/
+/-- Removes every instance. -/
 @[specialize unmount]
 def KeyedComps.clear {Row : Type} [Inhabited S] [RowStore Cols Row] (leaf : Bool)
     (unmount : Bool → UInt32 → S → BaseIO Unit) (kc : KeyedComps Cols S) : BaseIO (KeyedComps Cols S) := do
@@ -361,9 +321,7 @@ def KeyedComps.clear {Row : Type} [Inhabited S] [RowStore Cols Row] (leaf : Bool
   return ⟨parent, anchor, slot0 + sts.size.toUInt32, 0, clearArray sts, bases.clear, ord.clear, s2v.clear,
           RowStore.clearCols cols, q.clear, d.clear, hBase, 0, 0, true⟩
 
-/-- Updates one field of one row. When the instance reads the field (`bits != 0`), `push cols
-    i slot st` recomputes its state from the updated columns and `bits` are added to its
-    dirty bits. -/
+/-- Updates one field of one row. -/
 @[specialize col setCol push f]
 def KeyedComps.modifyField {α : Type} [Columnar α] [Inhabited S]
     (col : Cols → Columnar.Col α) (setCol : Cols → Columnar.Col α → Cols) (bits : UInt32)
@@ -382,7 +340,6 @@ def KeyedComps.modifyField {α : Type} [Columnar α] [Inhabited S]
   let (sts, q, d) := touchAt (push cols i slot.raw) bits i sts q d
   return ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩
 
-/-- Applies `f` to the instance at `slot`, if it is live, and adds `bits` to its dirty bits. -/
 @[specialize f]
 def KeyedComps.modifyAt [Inhabited S] (f : S → S) (bits : UInt32) (slot : SlotId) (kc : KeyedComps Cols S)
     : KeyedComps Cols S :=
@@ -394,43 +351,27 @@ def KeyedComps.modifyAt [Inhabited S] (f : S → S) (bits : UInt32) (slot : Slot
     let (sts, q, d) := touchAt f bits i sts q d
     ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩
 
+/-- What a pass over a list's instances reads of its parent -/
+structure Env (σ : Type) where
+  st    : σ
+  flags : UInt32
+
 @[specialize f]
-private partial def compMapLoop [Inhabited S] (f : Cols → UInt32 → UInt32 → S → S) (bits slot0 : UInt32)
-    (cols : @& Cols) (p len : UInt32) (ord : @& UInt32Array) (sts : Array S) (q d : UInt32Array)
+private partial def compMapLoop {E : Type} [Inhabited S] (env : E) (f : E → Cols → UInt32 → UInt32 → S → S)
+    (bits slot0 : UInt32) (cols : @& Cols) (p len : UInt32) (ord : @& UInt32Array) (sts : Array S) (q d : UInt32Array)
     : Array S × UInt32Array × UInt32Array :=
   if p < len then
     let i := ord.uget p
-    let (sts, q, d) := touchAt (f cols i (slot0 + i)) bits i sts q d
-    compMapLoop f bits slot0 cols (p + 1) len ord sts q d
+    let (sts, q, d) := touchAt (f env cols i (slot0 + i)) bits i sts q d
+    compMapLoop env f bits slot0 cols (p + 1) len ord sts q d
   else (sts, q, d)
 
-/-- Applies `f cols i slot` to every live instance and adds `bits` to their dirty bits (props
-    that read the parent's reactives are pushed this way when those change). -/
+/-- Applies `f env cols i slot` to every live instance and adds `bits` to their dirty bits. -/
 @[specialize f]
-def KeyedComps.mapLive [Inhabited S] (f : Cols → UInt32 → UInt32 → S → S) (bits : UInt32) (kc : KeyedComps Cols S)
-    : KeyedComps Cols S :=
+def KeyedComps.mapLive {E : Type} [Inhabited S] (env : E) (f : E → Cols → UInt32 → UInt32 → S → S) (bits : UInt32)
+    (kc : KeyedComps Cols S) : KeyedComps Cols S :=
   let ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩ := kc
-  let (sts, q, d) := compMapLoop f bits slot0 cols 0 len ord sts q d
-  ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩
-
-@[specialize set]
-private partial def compSetLoop {α : Type} [Inhabited S] (set : S → α → S) (v : α) (bits : UInt32)
-    (p len : UInt32) (ord : @& UInt32Array) (sts : Array S) (q d : UInt32Array)
-    : Array S × UInt32Array × UInt32Array :=
-  if p < len then
-    let i := ord.uget p
-    let (sts, q, d) := touchAt (set · v) bits i sts q d
-    compSetLoop set v bits (p + 1) len ord sts q d
-  else (sts, q, d)
-
-/-- Sets one prop of every live instance to `v` (`set` is the prop's setter) and adds `bits`
-    to their dirty bits: `mapLive` for a prop that reads neither the row nor the slot (no
-    closure, so it specializes whatever `v` is). -/
-@[specialize set]
-def KeyedComps.setLive {α : Type} [Inhabited S] (set : S → α → S) (v : α) (bits : UInt32) (kc : KeyedComps Cols S)
-    : KeyedComps Cols S :=
-  let ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩ := kc
-  let (sts, q, d) := compSetLoop set v bits 0 len ord sts q d
+  let (sts, q, d) := compMapLoop env f bits slot0 cols 0 len ord sts q d
   ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩
 
 @[specialize flush]
@@ -451,9 +392,7 @@ private partial def compFlushLoop {E : Type} [Inhabited S] (env : E)
   else
     return (sts, q)
 
-/-- Flushes the queued instances: `flush env cols i slot base bits st`. What `flush` needs
-    besides the instance comes in `env`, so that `flush` closes over nothing and is
-    specialized. -/
+/-- Flushes the queued instances -/
 @[specialize flush]
 def KeyedComps.flushDirty {E : Type} [Inhabited S] (env : E)
     (flush : E → Cols → UInt32 → UInt32 → UInt32 → UInt32 → S → BaseIO S)
@@ -463,9 +402,7 @@ def KeyedComps.flushDirty {E : Type} [Inhabited S] (env : E)
   let (sts, q) ← compFlushLoop env flush 0 slot0 cols d bases s2v sts q
   return ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d.clear, hBase, rBase, rEnd, contig⟩
 
-/-- Runs `step cols i slot base st` (a child dispatch) on one instance; queues it when it is
-    left dirty. Returns what `step` returns (the child's outgoing messages), or `none` for a
-    dead slot. -/
+/-- Runs `step cols i slot base st` (a child dispatch) on one instance; queues it when it is left dirty. -/
 @[specialize step isDirty]
 def KeyedComps.dispatch {β : Type} [Inhabited S] (step : Cols → UInt32 → UInt32 → UInt32 → S → BaseIO (β × S))
     (isDirty : S → Bool) (slot : SlotId) (kc : KeyedComps Cols S) : BaseIO (Option β × KeyedComps Cols S) := do
@@ -507,7 +444,6 @@ private partial def KeyIndex.slotOf {K : Type} [BEq K] [Columnar K] (m : @& KeyI
   if v == KeyIndex.EMPTY || (v != KeyIndex.TOMB && Columnar.get m.keys h == k) then h
   else m.slotOf k ((h + 1) &&& m.mask)
 
-/-- Adds `k ↦ i` unless `k` is there (the first of equal keys wins). -/
 @[inline] private def KeyIndex.insert {K : Type} [BEq K] [Hashable K] [Columnar K] (m : KeyIndex K) (k : K) (i : UInt32)
     : KeyIndex K :=
   let h := m.slotOf k ((hash k).toUInt32 &&& m.mask)
@@ -516,7 +452,6 @@ private partial def KeyIndex.slotOf {K : Type} [BEq K] [Columnar K] (m : @& KeyI
     let ⟨keys, vals, mask⟩ := m
     ⟨Columnar.set keys h k, vals.uset h i, mask⟩
 
-/-- Takes `k`'s index out of the map (`INVALID_ID`: not there). -/
 @[inline] private def KeyIndex.take {K : Type} [BEq K] [Hashable K] [Columnar K] (m : KeyIndex K) (k : K)
     : UInt32 × KeyIndex K :=
   let h := m.slotOf k ((hash k).toUInt32 &&& m.mask)
@@ -526,7 +461,6 @@ private partial def KeyIndex.slotOf {K : Type} [BEq K] [Columnar K] (m : @& KeyI
     let ⟨keys, vals, mask⟩ := m
     (v, ⟨keys, vals.uset h KeyIndex.TOMB, mask⟩)
 
-/-- The first length in `tails[lo … hi)` whose tail is `≥ x`. -/
 private partial def lisSearch (xs tails : @& UInt32Array) (x lo hi : UInt32) : UInt32 :=
   if lo < hi then
     let mid := (lo + hi) / 2
@@ -569,7 +503,6 @@ private structure RecAcc (K Cols S Row : Type) [Columnar K] where
   /-- `1` for each instance a row was matched to. -/
   used  : UInt32Array
 
-/-- Matches each row to an instance by key: a kept instance gets its changed fields. -/
 @[specialize key refresh]
 private partial def recMatch {K Row : Type} [BEq K] [Hashable K] [Columnar K] [Inhabited S] [Inhabited Row]
     [RowStore Cols Row] (key : Row → K) (refresh : Cols → UInt32 → UInt32 → S → UInt32 → S × UInt32)
@@ -594,7 +527,6 @@ private partial def recMatch {K Row : Type} [BEq K] [Hashable K] [Columnar K] [I
         recMatch key refresh slot0 rows (j + 1) ⟨idx, sts, cols, q, d, want.push i, fresh, used⟩
   else acc
 
-/-- Unmounts the instances no row was matched to; lists the others in order. -/
 @[specialize unmount]
 private partial def recRemove [Inhabited S] (unmount : Bool → UInt32 → S → BaseIO Unit)
     (ord bases used : @& UInt32Array) (p len : UInt32) (sts : Array S) (s2v keep : UInt32Array) (removed : Bool)
@@ -610,7 +542,6 @@ private partial def recRemove [Inhabited S] (unmount : Bool → UInt32 → S →
       recRemove unmount ord bases used (p + 1) len sts (s2v.uset i keep.size) (keep.push i) removed
   else return (sts, s2v, keep, removed)
 
-/-- Gives the new rows (`INVALID_ID` in `want`) their instances, `next`, `next + 1`, …. -/
 private partial def recFill (want : UInt32Array) (j next : UInt32) : UInt32Array :=
   if j < want.size then
     if want.uget j == INVALID_ID then recFill (want.uset j next) (j + 1) (next + 1)
@@ -633,11 +564,7 @@ private partial def recMove (parent : NodeId) (want bases s2v stay : @& UInt32Ar
     if stay.uget (s2v.uget i) == 0 then OpBuf.insertBefore parent ⟨bases.uget i⟩ next
     recMove parent want bases s2v stay (j - 1) ⟨bases.uget i⟩
 
-/-- Makes the list show `rows`, in order, matching instances to rows by `key`: an instance
-    whose key is still there is kept (its changed fields refreshed: `refresh cols i slot st
-    fieldBits` returns its new state and dirty bits), the others are unmounted, new keys are
-    mounted in one batch, and only instances off a longest increasing subsequence of the
-    old order are moved. -/
+/-- Makes the list show `rows`, in order, matching instances to rows by `key` -/
 @[specialize mount rest unmount refresh key]
 def KeyedComps.reconcile {K Row : Type} [BEq K] [Hashable K] [Columnar K] [Inhabited K] [Inhabited S]
     [Inhabited Row] [RowStore Cols Row] (mi : MountInfo)
@@ -665,8 +592,7 @@ def KeyedComps.reconcile {K Row : Type} [BEq K] [Hashable K] [Columnar K] [Inhab
   recMove parent want bases s2v stay want.size anchor
   return ⟨parent, anchor, slot0, len, sts, bases, want, recPositions want 0 s2v, cols, q, d, hBase, rBase, rEnd, contig⟩
 
-/-- Updates the instances at visual positions `p … q - 1` with `rows[p] …` (their changed
-    fields refreshed). -/
+/-- Updates the instances at visual positions `p … q - 1` with `rows[p] …` (their changed fields refreshed). -/
 @[specialize refresh]
 private partial def idxUpdate {Row : Type} [Inhabited S] [Inhabited Row] [RowStore Cols Row]
     (refresh : Cols → UInt32 → UInt32 → S → UInt32 → S × UInt32) (slot0 : UInt32) (rows : @& Array Row)
@@ -685,7 +611,6 @@ private partial def idxUpdate {Row : Type} [Inhabited S] [Inhabited Row] [RowSto
       idxUpdate refresh slot0 rows ord (p + 1) q sts cols qd d
   else (sts, cols, qd, d)
 
-/-- Unmounts the instances at visual positions `p … q - 1` (the list's last ones). -/
 @[specialize unmount]
 private partial def idxRemove [Inhabited S] (unmount : Bool → UInt32 → S → BaseIO Unit)
     (ord bases : @& UInt32Array) (p q : UInt32) (sts : Array S) (s2v : UInt32Array)
@@ -701,9 +626,7 @@ private partial def idxRemove [Inhabited S] (unmount : Bool → UInt32 → S →
 private partial def popN (a : UInt32Array) (n : UInt32) : UInt32Array :=
   if n == 0 then a else popN a.pop (n - 1)
 
-/-- Makes the list show `rows`, in order, matching rows to instances by position: the
-    instance at position `p` takes `rows[p]` (its changed fields refreshed), instances past
-    the end are unmounted and rows past the end are mounted in one batch. -/
+/-- Makes the list show `rows`, in order, matching rows to instances by position -/
 @[specialize mount rest unmount refresh]
 def KeyedComps.reconcileIndexed {Row : Type} [Inhabited S] [Inhabited Row] [RowStore Cols Row] (mi : MountInfo)
     (mount : UInt32 → UInt32 → Row → BaseIO S) (rest : S → BaseIO S)
@@ -723,12 +646,8 @@ def KeyedComps.reconcileIndexed {Row : Type} [Inhabited S] [Inhabited Row] [RowS
   let kc : KeyedComps Cols S := ⟨parent, anchor, slot0, len, sts, bases, ord, s2v, cols, q, d, hBase, rBase, rEnd, contig⟩
   return (← kc.append mi mount rest (fun () j => ((), rows[(len + j).toNat]!)) (m - len) ()).2
 
-/-! ### Tables
+/-! ### Tables -/
 
-A `table t : Row` clause makes `t : Table State Cols S Row`, and one `Field` per row field.
-The operations below are the whole table API; the compiler only supplies these hooks. -/
-
-/-- What the compiler generates for a table of a component with state `σ`. -/
 structure Table (σ Cols S Row : Type) where
   list    : σ → KeyedComps Cols S
   /-- Stores the list (and marks the state's "an instance below needs a flush" bit). -/
@@ -741,8 +660,7 @@ structure Table (σ Cols S Row : Type) where
   rest    : S → BaseIO S
   /-- `unmount detach base st`: releases an instance's handles (and removes its DOM). -/
   unmount : Bool → UInt32 → S → BaseIO Unit
-  /-- `refresh st cols i slot inst bits`: recomputes the props marked in `bits` (field bits,
-      see `RowStore.writeRow`) and returns the instance's dirty bits for them. -/
+  /-- `refresh st cols i slot inst bits`: recomputes props marked in `bits`; returns dirty bits. -/
   refresh : σ → Cols → UInt32 → UInt32 → S → UInt32 → S × UInt32
 
 /-- A field of a table's rows: its column, and which props of the row's instance read it. -/
@@ -762,12 +680,17 @@ namespace Table
 
 variable {σ Row : Type} [Inhabited Cols] [Inhabited S] [RowStore Cols Row]
 
-@[inline] def modifyList (t : Table σ Cols S Row) (f : KeyedComps Cols S → BaseIO (KeyedComps Cols S))
-    : StateT σ BaseIO Unit := fun st => do
+/-- Runs `f` on the list taken out of the state first, so its arrays stay exclusive (no copy). -/
+@[inline] def withList {α : Type} (t : Table σ Cols S Row)
+    (f : σ → KeyedComps Cols S → BaseIO (α × KeyedComps Cols S)) : StateT σ BaseIO α := fun st => do
   let kc := t.list st
   let st := t.setList st default
-  let kc ← f kc
-  pure ((), t.setList st kc)
+  let (a, kc) ← f st kc
+  pure (a, t.setList st kc)
+
+@[inline] def modifyList (t : Table σ Cols S Row) (f : KeyedComps Cols S → BaseIO (KeyedComps Cols S))
+    : StateT σ BaseIO Unit :=
+  t.withList fun _ kc => return ((), ← f kc)
 
 @[inline] def size (t : Table σ Cols S Row) : StateT σ BaseIO UInt32 := fun st => pure ((t.list st).size, st)
 @[inline] def slotAt (t : Table σ Cols S Row) (p : UInt32) : StateT σ BaseIO SlotId :=
@@ -775,24 +698,17 @@ variable {σ Row : Type} [Inhabited Cols] [Inhabited S] [RowStore Cols Row]
 @[inline] def isLive (t : Table σ Cols S Row) (slot : SlotId) : StateT σ BaseIO Bool :=
   fun st => pure ((t.list st).isLive slot, st)
 
-/-- Adds `count` rows made by `step` (which threads `seed`) at the end, mounted in one
-    batch. Returns the final seed. -/
+/-- Adds `count` rows made by `step` (which threads `seed`) at the end, mounted in one batch. -/
 @[inline] def append {α : Type} [Inhabited α] (t : Table σ Cols S Row) (count : UInt32) (seed : α)
     (step : α → UInt32 → α × Row) : StateT σ BaseIO α := fun st => do
   let link ← t.link
-  let mount := t.mount st link
-  let kc := t.list st
-  let st := t.setList st default
-  let (a, kc) ← kc.append (t.info link) mount t.rest step count seed
-  pure (a, t.setList st kc)
+  t.withList (fun st kc => kc.append (t.info link) (t.mount st link) t.rest step count seed) st
 
-/-- Adds `count` rows `gen 0 … gen (count - 1)` at the end. -/
 @[inline] def appendN (t : Table σ Cols S Row) (count : UInt32) (gen : UInt32 → Row) : StateT σ BaseIO Unit :=
   fun st => do
     let ((), st) ← t.append count () (fun u i => (u, gen i)) st
     pure ((), st)
 
-/-- Adds a row at the end and returns its slot. -/
 @[inline] def add (t : Table σ Cols S Row) (r : Row) : StateT σ BaseIO SlotId := fun st => do
   let kc := t.list st
   let s : SlotId := ⟨kc.slot0 + kc.states.size.toUInt32⟩
@@ -809,41 +725,34 @@ variable {σ Row : Type} [Inhabited Cols] [Inhabited S] [RowStore Cols Row]
 @[inline] def remove (t : Table σ Cols S Row) (slot : SlotId) : StateT σ BaseIO Unit :=
   t.modifyList (KeyedComps.removeSlot (t.unmount true) slot)
 
-/-- Moves a row to visual position `to` (the end when past it). -/
 @[inline] def move (t : Table σ Cols S Row) (slot : SlotId) (to : UInt32) : StateT σ BaseIO Unit :=
   t.modifyList (KeyedComps.move slot to)
 
-/-- The rows, in order. -/
 @[inline] def toArray (t : Table σ Cols S Row) : StateT σ BaseIO (Array Row) := fun st => do
   let kc := t.list st
   pure (rowsLoop kc.cols kc.order 0 (Array.mkEmpty kc.len.toNat), st)
 
-/-- Makes the table hold `rows`, in order, keeping the instance (and DOM) of each row whose
-    `key` it already had: see `KeyedComps.reconcile`. -/
+/-- Makes the table hold `rows`, in order, keeping the instance (and DOM) of each row whose `key` it already had -/
 @[inline] def setAll {K : Type} [BEq K] [Hashable K] [Columnar K] [Inhabited K] [Inhabited Row] (t : Table σ Cols S Row)
     (rows : Array Row) (key : Row → K) : StateT σ BaseIO Unit := fun st => do
   let link ← t.link
-  let mount := t.mount st link
-  let refresh := t.refresh st
-  t.modifyList (KeyedComps.reconcile (t.info link) mount t.rest t.unmount refresh key rows) st
+  t.withList (fun st kc => return ((),
+    ← kc.reconcile (t.info link) (t.mount st link) t.rest t.unmount (t.refresh st) key rows)) st
 
-/-- Makes the table hold `rows`, in order, matching them to its rows by position: see
-    `KeyedComps.reconcileIndexed`. -/
+/-- Makes the table hold `rows`, in order, matching them to its rows by position -/
 @[inline] def setAllIndexed [Inhabited Row] (t : Table σ Cols S Row) (rows : Array Row) : StateT σ BaseIO Unit :=
   fun st => do
     let link ← t.link
-    let mount := t.mount st link
-    let refresh := t.refresh st
-    t.modifyList (KeyedComps.reconcileIndexed (t.info link) mount t.rest t.unmount refresh rows) st
+    t.withList (fun st kc => return ((),
+      ← kc.reconcileIndexed (t.info link) (t.mount st link) t.rest t.unmount (t.refresh st) rows)) st
 
 @[inline] def get {α : Type} [Columnar α] [Inhabited α] (t : Table σ Cols S Row) (f : Field σ Cols S α)
     (slot : SlotId) : StateT σ BaseIO α :=
   fun st => pure ((t.list st).getField f.col slot, st)
 
 @[inline] def modify {α : Type} [Columnar α] (t : Table σ Cols S Row) (f : Field σ Cols S α)
-    (slot : SlotId) (g : α → α) : StateT σ BaseIO Unit := fun st =>
-  let push := f.push st
-  t.modifyList (KeyedComps.modifyField f.col f.setCol f.bits push slot g) st
+    (slot : SlotId) (g : α → α) : StateT σ BaseIO Unit :=
+  t.withList fun st kc => return ((), ← kc.modifyField f.col f.setCol f.bits (f.push st) slot g)
 
 @[inline] def set {α : Type} [Columnar α] (t : Table σ Cols S Row) (f : Field σ Cols S α)
     (slot : SlotId) (v : α) : StateT σ BaseIO Unit :=

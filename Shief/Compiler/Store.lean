@@ -1,14 +1,7 @@
 /-
-  Shief.Compiler.Store — value kinds and the `shief_store` row schema command.
-
-    shief_store BenchRow where
-      id : UInt32
-      label : String
-
-  generates `structure BenchRow`, an unboxed structure-of-arrays `BenchRow.Columns`
-  (`UInt32 → UInt32Array`, `UInt64 → UInt64Array`, `Bool → UInt32Array`,
-  `Float → FloatArray`, `String → Array String`), a `RowStore` instance, and records
-  the schema in `shiefStoreExt` so components in any module can render it with `<For>`.
+  Shief.Compiler.Store — the `shief_store Row where f : T …` schema command.
+  Generates `structure Row`, a structure-of-arrays `Row.Columns`, a `RowStore` instance,
+  and records the schema in `shiefStoreExt` for `<For>`.
 -/
 import Lean
 import Shief.Runtime.Types
@@ -18,8 +11,7 @@ namespace Shief.Compiler
 
 open Lean Elab Command Meta
 
-/-- A row field. Its type is any type with `BEq` and `Inhabited`; `ty` names a constant
-    that unfolds to it (`Row.f.shiefType`). -/
+-- A row field; `ty` names a constant unfolding to its type (`Row.f.shiefType`).
 structure StoreField where
   name : Name
   ty   : Name
@@ -43,7 +35,6 @@ initialize shiefStoreExt : SimplePersistentEnvExtension StoreSchema (Array Store
     addImportedFn := fun ess => ess.foldl (· ++ ·) #[]
   }
 
-/-- Resolves `query` against the current namespace and its parents, then by unique short name. -/
 def resolveIn {α : Type} (all : Array α) (fullName shortName : α → Name)
     (currNs query : Name) : Option α := Id.run do
   let mut ns := currNs

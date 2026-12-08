@@ -149,24 +149,8 @@ shief_component TreeItem where
 ```
 
 Its events, contexts and handlers work at any depth. It can also render itself inside the
-content it gives a template's slot. Components that render each other go in a `mutual`
-block:
-
-```lean
-mutual
-shief_component Folder where
-  prop kids : (Array Node)
-  view { <ul><For each={kids} key={k.id} as=(k, ks)><Entry name={k.name} kids={k.kids} /></For></ul> }
-
-shief_component Entry where
-  prop name : String
-  prop kids : (Array Node)
-  view { <li>{name}<Folder kids={kids} /></li> }
-end
-```
-
-Somewhere in each cycle there has to be a `<For>` or a `<Show>`: `<A>` holding `<B>` holding
-`<A>` outside them would never end, and is an error. See `Examples/Tree.lean`.
+content it gives a template's slot. Rendering itself outside a `<For>` or `<Show>` would
+never end, and is an error. See `Examples/Tree.lean`.
 
 ### Templates: type parameters and slots that pass values
 
@@ -400,13 +384,12 @@ generates the hooks (how an instance is mounted, refreshed and unmounted):
   Dispatch follows them from the root, one list per level, to the instance that owns the
   handler, whose own tag comes last. A tag is relative to its instance, so nesting depth is
   not limited by a tag range.
-- A component that renders itself, or a `mutual` block of components that render each
-  other, uses components before they are defined. It does so through an erased interface
-  per component, `C.shiefRec`: the same functions, over `AnyState`, declared `@[extern]` and
-  implemented by `@[export]` definitions once `C` is. The views as written (with slot
-  content and the templates they use) say who renders whom and which contexts each needs;
-  each component's handler-tag count is learnt by elaborating the group once and discarding
-  the result, then the group is elaborated for real.
+- A component that renders itself uses itself before it is defined. It does so through an
+  erased interface, `C.shiefRec`: the same functions, over `AnyState`, declared `@[extern]`
+  and implemented by `@[export]` definitions once `C` is. The views as written (with slot
+  content and the templates they use) say whether it renders itself and which contexts it
+  needs; its handler-tag count is learnt by elaborating it once and discarding the result,
+  then it is elaborated for real.
 - A template is stored as syntax. A use elaborates it again, in the template's scope, in a
   namespace of its own (`T.inst✝h`) where each type parameter is an abbreviation for the
   type found. A scoped slot's content becomes a component made like an inline `<For>`
@@ -448,9 +431,9 @@ and zooming change one `transform` attribute. Moving a shape changes only that s
 ## Limitations
 
 - `shief_app` has no slots and can't render itself.
-- Components that render each other must be in one `mutual` block (a component defined
-  later can't be named), and a template can't be in one or render itself. A recursive group
-  is elaborated twice (see above), so it compiles about twice as slowly. Its contexts are
+- Components can't render each other (a component defined later can't be named), and a
+  template can't render itself. A recursive component is elaborated twice (see above), so
+  it compiles about twice as slowly. Its contexts are
   planned from the views as written, which can give a component a context it doesn't need
   (an unused field).
 - Each use of a template that gives content for a `slot` compiles its own copy of the
@@ -498,15 +481,15 @@ and zooming change one `transform` attribute. Moving a shape changes only that s
 | `Shief/Collection.lean` | `KeyedComps` (the one list type: rows of component instances, stateful or stateless) and `Table` |
 | `Shief/Runtime/` | ID types, op buffer externs, the host codec and `Handle` / `Callback` (`Host.lean`) |
 | `Shief/Std.lean`, `Shief/Std.js` | standard events, fetch, timers, global keys, focus, pointer capture |
-| `Shief/Dev.lean` | `lake exe shief-dev`: dev server, rebuild on save, playground compile routes |
-| `Shief/Build.lean` | build driver for `lake exe shief-wasm` (module closure, cached zig cc, boxing audit) |
+| `ShiefTools/Dev.lean` | `lake exe shief-dev`: dev server, rebuild on save, playground compile routes |
+| `ShiefTools/Build.lean` | build driver for `lake exe shief-wasm` (module closure, cached zig cc, boxing audit) |
 | `web/shief-dev-client.js` | injected by the dev server: remounts apps, shows build errors |
 | `c/src/` | freestanding Lean runtime and bridge for wasm32 |
 | `web/shief-host.js` | op-buffer interpreter and event delegation |
 | `web/test_all.mjs` | end-to-end tests against a mock DOM |
 | `Examples/Playground.lean`, `web/playground.html` | the playground UI (itself a Shief app) and `web/playground-run.html`, which runs the compiled app |
 | `Examples/Nested.lean`, `Examples/Widgets/Card.lean` | slots (default, named, inside `<Show>`, passed on) and nested `<For>` over row arrays |
-| `Examples/Tree.lean` | components that render themselves or each other (`mutual`), and recursion through slot content |
+| `Examples/Tree.lean` | components that render themselves, and recursion through slot content |
 | `Examples/Catalog.lean`, `Examples/Widgets/DataList.lean` | templates: generic components, slots that pass values, content in a `<For>` |
 | `Examples/Wide.lean` | a component with more than 63 reactive values (generated) |
 | `Examples/Whiteboard.lean`, `Examples/Whiteboard/` | infinite-canvas whiteboard: SVG, pointer, wheel and key events, contexts, components in `<For>` |

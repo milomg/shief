@@ -1,14 +1,7 @@
 /-
-  Shief.Compiler.Context — `shief_context`: values a component provides to its whole subtree.
-
-    shief_context zoom : Float := 1.0     -- any type with `BEq` and `Inhabited`
-
-  A component reads it with the clause `context zoom` (then `zoom` is a reactive name, and
-  `zoom.get` / `zoom.set v` work in actions) and an ancestor supplies it with
-  `provide zoom := expr`. Components in between need not mention it: the compiler threads
-  it through as a hidden prop. With no provider the default is used. A write
-  (`zoom.set v`) travels up to the nearest provider, which applies it when its
-  expression is a bare signal name and otherwise ignores it.
+  Shief.Compiler.Context — `shief_context zoom : Float := 1.0`: values a component provides
+  to its subtree. Read with `context zoom`, supplied with `provide zoom := expr`; threaded as
+  a hidden prop. A write travels to the nearest provider (applied if its expr is a signal).
 -/
 import Lean
 import Shief.Compiler.Store
@@ -21,7 +14,6 @@ open Lean Elab Command
 structure CtxDecl where
   ref       : CtxRef
   shortName : Name
-  /-- Constant holding the default value. -/
   default   : Name
   deriving Inhabited
 

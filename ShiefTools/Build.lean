@@ -26,7 +26,7 @@
     lake exe shief-wasm --app Examples.CounterTodo --out dist/shief_todo.wasm
     lake exe shief-wasm --skip-lake ...
 
-  The CLI entry point is `Shief.Build.Main`; `lake exe shief-dev` (`Shief.Dev`) calls `run`
+  The CLI entry point is `ShiefTools.Main`; `lake exe shief-dev` (`ShiefTools.Dev`) calls `run`
   with `Options.devDefault`. Compile and link steps are skipped when their inputs and flags
   are unchanged (see "Build cache").
 -/

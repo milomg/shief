@@ -27,7 +27,7 @@
   a CORS preflight, and this server answers none).
 -/
 import Std.Http
-import Shief.Build
+import ShiefTools.Build
 
 open Std Async Http Server
 

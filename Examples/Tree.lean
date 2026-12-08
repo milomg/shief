@@ -1,13 +1,11 @@
 /-
-  Examples.Tree — components that render themselves, or each other.
+  Examples.Tree — components that render themselves.
 
   A file tree: each `TreeItem` shows a node and, while it is open, a `TreeItem` for each of
   the node's children. Every item reads and writes the `selected` context, and passes a
   child's `picked` event on to its own parent, so the app hears a pick at any depth.
 
-  The same nodes twice more: `Folder` and `Entry` render each other (a `mutual` block; an
-  `Entry` holds its `Folder` outside any `<For>`), and `Outline` renders itself inside the
-  content it gives a `DataList`.
+  The same nodes again: `Outline` renders itself inside the content it gives a `DataList`.
 -/
 import Examples.Widgets.DataList
 
@@ -55,40 +53,6 @@ shief_component TreeItem where
     </li>
   }
 
-mutual
-shief_component Folder where
-  prop kids : (Array Node)
-  event hit : String
-
-  action pass (n : String) := hit.emit n
-
-  view {
-    <ul class="folder">
-      <For each={kids} key={k.id} as=(k, ks)>
-        <Entry name={k.name} kids={k.kids} on:hit={pass} />
-      </For>
-    </ul>
-  }
-
-shief_component Entry where
-  prop name : String
-  prop kids : (Array Node)
-  signal hits : UInt32 := 0
-  event hit : String
-
-  action bump := do
-    hits.modify (· + 1)
-    hit.emit (← name.get)
-  action pass (n : String) := hit.emit n
-
-  view {
-    <li class="entry">
-      <button class="bump" type="button" on:click={bump}>{name ++ ":" ++ toString hits}</button>
-      <Folder kids={kids} on:hit={pass} />
-    </li>
-  }
-end
-
 shief_component Outline where
   prop id   : UInt32
   prop name : String
@@ -122,11 +86,9 @@ shief_app TreeApp manifest:="dist/tree-manifest.js" where
   signal sel    : UInt32 := 0
   signal last   : String := ""
   signal nextId : UInt32 := 7
-  signal hitBy  : String := ""
   provide selected := sel
 
   action onPick (n : String) := last.set n
-  action onHit (n : String) := hitBy.set n
 
   -- Adds a file under `util` (id 3), three levels down
   action addFile := do
@@ -147,8 +109,6 @@ shief_app TreeApp manifest:="dist/tree-manifest.js" where
           <TreeItem id={r.id} name={r.name} kids={r.kids} depth={0} on:picked={onPick} />
         </For>
       </ul>
-      <p id="hit">{hitBy}</p>
-      <div id="mutual"><Folder kids={roots} on:hit={onHit} /></div>
       <div id="outline"><Outline id={0} name={"top"} kids={roots} /></div>
     </main>
   }
