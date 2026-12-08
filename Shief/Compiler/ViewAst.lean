@@ -35,13 +35,10 @@ syntax "<" shiefTagName shiefViewAttr* ">" shiefViewNode* "</" shiefTagName ">" 
 /-! ### Parsed view AST -/
 
 inductive ViewAttr where
-  | staticAttr  (name : String) (val : String) (stx : Syntax)
-  | dynAttr     (name : String) (expr : Term) (stx : Syntax)
-  | dynClass    (expr : Term) (stx : Syntax)
-  | toggleClass (cls : String) (expr : Term) (stx : Syntax)
-  | dynProp     (propName : String) (expr : Term) (stx : Syntax)
-  | styleProp   (prop : String) (expr : Term) (stx : Syntax)
-  | event       (evt : String) (expr : Term) (stx : Syntax)
+  | staticAttr (name : String) (val : String) (stx : Syntax)
+  /-- `name={e}` (`ns` empty), or `class:name` / `prop:name` / `style:name` -/
+  | dyn        (ns : String) (name : String) (expr : Term) (stx : Syntax)
+  | event      (evt : String) (expr : Term) (stx : Syntax)
   deriving Inhabited
 
 inductive ViewNode where
@@ -59,6 +56,26 @@ inductive ViewNode where
 
 def ViewNode.stx : ViewNode → Syntax
   | .text _ s | .splice _ s | .elem _ _ _ s | .showNode _ _ s | .forNode _ _ _ _ _ s | .slot _ s | .scopedSlot _ _ s | .fill _ _ s => s
+
+/-- Applies `f` to every term in a view (handlers too, if `handlers`). -/
+partial def ViewNode.mapTerms (f : Syntax → Syntax) (handlers : Bool := true) : ViewNode → ViewNode
+  | .splice e s => .splice ⟨f e⟩ s
+  | .showNode c chs s => .showNode ⟨f c⟩ (chs.map (mapTerms f handlers)) s
+  | .forNode e k? rv sv chs s => .forNode ⟨f e⟩ (k?.map (⟨f ·⟩)) rv sv (chs.map (mapTerms f handlers)) s
+  | .scopedSlot n args s => .scopedSlot n (args.map fun (k, e) => (k, ⟨f e⟩)) s
+  | .fill n chs s => .fill n (chs.map (mapTerms f handlers)) s
+  | .elem tag attrs chs s =>
+    let attrs := attrs.map fun
+      | .dyn ns k e a => .dyn ns k ⟨f e⟩ a
+      | .event ev e a => .event ev (if handlers then ⟨f e⟩ else e) a
+      | a => a
+    .elem tag attrs (chs.map (mapTerms f handlers)) s
+  | n => n
+
+/-- One element around several nodes: `<g>` in SVG, else `<span style="display:contents">`. -/
+def wrapNodes (inSvg : Bool) (nodes : Array ViewNode) (stx : Syntax) : ViewNode :=
+  if inSvg then .elem "g" #[] nodes stx
+  else .elem "span" #[.staticAttr "style" "display:contents" stx] nodes stx
 
 def defaultSlot : String := "default"
 
@@ -155,22 +172,16 @@ def parseViewAttr (stx : TSyntax `shiefViewAttr) : CommandElabM ViewAttr := do
     return .staticAttr name val stx
   | `(shiefViewAttr| $k:shiefAttrName = { $e:term }) =>
     let name ← parseAttrName k
-    if name == "class" then
-      return .dynClass e stx
-    else if name == "href" then
+    if name == "href" then
       throwErrorAt stx "Shief XSS guard: dynamic raw href is disallowed; use a validated SafeUrl or static safe href"
-    else
-      return .dynAttr name e stx
+    return .dyn "" name e stx
   | `(shiefViewAttr| $ns:shiefAttrName : $sub:shiefAttrName = { $e:term }) =>
     let pfx ← parseAttrName ns
     let subName ← parseAttrName sub
-    match pfx with
-    | "class" => return .toggleClass subName e stx
-    | "prop"  => return .dynProp subName e stx
-    | "style" => return .styleProp subName e stx
-    | "on"    => return .event subName e stx
-    | other   =>
-      throwErrorAt ns s!"Shief: unknown attribute namespace '{other}:' (expected class:, prop:, style: or on:)"
+    if pfx == "on" then return .event subName e stx
+    unless ["class", "prop", "style"].contains pfx do
+      throwErrorAt ns s!"Shief: unknown attribute namespace '{pfx}:' (expected class:, prop:, style: or on:)"
+    return .dyn pfx subName e stx
   | _ => throwErrorAt stx "Shief: invalid HTML attribute syntax"
 
 partial def parseViewNode (stx : TSyntax `shiefViewNode) : CommandElabM ViewNode := do
@@ -195,8 +206,8 @@ partial def parseViewNode (stx : TSyntax `shiefViewNode) : CommandElabM ViewNode
     for a in attrs do
       attrArr := attrArr.push (← parseViewAttr a)
     if tagName == "Slot" then
-      let args := attrArr.filterMap fun | .dynAttr k e _ => some (k, e) | _ => none
-      let rest := attrArr.filter fun | .dynAttr .. => false | _ => true
+      let args := attrArr.filterMap fun | .dyn "" k e _ => some (k, e) | _ => none
+      let rest := attrArr.filter fun | .dyn .. => false | _ => true
       let n ← slotName rest stx
       return if args.isEmpty then .slot n stx else .scopedSlot n args stx
     if tagName == "Fill" then return .fill (← slotName attrArr stx) #[] stx
@@ -477,25 +488,30 @@ private def instanceProps (tag : String) (sig : CompSig) (attrVals : Array (Name
 
 def fragLocal (k : Nat) : Name := Name.mkSimple s!"shiefFrag✝{k}"
 
+/-- A component tag's attributes: the props given, and its event handlers. -/
+private def compAttrs (tag : String) (sig : CompSig) (attrs : Array ViewAttr)
+    : LowerM (Array (Name × Term × Syntax) × Array (Nat × Term)) := do
+  let mut given := #[]
+  let mut events := #[]
+  for a in attrs do
+    match a with
+    | .staticAttr k v astx => given := given.push (Name.mkSimple k, ⟨Syntax.mkStrLit v⟩, astx)
+    | .dyn "" k e astx => given := given.push (Name.mkSimple k, e, astx)
+    | .event ev e astx =>
+      let some idx := sig.events.findIdx? (·.1 == Name.mkSimple ev)
+        | throwErrorAt astx s!"Shief: <{tag}> has no event '{ev}'"
+      events := events.push (idx, e)
+    | .dyn _ _ _ astx =>
+      throwErrorAt astx s!"Shief: class:/prop:/style: bindings are not allowed on component <{tag}>"
+  return (given, events)
+
 /-- Lowers a child component tag to a placeholder the child is mounted before -/
 private def lowerChild (r : Resolvers) (tag : String) (attrs : Array ViewAttr)
     (children : Array ViewNode) (childPos : Nat) (stx : Syntax)
     (lowerFrag : ViewNode → LowerM (String × WalkNode)) : LowerM (String × WalkNode) := do
   let some sig ← r.comp (tagName tag)
     | throwErrorAt stx s!"Shief: unknown component <{tag}> (declare it with `shief_component {tag} where ...`)"
-  let mut given : Array (Name × Term × Syntax) := #[]
-  let mut events : Array (Nat × Term) := #[]
-  for a in attrs do
-    match a with
-    | .staticAttr k v astx => given := given.push (Name.mkSimple k, ⟨Syntax.mkStrLit v⟩, astx)
-    | .dynAttr k e astx => given := given.push (Name.mkSimple k, e, astx)
-    | .dynClass e astx => given := given.push (`class, e, astx)
-    | .event ev e astx =>
-      let some idx := sig.events.findIdx? (·.1 == Name.mkSimple ev)
-        | throwErrorAt astx s!"Shief: <{tag}> has no event '{ev}'"
-      events := events.push (idx, e)
-    | .toggleClass _ _ astx | .dynProp _ _ astx | .styleProp _ _ astx =>
-      throwErrorAt astx s!"Shief: class:/prop:/style: bindings are not allowed on component <{tag}>"
+  let (given, events) ← compAttrs tag sig attrs
   let nid ← allocNodeId
   let slot ← allocSlotOffset
   let mut groups : Array (String × Array ViewNode × Syntax) := #[]
@@ -523,8 +539,8 @@ private def lowerChild (r : Resolvers) (tag : String) (attrs : Array ViewAttr)
         | .elem t .. => isSvgOnlyTag t
         | _ => false
       let root : ViewNode := match content with
-        | #[c@(.elem t ..)] => if isCompTag t then wrap svg content gstx else c
-        | _ => wrap svg content gstx
+        | #[c@(.elem t ..)] => if isCompTag t then wrapNodes svg content gstx else c
+        | _ => wrapNodes svg content gstx
       let k := (← get).frags.size
       let outer ← get
       set { outer with frags := outer.frags.push default, fragRoots := outer.fragRoots.push 0,
@@ -539,10 +555,6 @@ private def lowerChild (r : Resolvers) (tag : String) (attrs : Array ViewAttr)
   let props ← instanceProps tag sig given slots stx
   modify fun st => { st with children := st.children.push { sig, slotOffset := slot, props, events, stx } }
   return ("<!---->", { nodeId := nid, childPos, slotOffset := some slot, events := #[], children := #[] })
-where
-  wrap (svg : Bool) (content : Array ViewNode) (stx : Syntax) : ViewNode :=
-    if svg then .elem "g" #[] content stx
-    else .elem "span" #[.staticAttr "style" "display:contents" stx] content stx
 
 private def lowerCompList (r : Resolvers) (tblName : Name) (schema : StoreSchema)
     (rowVar slotVar : Name) (tag : String) (attrs : Array ViewAttr) (children : Array ViewNode)
@@ -551,18 +563,7 @@ private def lowerCompList (r : Resolvers) (tblName : Name) (schema : StoreSchema
     throwErrorAt stx s!"Shief: <{tag}> does not take children"
   let some sig ← r.comp (tagName tag)
     | throwErrorAt stx s!"Shief: unknown component <{tag}>"
-  let mut given : Array (Name × Term × Syntax) := #[]
-  let mut events : Array (Nat × Term) := #[]
-  for a in attrs do
-    match a with
-    | .staticAttr k v astx => given := given.push (Name.mkSimple k, ⟨Syntax.mkStrLit v⟩, astx)
-    | .dynAttr k e astx => given := given.push (Name.mkSimple k, e, astx)
-    | .event ev e astx =>
-      let some idx := sig.events.findIdx? (·.1 == Name.mkSimple ev)
-        | throwErrorAt astx s!"Shief: <{tag}> has no event '{ev}'"
-      events := events.push (idx, e)
-    | .dynClass _ astx | .toggleClass _ _ astx | .dynProp _ _ astx | .styleProp _ _ astx =>
-      throwErrorAt astx s!"Shief: class:/prop:/style: bindings are not allowed on component <{tag}>"
+  let (given, events) ← compAttrs tag sig attrs
   let props ← instanceProps tag sig given #[] stx
   return { tableName := tblName, rowSchema := schema, rowVar, slotVar, parentSlotOffset := parentSlot,
            sig, props, events, stx }
@@ -616,37 +617,25 @@ private partial def lowerNode (r : Resolvers)
       match attr with
       | .staticAttr k v _ =>
         -- A dynamic class replaces the static one when the element is mounted
-        unless k == "class" && attrs.any (fun a => match a with | .dynClass .. => true | _ => false) do
+        unless k == "class" && attrs.any (fun a => match a with | .dyn "" "class" .. => true | _ => false) do
           staticAttrStr := staticAttrStr ++ s!" {k}=\"{escapeHtmlAttr v}\""
       | .event evName expr astx =>
         let (idx, evTag) ← registerEvent r evName expr astx
         events := events.push (idx, evTag)
-      | .toggleClass clsName expr astx =>
+      | .dyn ns k expr astx =>
         let s ← ensureSlot slot?
         slot? := some s
-        addShellBinding { slotOffset := s, sink := .classToggle clsName, plan := .val, exprs := #[expr], stx := astx }
-      | .dynClass expr astx =>
-        let s ← ensureSlot slot?
-        slot? := some s
-        bindValue s (if elemSvg then .attr "class" else .className) expr astx
-      | .dynProp propName expr astx =>
-        let s ← ensureSlot slot?
-        slot? := some s
-        bindValue s (.prop propName) expr astx
-      | .dynAttr "ref" expr _ =>
-        unless expr.raw.isIdent do
-          throwErrorAt expr "Shief: ref takes a name, as in ref=\{canvas}"
-        let s ← ensureSlot slot?
-        slot? := some s
-        modify fun st => { st with refs := st.refs.push (expr.raw.getId, s) }
-      | .dynAttr attrName expr astx =>
-        let s ← ensureSlot slot?
-        slot? := some s
-        bindValue s (.attr attrName) expr astx
-      | .styleProp propName expr astx =>
-        let s ← ensureSlot slot?
-        slot? := some s
-        bindValue s (.style propName) expr astx
+        match ns, k with
+        | "", "ref" =>
+          unless expr.raw.isIdent do
+            throwErrorAt expr "Shief: ref takes a name, as in ref=\{canvas}"
+          modify fun st => { st with refs := st.refs.push (expr.raw.getId, s) }
+        | "class", c =>
+          addShellBinding { slotOffset := s, sink := .classToggle c, plan := .val, exprs := #[expr], stx := astx }
+        | "", "class" => bindValue s (if elemSvg then .attr "class" else .className) expr astx
+        | "prop", k => bindValue s (.prop k) expr astx
+        | "style", k => bindValue s (.style k) expr astx
+        | _, k => bindValue s (.attr k) expr astx
 
     -- A `<For>` that is its element's only child owns it (and is cleared with one op);
     let forOf (fch : ViewNode) (anchor? : Option Nat) : LowerM CompListBinding := do

@@ -394,12 +394,6 @@ private def CompSpec.locals (spec : CompSpec) : Array (Name × Term) :=
   (spec.props ++ spec.signals ++ spec.memos).map (fun r => (r.name, r.ty)) ++
     spec.ctxUses.map fun (n, d) => (n, (mkCIdent d.ref.ty : Term))
 
-/-- One element around several nodes (or a component, or text): `<g>` in SVG, otherwise a
-    `<span style="display:contents">`. -/
-private def wrapNodes (inSvg : Bool) (nodes : Array ViewNode) (stx : Syntax) : ViewNode :=
-  if inSvg then .elem "g" #[] nodes stx
-  else .elem "span" #[.staticAttr "style" "display:contents" stx] nodes stx
-
 private def arrayRowSchema (locals : Array (Name × Term)) (e : Term) : CommandElabM StoreSchema := do
   let row? ← liftTermElabM do
     let decls := locals.map fun (n, ty) => (n, fun (_ : Array Expr) => elabType ty)
@@ -623,12 +617,8 @@ private partial def rowNode : ViewNode → RowM ViewNode
   | .elem tag attrs chs s => do
     let attrs ← attrs.mapM fun a => match a with
       | .staticAttr .. => pure a
-      | .dynAttr "ref" _ astx => throwErrorAt astx "Shief: ref is not supported in a <For> row"
-      | .dynAttr k e astx => return .dynAttr k (← rowExpr e) astx
-      | .dynClass e astx => return .dynClass (← rowExpr e) astx
-      | .toggleClass c e astx => return .toggleClass c (← rowExpr e) astx
-      | .dynProp p e astx => return .dynProp p (← rowExpr e) astx
-      | .styleProp p e astx => return .styleProp p (← rowExpr e) astx
+      | .dyn "" "ref" _ astx => throwErrorAt astx "Shief: ref is not supported in a <For> row"
+      | .dyn ns k e astx => return .dyn ns k (← rowExpr e) astx
       | .event ev h astx => do
         let payload : CommandElabM (Option Name) :=
           if isCompTag tag then do
@@ -659,23 +649,23 @@ private def rowComponent (spec : CompSpec) (inSvg : Bool) (tbl rowVar slotVar : 
     let some sf := t.schema.findField? f | throwErrorAt fstx s!"Shief: unknown field '{f}'"
     let n := rowFieldLocal rowVar f
     props := props.push (prop n (mkCIdent sf.ty))
-    attrs := attrs.push (.dynAttr (str n) (mkIdent (rowVar ++ f)) fstx)
+    attrs := attrs.push (.dyn "" (str n) (mkIdent (rowVar ++ f)) fstx)
   if g.usesRow then
     let n := rowAllLocal rowVar
     props := props.push (prop n (mkCIdent t.schema.fullName))
-    attrs := attrs.push (.dynAttr (str n) (mkIdent rowVar) fstx)
+    attrs := attrs.push (.dyn "" (str n) (mkIdent rowVar) fstx)
   if g.usesSlot then
     props := props.push (prop (slotLocal slotVar) (← `(UInt32)))
-    attrs := attrs.push (.dynAttr (str (slotLocal slotVar)) (mkIdent (slotVar ++ `raw)) fstx)
+    attrs := attrs.push (.dyn "" (str (slotLocal slotVar)) (mkIdent (slotVar ++ `raw)) fstx)
   let rs := spec.props ++ spec.signals ++ spec.memos
   for n in g.reactives do
     let some r := rs.find? (·.name == n) | continue
     props := props.push (prop n r.ty)
-    attrs := attrs.push (.dynAttr (str n) (mkIdent n) fstx)
+    attrs := attrs.push (.dyn "" (str n) (mkIdent n) fstx)
   for e in g.sels, i in [:g.sels.size] do
     let n := Name.mkSimple s!"sel✝{i}"
     props := props.push (prop n (← `(Bool)))
-    attrs := attrs.push (.dynAttr (str n) e fstx)
+    attrs := attrs.push (.dyn "" (str n) e fstx)
   for (en, h) in g.handlers do
     attrs := attrs.push (.event en h fstx)
   let row : CompSpec := {
@@ -1902,25 +1892,6 @@ private def inferParams (t : TemplateDecl) (propTys : Array (Name × Expr)) (giv
         throwErrorAt ref s!"Shief: can't tell '{t.params[i]!}' of <{t.fullName.componentsRev.head!}> from the props given"
       return v
 
-private partial def mapViewTerms (f : Syntax → Syntax) (handlers : Bool := true) : ViewNode → ViewNode
-  | .text v s => .text v s
-  | .splice e s => .splice ⟨f e⟩ s
-  | .showNode c chs s => .showNode ⟨f c⟩ (chs.map (mapViewTerms f handlers)) s
-  | .forNode e k? rv sv chs s => .forNode ⟨f e⟩ (k?.map (⟨f ·⟩)) rv sv (chs.map (mapViewTerms f handlers)) s
-  | .slot n s => .slot n s
-  | .scopedSlot n args s => .scopedSlot n (args.map fun (k, e) => (k, ⟨f e⟩)) s
-  | .fill n chs s => .fill n (chs.map (mapViewTerms f handlers)) s
-  | .elem tag attrs chs s =>
-    let attrs := attrs.map fun
-      | .staticAttr k v a => .staticAttr k v a
-      | .dynAttr k e a => .dynAttr k ⟨f e⟩ a
-      | .dynClass e a => .dynClass ⟨f e⟩ a
-      | .toggleClass c e a => .toggleClass c ⟨f e⟩ a
-      | .dynProp p e a => .dynProp p ⟨f e⟩ a
-      | .styleProp p e a => .styleProp p ⟨f e⟩ a
-      | .event ev e a => .event ev (if handlers then ⟨f e⟩ else e) a
-    .elem tag attrs (chs.map (mapViewTerms f handlers)) s
-
 private partial def renameArgs (args : Array Name) (v : Name) (stx : Syntax) : Syntax :=
   match stx with
   | .ident _ _ val _ => if args.contains val.getRoot then mkIdentFrom stx (v ++ val) else stx
@@ -1946,7 +1917,7 @@ private def contentComponent (parent : CompSpec) (scopes : Array (Name × Name �
     addTypeAbbrev n ty
     fields := fields.push { name := x, ty := n }
   let schema : StoreSchema := { fullName := genFull, shortName := genName, fields }
-  let body := body.map (mapViewTerms (renameArgs (args.map (·.1)) argVar))
+  let body := body.map (ViewNode.mapTerms (renameArgs (args.map (·.1)) argVar))
   let prop (n : Name) (ty : Term) : Reactive :=
     { name := n, ty, field := fld "sig_" n, bit := 0, isProp := true, stx := ref }
   -- The rows of the `<For>`s around the use are read like the user's props: `row.f` as
@@ -1958,7 +1929,7 @@ private def contentComponent (parent : CompSpec) (scopes : Array (Name × Name �
       scopeProps := scopeProps.push (prop (rowFieldLocal rv f.name) (mkCIdent f.ty), ident (rv ++ f.name))
     scopeProps := scopeProps.push (prop (rowAllLocal rv) (mkCIdent tbl.rowTy), ident rv)
     scopeProps := scopeProps.push (prop sv (mkCIdent ``Shief.Runtime.SlotId), ident sv)
-  let body := body.map (mapViewTerms (handlers := false) fun stx =>
+  let body := body.map (ViewNode.mapTerms (handlers := false) fun stx =>
     scopes.foldl (fun s (rv, _, _) => renameRowFields rv s) stx)
   let parent := { parent with props := parent.props ++ scopeProps.map (·.1) }
   let b := match body with
@@ -2020,9 +1991,9 @@ private partial def plumbInstance (spec : CompSpec) (uses : Array ScopedUse) : C
     for x in u.args do
       let some (_, e) := args.find? (·.1 == str x)
         | throwErrorAt s s!"Shief: <Slot name=\"{n}\"> needs {x}=\{…}"
-      attrs := attrs.push (.dynAttr (str (rowFieldLocal argVar x)) e s)
+      attrs := attrs.push (.dyn "" (str (rowFieldLocal argVar x)) e s)
     for (r, _, _) in u.passes do
-      attrs := attrs.push (.dynAttr (str r) (mkIdent (passProp n r)) s)
+      attrs := attrs.push (.dyn "" (str r) (mkIdent (passProp n r)) s)
     for e in u.events, k in [:u.events.size] do
       attrs := attrs.push (.event (str e.name) (mkIdent (fwdActionOf n k)) s)
     return #[.elem (str u.comp) attrs #[] s]
@@ -2090,7 +2061,7 @@ partial def instantiate (spec : CompSpec) (scopes : Array (Name × Name × Table
     | _ => none
   let vals ← if t.params.isEmpty then pure #[] else do
     let propTys ← templateTypes t (props.map (·.2))
-    let given := attrs.filterMap fun | .dynAttr k e _ => some (Name.mkSimple k, e) | _ => none
+    let given := attrs.filterMap fun | .dyn "" k e _ => some (Name.mkSimple k, e) | _ => none
     let locals := scopes.foldl (fun acc (rv, sv, tbl) =>
       acc ++ #[(rv, (mkCIdent tbl.rowTy : Term)), (sv, (mkCIdent ``Shief.Runtime.SlotId : Term))]) spec.locals
     inferParams t ((props.map (·.1)).zip propTys) given locals stx
@@ -2136,7 +2107,7 @@ partial def instantiate (spec : CompSpec) (scopes : Array (Name × Name × Table
   let mut attrs := attrs
   for u in uses do
     for (r, _, v) in u.passes do
-      attrs := attrs.push (.dynAttr (str (passProp u.slot r)) v stx)
+      attrs := attrs.push (.dyn "" (str (passProp u.slot r)) v stx)
     for h in u.handlers, k in [:u.handlers.size] do
       attrs := attrs.push (.event (str (outEventOf u.slot k)) h stx)
   return .elem (str instFull) attrs rest stx
