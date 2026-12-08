@@ -105,58 +105,21 @@ structure EventDecl where
 private def lit (n : Nat) : Term := ⟨Syntax.mkNumLit (toString n)⟩
 private def u64Lit (n : UInt64) : CommandElabM Term := `(($(lit n.toNat) : UInt64))
 private def fld (pfx : String) (n : Name) : Name := Name.mkSimple (pfx ++ n.toString)
-/-! ### Dirty bits: one `UInt64` for up to 63 reactives (bit 63: something below needs a flush); with more, word 0 keeps 62, bit 62 says an extra word (`dirty1`, …) is dirty. -/
+/-! ### Dirty bits: one `UInt64`; reactive `i` has bit `min i 62` (reactives from 62 on share
+    one), bit 63 says something below needs a flush. -/
 
-private abbrev Mask := Array UInt64
+private abbrev Mask := UInt64
 
-private def wordCount (n : Nat) : Nat := if n ≤ 63 then 1 else 1 + (n - 62 + 63) / 64
-
-private def bitPos (n i : Nat) : Nat × Nat :=
-  if n ≤ 63 || i < 62 then (0, i) else (1 + (i - 62) / 64, (i - 62) % 64)
-
-/-- Bit 62 of word 0 when there are extra words: one of them is dirty. -/
-private def extBit : UInt64 := (1 : UInt64) <<< 62
-
-private def Mask.zero (n : Nat) : Mask := Array.replicate (wordCount n) 0
-private def Mask.isZero (m : Mask) : Bool := m.all (· == 0)
-private def Mask.or (a b : Mask) : Mask := a.zipWith (· ||| ·) b
-private def Mask.add (n : Nat) (m : Mask) (i : Nat) : Mask :=
-  let (w, b) := bitPos n i
-  m.modify w (· ||| ((1 : UInt64) <<< b.toUInt64))
-
-private def bitOf (n : Nat) (r : Reactive) : Mask := (Mask.zero n).add n r.bit
+private def bitOf (r : Reactive) : Mask := (1 : UInt64) <<< (min r.bit 62).toUInt64
 
 private def depMask (rs : Array Reactive) (e : Term) : Mask :=
   let ids := collectSyntaxIdents e.raw
-  rs.foldl (fun m r => if ids.contains r.name then m.add rs.size r.bit else m) (Mask.zero rs.size)
+  rs.foldl (fun m r => if ids.contains r.name then m ||| bitOf r else m) 0
 
-private def dirtyField (k : Nat) : Name := if k == 0 then `dirty else Name.mkSimple s!"dirty{k}"
+private def maskTest (m : Mask) : CommandElabM Term := do `((mask &&& $(← u64Lit m)) != 0)
 
-private def maskVar (k : Nat) : Ident := mkIdent (if k == 0 then `mask else Name.mkSimple s!"mask{k}")
-
-private def maskTest (m : Mask) : CommandElabM Term := do
-  let mut t? : Option Term := none
-  for w in m, k in [:m.size] do
-    if w == 0 then continue
-    let c ← `(($(maskVar k) &&& $(← u64Lit w)) != 0)
-    t? ← match t? with
-      | none => pure (some c)
-      | some t => some <$> `($t || $c)
-  return t?.getD (← `(false))
-
-private def setMarked (n : Nat) (r : Reactive) (rt v : Term) : CommandElabM Term := do
-  let (w, b) := bitPos n r.bit
-  let f := mkIdent r.field
-  let bit ← u64Lit ((1 : UInt64) <<< b.toUInt64)
-  if w == 0 then `({ $rt with $f:ident := $v, dirty := ($rt).dirty ||| $bit })
-  else
-    let d := mkIdent (dirtyField w)
-    `({ $rt with $f:ident := $v, $d:ident := ($rt).$d ||| $bit, dirty := ($rt).dirty ||| $(← u64Lit extBit) })
-
-private def markMask (n : Nat) (r : Reactive) : CommandElabM (TSyntax `Lean.Parser.Term.doSeqItem) := do
-  let (w, b) := bitPos n r.bit
-  let v := maskVar w
-  `(Lean.Parser.Term.doSeqItem| $v:ident := $v ||| $(← u64Lit ((1 : UInt64) <<< b.toUInt64)))
+private def setMarked (r : Reactive) (rt v : Term) : CommandElabM Term := do
+  `({ $rt with $(mkIdent r.field):ident := $v, dirty := ($rt).dirty ||| $(← u64Lit (bitOf r)) })
 
 private def withReactives (rt : Term) (rs : Array Reactive) (e : Term) : CommandElabM Term := do
   let ids := collectSyntaxIdents e.raw
@@ -963,8 +926,7 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
     let vals ← b.exprs.mapM fun e => match b.plan with
       | .pick .. => pure (e, Shape.bool)
       | _ => wireValue rs e
-    shellOps := shellOps.push { binding := b, vals, mask := b.exprs.foldl (fun m e => m.or (depMask rs e)) (Mask.zero rs.size) }
-  let nWords := wordCount rs.size
+    shellOps := shellOps.push { binding := b, vals, mask := b.exprs.foldl (fun m e => m ||| depMask rs e) 0 }
   let mut compTables : Array (TableDecl × CompListBinding) := #[]
   for t in tables do
     let compsFor := cv.compLists.filter (·.tableName == t.name)
@@ -1102,8 +1064,6 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
     for k in [:nSel] do
       fields := fields.push (← `(Parser.Command.structSimpleBinder|
         $(mkIdent (Name.mkSimple s!"selPrev_{k}")):ident : UInt32 := Shief.Runtime.INVALID_ID))
-    for k in [1:nWords] do
-      fields := fields.push (← `(Parser.Command.structSimpleBinder| $(mkIdent (dirtyField k)):ident : UInt64 := 0))
     -- Out: what an instance sends to its parent (its events, and writes to contexts it uses
     -- or passes through)
     -- (`shiefNone` keeps a one-message `Out` from being represented as its bare payload,
@@ -1142,7 +1102,7 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
         else match ctx? with
           | some c => some (ctxSetter c)
           | none => if r.isProp then some (fld "shiefSetProp_" r.name) else none
-      let marked ← setMarked rs.size r (← `(rt)) (← `(v))
+      let marked ← setMarked r (← `(rt)) (← `(v))
       if let some setter := setter? then
         elabCommand (← `(command| @[inline] def $(mkIdent setter):ident (rt : $st) (v : $ty) : $st :=
           if rt.$f == v then rt else $marked))
@@ -1318,9 +1278,9 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
       let maskT ← `(mask)
       let mut patches : Array Term := #[]
       for op in shellOps, k in [:shellOps.size] do
-        if op.mask.isZero then continue
+        if op.mask == 0 then continue
         let t ← patchTerm (← `(st)) pbT baseT #[] k op
-        patches := patches.push (← `(if ($maskT &&& $(← u64Lit op.mask[0]!)) != 0 then $t else pure ()))
+        patches := patches.push (← `(if ($maskT &&& $(← u64Lit op.mask)) != 0 then $t else pure ()))
       elabCommand (← `(command|
         def $(mkIdent `shiefPatch):ident (base pb : UInt32) (mask : UInt64) $[$pBinders]* : BaseIO Unit :=
           $(← doSeq patches)))
@@ -1347,18 +1307,18 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
     let mut flushItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
     for m in memoOrder do
       let dm := depMask rs m.memo?.get!
-      if dm.isZero then continue
+      if dm == 0 then continue
       let f := mkIdent m.field
+      let mBit ← u64Lit (bitOf m)
       let body ← withReactives curT rs m.memo?.get!
-      let markM ← markMask rs.size m
       flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
         if $(← maskTest dm) then
           let v : $(m.ty) := $body
           if v != ($cur).$f then
             $cur:ident := { $cur with $f:ident := v }
-            $markM:doSeqItem))
+            mask := mask ||| $mBit))
     for op in shellOps, k in [:shellOps.size] do
-      if op.mask.isZero then continue
+      if op.mask == 0 then continue
       let t ← patchTerm curT pbT baseT rs k op
       flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
         if $(← maskTest op.mask) then $t:term))
@@ -1367,17 +1327,17 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
       let feeds : Array (Name × Term) := c.props.map (fun (p, e) => (fld "shiefSetProp_" p, e)) ++
         c.sig.ctxNeeds.map fun x => (ctxSetter x, ctxValue x)
       -- The child is taken out of the state once: its changed props are set, then it flushes
-      let mut anyDm := Mask.zero rs.size
+      let mut anyDm : Mask := 0
       let mut pushes : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
       for (setter, e) in feeds do
         let dm := depMask rs e
-        if dm.isZero then continue
-        anyDm := anyDm.or dm
+        if dm == 0 then continue
+        anyDm := anyDm ||| dm
         let v ← withReactives curT rs e
         pushes := pushes.push (← `(Lean.Parser.Term.doSeqItem|
           if $(← maskTest dm) then c := $(childFn c.sig setter) c $v))
       let isDirty := childFn c.sig `shiefIsDirty
-      let cond ← if anyDm.isZero then `($isDirty ($cur).$cf)
+      let cond ← if anyDm == 0 then `($isDirty ($cur).$cf)
         else `($(← maskTest anyDm) || $isDirty ($cur).$cf)
       flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
         if $cond then
@@ -1392,7 +1352,7 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
       -- Props that aren't selectors, pushed in one pass over the live instances. The pass's
       -- function closes over nothing (so `mapLive` is specialized to it): it reads the
       -- parent's reactives from `env.st` and which props changed from `env.flags`.
-      let mut anyDm := Mask.zero rs.size
+      let mut anyDm : Mask := 0
       let mut grpExprs : Array Term := #[]
       let mut grpFlags : Array Term := #[]
       let mut grpBits : Array Term := #[]
@@ -1403,7 +1363,7 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
         match lp.sel? with
         | some (key, k) =>
           let dm := depMask rs key
-          if dm.isZero then continue
+          if dm == 0 then continue
           let lets ← hoist curT #[key]
           let selF := mkIdent (Name.mkSimple s!"selPrev_{k}")
           let (offF, onF) ← if cl.sig.stateless then pure (← `(fun c => c), ← `(fun c => c))
@@ -1421,8 +1381,8 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
                   $selF:ident := v }))
         | none =>
           let dm := depMask rs lp.expr
-          if dm.isZero then continue
-          anyDm := anyDm.or dm
+          if dm == 0 then continue
+          anyDm := anyDm ||| dm
           if cl.sig.stateless then
             grpBits := grpBits.push (← `(if $(← maskTest dm) then $bitT else 0))
             continue
@@ -1433,7 +1393,7 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
           rowBody ← `(let c := if env.flags &&& $flag != 0 then $setter c $v else c; $rowBody)
       let orAll (ts : Array Term) : CommandElabM Term := do
         ts.foldlM (fun acc b => `($acc ||| $b)) (← `((0 : UInt32)))
-      unless anyDm.isZero do
+      unless anyDm == 0 do
         let pass ← if cl.sig.stateless then
             `(kc.mapLive () (fun _ _ _ _ c => c) $(← orAll grpBits))
           else do
@@ -1455,7 +1415,7 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
       if src.isAnonymous then continue
       let r := (rs.find? (·.name == src)).get!
       flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-        if $(← maskTest (bitOf rs.size r)) then
+        if $(← maskTest (bitOf r)) then
           let ((), c) ← $(mkIdent (t.name ++ act)):ident $cur
           $cur:ident := c))
     for (t, cl) in compTables, li in [:compTables.size] do
@@ -1482,19 +1442,14 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
           $cur:ident := { $cur with $tf:ident := default }
           let kc ← (($flushFn) kc)
           $cur:ident := { $cur with $tf:ident := kc }))
-    let mut maskInits : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-    let mut clearT ← `({ $cur with dirty := 0 })
-    for k in [:nWords] do
-      maskInits := maskInits.push (← `(Lean.Parser.Term.doSeqItem| let mut $(maskVar k):ident := rt.$(mkIdent (dirtyField k))))
-      if k > 0 then clearT ← `({ $clearT with $(mkIdent (dirtyField k)):ident := 0 })
     elabCommand (← `(command|
       def $iFlush:ident (rt : $st) : BaseIO $st := do
         let pb := rt.pBase
         let base := rt.base.raw
         let mut $cur:ident := rt
-        $[$maskInits]*
+        let mut mask := rt.dirty
         $[$flushItems]*
-        return $clearT))
+        return { $cur with dirty := 0 }))
     let propBinders ← (props ++ ctxRs.map fun r => (rs.find? (·.field == r.field)).get!).mapM fun p =>
       `(bracketedBinder| ($(mkIdent p.name) : $(p.ty)))
     let mut mountItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
@@ -1550,8 +1505,6 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
     for lps in listProps do
       for lp in lps do
         if let some (key, _) := lp.sel? then stateVals := stateVals.push (← `(($key : UInt32)))
-    for _ in [1:nWords] do
-      stateVals := stateVals.push (← `(0))
     let mountTail ← if mount?.isSome then
         `(Lean.Parser.Term.doSeqItem| let st ← (do
             let ((), st) ← $(mkIdent `shiefOnMount):ident st

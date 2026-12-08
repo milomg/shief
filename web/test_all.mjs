@@ -1334,7 +1334,7 @@ async function runWideTests(results) {
     return "meter 3";
   });
 
-  await runCase("Wide", "4. one click patches only its own text", async () => {
+  await runCase("Wide", "4. a click past bit 62 (shared dirty bit)", async () => {
     resetDomStats();
     click(b(65));
     assert(text(b(65)) === "1" && text($("#total")) === "10", "b65 + total");

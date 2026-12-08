@@ -370,9 +370,9 @@ generates the hooks (how an instance is mounted, refreshed and unmounted):
   instances. A component's tags are its handlers, then a fixed range for each static child,
   then one tag per list; a list's instances number their tags from 0.
 - Dirty tracking is one `UInt64` per instance, with one bit per prop, context, signal and
-  memo. Bit 63 means "a child or list instance needs a flush". A component with more than
-  63 of them has more words: the first holds 62, bit 62 says "a later word is dirty", and
-  the later words hold 64 each. The parent flushes itself, pushes changed props and
+  memo. Bit 63 means "a child or list instance needs a flush". Reactives from the 63rd on
+  share bit 62, so in a component with that many a change to one of them also re-checks the
+  others' bindings. The parent flushes itself, pushes changed props and
   contexts into children, then flushes the dirty children. A list keeps a queue of dirty
   slots with a mask per slot; for a stateless row the mask is the row's whole dirty state.
 - A child is mounted at a `<!---->` anchor comment and inserted before it.
@@ -491,7 +491,7 @@ and zooming change one `transform` attribute. Moving a shape changes only that s
 | `Examples/Nested.lean`, `Examples/Widgets/Card.lean` | slots (default, named, inside `<Show>`, passed on) and nested `<For>` over row arrays |
 | `Examples/Tree.lean` | components that render themselves, and recursion through slot content |
 | `Examples/Catalog.lean`, `Examples/Widgets/DataList.lean` | templates: generic components, slots that pass values, content in a `<For>` |
-| `Examples/Wide.lean` | a component with more than 63 reactive values (generated) |
+| `Examples/Wide.lean` | a component with more than 62 reactive values, which share a dirty bit (generated) |
 | `Examples/Whiteboard.lean`, `Examples/Whiteboard/` | infinite-canvas whiteboard: SVG, pointer, wheel and key events, contexts, components in `<For>` |
 | `docs/` | design notes: `dom-interop.md`, `unified-for.md`, `one-abstraction.md` |
 | `docs/archive/` | original design and research notes (pre-component, partly outdated) |
