@@ -355,6 +355,8 @@ structure CompSig where
   stateless    : Bool := false
   /-- Where its functions and `State` are, when not in `fullName`'s namespace -/
   api          : Name := .anonymous
+  /-- Recursive components (used through their erased interface) outside any list in its subtree -/
+  staticRecs   : Array Name := #[]
   deriving Inhabited
 
 def CompSig.apiNs (s : CompSig) : Name := if s.api.isAnonymous then s.fullName else s.api

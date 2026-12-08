@@ -320,11 +320,17 @@ private partial def matchSelector? (slotVar : Name) (e : Term) : Option Term :=
 /-! ### Components being defined: its own name resolves to a provisional signature so a component can render itself. -/
 
 initialize shiefPendingRef : IO.Ref (Array CompSig) ← IO.mkRef #[]
+/-- The component being elaborated plainly; naming it means it renders itself (`shiefRecEx`). -/
+initialize shiefDefiningRef : IO.Ref Name ← IO.mkRef .anonymous
+initialize shiefRecEx : InternalExceptionId ← registerInternalExceptionId `shiefRendersItself
 
 def findCompSig? (currNs query : Name) : CommandElabM (Option CompSig) := do
   let pending ← shiefPendingRef.get
   if let some s := resolveIn pending (·.fullName) (·.fullName.componentsRev.head!) currNs query then
     return some s
+  let defining ← shiefDefiningRef.get
+  if !defining.isAnonymous && (resolveIn #[defining] id (·.componentsRev.head!) currNs query).isSome then
+    throw (.internal shiefRecEx)
   return (findComp? (← getEnv) currNs query).map (·.sig)
 
 /-! ### Component specs: what `elabSpec` turns into declarations (inline `<For>` bodies become row specs first). -/
@@ -856,17 +862,16 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
     comp := fun n => findCompSig? currNs n
     event := fun n => pure ((findEvent? env currNs n.toName).map (·.fullName)) }
   let cv ← lowerView resolve (tables.map fun t => (t.name, t.schema)) viewNode spec.svgRoot
-  for c in cv.children do
-    if c.sig.fullName == fullName then
-      throwErrorAt c.stx s!"Shief: <{short}> renders itself outside a <For> or <Show>, which never ends"
+  let staticRecs := cv.children.foldl (init := #[]) fun acc c =>
+    (if c.sig.api.isAnonymous then acc else acc.push c.sig.fullName) ++ c.sig.staticRecs
+  if staticRecs.contains fullName then
+    throwErrorAt stx s!"Shief: <{short}> renders itself outside a <For> or <Show>, which never ends"
   let mut ctxNeeds : Array CtxRef := ctxUses.map (·.2.ref)
   for c in (cv.children.map (·.sig.ctxNeeds) ++ cv.compLists.map (·.sig.ctxNeeds)).flatten do
     unless provides.any (·.1.ref.id == c.id) || ctxNeeds.any (·.id == c.id) do
       ctxNeeds := ctxNeeds.push c
   if let some pre := spec.predeclared? then
-    unless ctxNeeds.all (fun c => pre.any (·.id == c.id)) do
-      throwErrorAt stx s!"Shief: internal error: '{short}' needs contexts {ctxNeeds.map (·.id)}, planned {pre.map (·.id)}"
-    ctxNeeds := pre
+    ctxNeeds := pre ++ ctxNeeds.filter fun c => !pre.any (·.id == c.id)
   -- Context writes: our own (`c.set` / `c.modify` in actions) plus the subtree's. One we
   -- provide must be provided by a bare signal, which the write then sets.
   let bodyIds := (actions.map (·.body.raw) ++ mount?.toArray.map (·.raw)).foldl
@@ -1000,7 +1005,7 @@ private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
     fullName, handlerCount := nextTag
     props := props.map (·.name)
     events := ← events.mapM fun e => do pure (e.name, ← e.payload.mapM resolveGlobalConstNoOverload)
-    ctxNeeds, ctxWrites, stateless
+    ctxNeeds, ctxWrites, stateless, staticRecs
   }
   let childTypes := (cv.children.map (·.sig.fullName) ++ compTables.map (·.2.sig.fullName)).foldl
     (fun acc n => if acc.contains n then acc else acc.push n) #[]
@@ -2067,183 +2072,44 @@ partial def instantiate (spec : CompSpec) (scopes : Array (Name × Name × Table
 
 end
 
-/-! ### Components that render themselves: contexts are planned from the views; handler tags are
-    learnt by elaborating once and discarding the result. -/
+/-! ### Components that render themselves: elaborated plainly until the view names the
+    component, then again through its erased interface, from a guess at its contexts and
+    handler tags, until what elaboration finds matches the guess. -/
 
-private inductive Kid where
-  | self
-  | tmpl (t : TemplateDecl)
-  | known (s : CompSig)
-  deriving Inhabited
-
-private structure SelfShape where
-  uses     : Array CtxRef := #[]
-  writes   : Array CtxRef := #[]
-  provides : Array CtxRef := #[]
-  kids     : Array (Kid × Bool) := #[]
-  deriving Inhabited
-
-private def ctxWritesOf (uses : Array (Name × CtxDecl)) (bodies : Array Syntax) : Array CtxRef :=
-  let ids := bodies.foldl (fun acc b => collectSyntaxIdents b acc) #[]
-  uses.filterMap fun (n, d) =>
-    if ids.contains (n ++ `set) || ids.contains (n ++ `modify) then some d.ref else none
-
-private def templateView (t : TemplateDecl) : CommandElabM (Option ViewNode × Array String) := do
-  let (_, cls) ← templateParts t
-  let mut view? := none
-  let mut scopedNames := #[]
-  for cl in cls do
-    match cl with
-    | `(shiefClause| view { $v:shiefViewNode }) => view? := some (← parseViewNode v)
-    | `(shiefClause| slot $x:ident $_:shiefSlotParam*) =>
-      scopedNames := scopedNames.push (if x.getId == `default then defaultSlot else x.getId.toString)
-    | _ => pure ()
-  return (view?, scopedNames)
-
-private partial def slotOutside (n : String) : ViewNode → Bool
-  | .slot m _ | .scopedSlot m _ _ => m == n
-  | .elem _ _ chs _ | .fill _ chs _ => chs.any (slotOutside n)
-  | _ => false
-
-private partial def viewKids (self : Name) (ns : Name) (v : ViewNode) : CommandElabM (Array (Kid × Bool)) := do
-  let env ← getEnv
-  let rec go (static : Bool) : ViewNode → StateT (Array (Kid × Bool)) CommandElabM Unit
-    | .elem tag _ chs _ => do
-      -- Where content for slot `n` ends up: the user's (static where the tag is), or for a
-      -- scoped slot of a template, in a component where the template puts that slot
-      let mut contentStatic : String → Bool := fun _ => static
-      if isCompTag tag then
-        let q := tagName tag
-        if (resolveIn #[self] id (·.componentsRev.head!) ns q).isSome then
-          modify (·.push (.self, static))
-        else if let some t := findTemplate? env ns q then
-          modify (·.push (.tmpl t, static))
-          let (tv?, scopedNames) ← templateView t
-          contentStatic := fun n => static && (!scopedNames.contains n || tv?.any (slotOutside n))
-        else if let some d := findComp? env ns q then
-          modify (·.push (.known d.sig, static))
-      for c in chs do
-        match c with
-        | .fill n cs _ => for c' in cs do go (contentStatic n) c'
-        | c => go (contentStatic defaultSlot) c
-    | .showNode _ chs _ | .forNode _ _ _ _ chs _ => do for c in chs do go false c
-    | .fill _ chs _ => do for c in chs do go static c
-    | _ => pure ()
-  let ((), kids) ← (go true v).run #[]
-  return kids
-
-private def templateShape (self : Name) (t : TemplateDecl) : CommandElabM SelfShape :=
-  withScope (fun sc => { sc with currNamespace := t.ns, openDecls := t.opens }) do
-    let (_, cls) ← templateParts t
-    let env ← getEnv
-    let mut uses : Array (Name × CtxDecl) := #[]
-    let mut provides : Array CtxRef := #[]
-    let mut bodies : Array Syntax := #[]
-    for cl in cls do
-      match cl with
-      | `(shiefClause| context $x:ident) =>
-        if let some d := findCtx? env t.ns x.getId then uses := uses.push (x.getId, d)
-      | `(shiefClause| provide $x:ident := $_) =>
-        if let some d := findCtx? env t.ns x.getId then provides := provides.push d.ref
-      | `(shiefClause| action $_:ident $_:shiefParam* := $b) => bodies := bodies.push b
-      | `(shiefClause| mount := $b) => bodies := bodies.push b
-      | _ => pure ()
-    let (view?, _) ← templateView t
-    let kids ← match view? with
-      | some v => viewKids self t.ns v
-      | none => pure #[]
-    return { uses := uses.map (·.2.ref), provides, writes := ctxWritesOf uses bodies, kids }
-
-private partial def shapesOf (self ns : Name) (spec : CompSpec) : CommandElabM (Array SelfShape × Array Name) := do
-  let s : SelfShape := {
-    uses := spec.ctxUses.map (·.2.ref), provides := spec.provides.map (·.1.ref)
-    writes := ctxWritesOf spec.ctxUses (spec.actions.map (·.body.raw) ++ spec.mount?.toArray.map (·.raw))
-    kids := ← viewKids self ns spec.view }
-  let tmpls (s : SelfShape) := s.kids.filterMap fun | (.tmpl t, _) => some t | _ => none
-  let mut shapes := #[s]
-  let mut names : Array Name := #[self]
-  let mut todo := tmpls s
-  while h : todo.size > 0 do
-    let t := todo[todo.size - 1]
-    todo := todo.pop
-    if names.contains t.fullName then continue
-    let ts ← templateShape self t
-    shapes := shapes.push ts
-    names := names.push t.fullName
-    todo := todo ++ tmpls ts
-  return (shapes, names)
-
-private partial def rendersSelf (shapes : Array SelfShape) (names : Array Name) (staticOnly : Bool) : Bool :=
-  let rec reach (fuel : Nat) (kids : Array (Kid × Bool)) : Bool :=
-    match fuel with
-    | 0 => false
-    | fuel + 1 => kids.any fun (k, st) =>
-        !(staticOnly && !st) && match k with
-        | .self => true
-        | .tmpl t => reach fuel (shapes[(names.findIdx? (· == t.fullName)).getD 0]!).kids
-        | .known _ => false
-  reach (shapes.size + 1) shapes[0]!.kids
-
-private def planContexts (shapes : Array SelfShape) (names : Array Name) : Array CtxRef × Array CtxRef := Id.run do
-  let mut needs := shapes.map (·.uses)
-  let mut writes := shapes.map (·.writes)
-  let mut changed := true
-  while changed do
-    changed := false
-    for s in shapes, i in [:shapes.size] do
-      let provided (c : CtxRef) : Bool := s.provides.any (·.id == c.id)
-      let mut n := needs[i]!
-      let mut w := writes[i]!
-      for (k, _) in s.kids do
-        let (kn, kw) := match k with
-          | .self => (needs[0]!, writes[0]!)
-          | .tmpl t => let j := (names.findIdx? (· == t.fullName)).getD 0; (needs[j]!, writes[j]!)
-          | .known sig => (sig.ctxNeeds, sig.ctxWrites)
-        for c in kn do
-          unless provided c || n.any (·.id == c.id) do
-            n := n.push c
-            changed := true
-        for c in kw do
-          unless provided c || w.any (·.id == c.id) do
-            w := w.push c
-            changed := true
-      needs := needs.set! i n
-      writes := writes.set! i w
-  return (needs[0]!, writes[0]!)
-
-/-- Elaborates a component (and its generated rows), through its erased interface if it
-    renders itself (see above). -/
 private def elabRec (spec : CompSpec) : CommandElabM Unit := do
-  let ns ← getCurrNamespace
-  let name := ns ++ spec.nameId.getId
-  let (shapes, names) ← shapesOf name ns spec
-  unless rendersSelf shapes names false do return ← elabPlain spec
+  let name := (← getCurrNamespace) ++ spec.nameId.getId
+  let st0 ← get
+  let outer ← shiefDefiningRef.get
+  let recursive ← try
+      shiefDefiningRef.set name
+      elabPlain spec
+      pure false
+    catch
+      | .internal id _ => if id == shiefRecEx then pure true else throw (.internal id)
+      | e => throw e
+    finally shiefDefiningRef.set outer
+  unless recursive do return
+  set st0
   if spec.manifest?.isSome then throwErrorAt spec.stx "Shief: a shief_app can't render itself"
-  if rendersSelf shapes names true then
-    throwErrorAt spec.stx s!"Shief: <{spec.nameId.getId}> renders itself outside a <For> or <Show>, which never ends"
-  let (needs, writes) := planContexts shapes names
   let events ← spec.events.mapM fun e => do pure (e.name, ← e.payload.mapM resolveGlobalConstNoOverload)
-  let sig0 : CompSig := { fullName := name, api := name ++ `shiefRec, props := spec.props.map (·.name), events
-                          handlerCount := 0, ctxNeeds := needs, ctxWrites := writes }
-  let elabOnce (sig : CompSig) : CommandElabM CompSig := do
-    shiefPendingRef.modify (·.push sig)
-    declareErased spec sig
-    let mut got := sig
-    for s in ← expandSpec { spec with predeclared? := some needs } do
-      got ← elabSpec s
-    return got
+  let mut sig : CompSig := { fullName := name, api := name ++ `shiefRec, props := spec.props.map (·.name), events
+                             handlerCount := 0, ctxNeeds := spec.ctxUses.map (·.2.ref) }
   let saved ← shiefPendingRef.get
   try
-    let st ← get
-    let sig := { sig0 with handlerCount := (← elabOnce sig0).handlerCount }
-    set st
-    shiefPendingRef.set saved
-    let got ← elabOnce sig
-    unless got.handlerCount == sig.handlerCount do
-      throwErrorAt spec.stx s!"Shief: internal error: '{name}' has {got.handlerCount} handler tags, planned {sig.handlerCount}"
-    unless got.ctxWrites.all fun c => writes.any (·.id == c.id) do
-      throwErrorAt spec.stx s!"Shief: internal error: '{name}' writes contexts {got.ctxWrites.map (·.id)}, planned {writes.map (·.id)}"
-    defineErased spec sig
+    for _ in [:6] do
+      let st ← get
+      shiefPendingRef.set (saved.push sig)
+      declareErased spec sig
+      let mut got := sig
+      for s in ← expandSpec { spec with predeclared? := some sig.ctxNeeds } do
+        got ← elabSpec s
+      let writes := sig.ctxWrites ++ got.ctxWrites.filter fun c => !sig.ctxWrites.any (·.id == c.id)
+      if got.handlerCount == sig.handlerCount && got.ctxNeeds.size == sig.ctxNeeds.size &&
+          writes.size == sig.ctxWrites.size then
+        return ← defineErased spec sig
+      set st
+      sig := { sig with handlerCount := got.handlerCount, ctxNeeds := got.ctxNeeds, ctxWrites := writes }
+    throwErrorAt spec.stx s!"Shief: <{spec.nameId.getId}> renders itself outside a <For> or <Show>, which never ends"
   finally
     shiefPendingRef.set saved
 
