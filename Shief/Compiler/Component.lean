@@ -226,6 +226,19 @@ private partial def tagSearch (arms : Array (Nat × Nat × Term)) (none : Term) 
   let r ← tagSearch arms none mid hi
   `(if tag < $(lit arms[mid]!.1) then $l else $r)
 
+/-- `tagSearch` as a `do` statement, so the arms can assign the dispatcher's mutable locals. -/
+private partial def tagSearchDo (arms : Array (Nat × Nat × TSyntax ``Lean.Parser.Term.doSeq)) (lo hi : Nat)
+    : CommandElabM (TSyntax `Lean.Parser.Term.doSeqItem) := do
+  if lo ≥ hi then return ← `(Lean.Parser.Term.doSeqItem| pure ())
+  if hi - lo == 1 then
+    let (a, b, t) := arms[lo]!
+    if a == b then return ← `(Lean.Parser.Term.doSeqItem| if tag == $(lit a) then $t)
+    return ← `(Lean.Parser.Term.doSeqItem| if tag ≥ $(lit a) && tag ≤ $(lit b) then $t)
+  let mid := (lo + hi) / 2
+  let l := #[← tagSearchDo arms lo mid]
+  let r := #[← tagSearchDo arms mid hi]
+  `(Lean.Parser.Term.doSeqItem| if tag < $(lit arms[mid]!.1) then $[$l]* else $[$r]*)
+
 private def propsCmd (fs : Array (Name × Term)) : CommandElabM Syntax := do
   let binders ← fs.mapM fun (f, ty) => `(Parser.Command.structSimpleBinder| $(mkIdent f):ident : $ty)
   `(command| structure $(mkIdent `Props):ident where $[$binders]* deriving Inhabited)
@@ -1039,1184 +1052,1321 @@ private partial def shiftWalkTags (off : Nat) (w : WalkNode) : WalkNode :=
     events := w.events.map fun (idx, t, mods) => (idx, t + off, mods)
     children := w.children.map (shiftWalkTags off) }
 
-set_option maxHeartbeats 2000000 in
-set_option maxRecDepth 2000 in
-private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
-  let stx := spec.stx
-  let nameId := spec.nameId
-  let manifest? := spec.manifest?
-  let isUser := spec.isUser
-  let fullName := spec.fullName
+private abbrev DoItem := TSyntax `Lean.Parser.Term.doSeqItem
+private abbrev MatchAlt := TSyntax ``Lean.Parser.Term.matchAlt
 
-  unless isUser do
-    elabCommand (← `(command| namespace $nameId:ident))
-  try
-    let compNs ← getCurrNamespace
-    -- Before `elabModelDesc`: `ModelOut` references them.
-    for (pn, fs) in spec.payloads do
-      let binders ← fs.mapM fun (f, ty) =>
-        `(Parser.Command.structSimpleBinder| $(mkIdent f):ident : $(mkCIdent ty))
-      withEnableInfoTree false do
-        elabCommand (← `(command| structure $(mkIdent pn):ident where $[$binders]*))
+private def numbered (pfx : String) (i : Nat) : Ident := mkIdent (Name.mkSimple s!"{pfx}{i}")
+private def childFn (s : CompSig) (f : Name) : Ident := mkCIdent (s.apiNs ++ f)
+private def kidFn (s : CompSig) (f : Name) : CommandElabM Term :=
+  `($(mkCIdent (``Shief.Collection.Kid ++ f)) ($(childFn s `shiefKid) ()))
+private def propsMk (s : CompSig) : Ident := mkCIdent (s.fullName ++ `Props ++ `mk)
+private def childState (s : CompSig) : Ident := childFn s `State
+private def childField (i : Nat) : Ident := numbered "child_" i
+private def kidLocal (i : Nat) : Ident := numbered "kid✝" i
+private def tblField (t : TableDecl) : Ident := mkIdent (fld "tbl_" t.name)
+private def domField (t : TableDecl) : Ident := mkIdent (fld "tblDom_" t.name)
+private def colsTy (t : TableDecl) : Ident := mkCIdent (t.rowTy ++ `Columns)
+private def rowTy (t : TableDecl) : Ident := mkCIdent t.rowTy
+private def instTy (s : CompSig) : CommandElabM Term :=
+  if s.stateless then `(Unit) else `($(childState s))
+private def vtName (t : TableDecl) : Ident := mkIdent (Name.mkSimple s!"shiefVt_{t.name}")
+private def itName (t : TableDecl) : Ident := mkIdent (Name.mkSimple s!"shiefTbl_{t.name}")
+/-- A list item's dirty bit for prop `i`; props from the 32nd on share the last bit. -/
+private def propBit (i : Nat) : Nat := 1 <<< min i 31
+private def recWordsOf (ops : Array ShellOp) : Nat × Nat :=
+  ops.foldl (fun (a, b) op => op.vals.foldl (fun (a, b) (_, sh) => let (x, y) := sh.words; (a + x, b + y)) (a, b)) (0, 0)
+private def curId : Ident := mkIdent `cur
 
-    let md : ModelDesc ← match spec.modelDesc? with
-      | some m => pure m
-      | none =>
-        let md0 : ModelDesc := {
-          fullName := compNs, stx,
-          props := spec.props.filter (·.isModel),
-          signals := spec.signals,
-          memos := spec.memos.filter (·.isModel),
-          tables := spec.tables.filter (·.isModel),
-          events := spec.events,
-          callbacks := spec.callbacks,
-          ctxUses := spec.ctxUses,
-          sharedUses := spec.sharedUses,
-          vars := spec.vars,
-          refs := spec.refs
-        }
-        withEnableInfoTree false <| elabModelDesc md0 (emitMarker := false)
+/-- The value a context resolves to here: the innermost override, else this component's `provide`. -/
+private def effectiveCtx (spec : CompSpec) (ov : Array (CtxRef × Term)) (c : CtxRef) : Option Term :=
+  match ov.reverse.find? (·.1.id == c.id) with
+  | some (_, e) => some e
+  | none => (spec.provides.find? (·.1.id == c.id)).map (·.2)
 
-    unless spec.actions.isEmpty do
-      let fxNs := mkIdent `Shief
-      withEnableInfoTree false do
-        for a in spec.actions do
-          let mut ty ← `($(mkIdent `ActionM) Unit)
-          let mut body := a.body
-          for (pn, pt) in a.params.reverse do
-            ty ← `($pt → $ty)
-            body ← `(fun ($(mkIdent pn) : $pt) => $body)
-          elabCommand (← `(command| open $fxNs:ident in def $(mkIdent a.name):ident : $ty := $body))
+/-- Like `effectiveCtx`, falling back to the reactive that receives the context from above. -/
+private def ctxValueIn (spec : CompSpec) (rs : Array Reactive) (ov : Array (CtxRef × Term)) (c : CtxRef) : Term :=
+  match effectiveCtx spec ov c with
+  | some e => e
+  | none => mkIdent (rs.find? (·.field == ctxField c)).get!.name
 
-    let resolve : Resolvers := {
-      comp := fun ts cs n => findCompSig? compNs n ts cs
-      event := fun ks n => do
-        let some d := findEvent? (← getEnv) compNs n.toName | return none
-        unless ks.isMissing do pushConstInfo ks d.fullName
-        return some d.fullName
-      ctx := fun cid => do
-        try some <$> resolveContext cid catch _ => pure none }
-    let cv ← lowerView resolve (spec.tables.map fun t => (t.name, t.schema)) spec.view spec.svgRoot
+/-- What `elabSpec` works out from a spec before it emits the component's declarations. -/
+private structure SpecCtx where
+  spec          : CompSpec
+  md            : ModelDesc
+  cv            : CompiledView
+  matchArmSigs  : Array (Array CompSig)
+  ctxNeeds      : Array CtxRef
+  /-- Model reactives, then view-slot props, pass-through contexts and view memos. -/
+  rs            : Array Reactive
+  viewMemoRs    : Array Reactive
+  /-- In `sig.props ++ sig.ctxNeeds` order. -/
+  orderedPropRs : Array Reactive
+  shellOps      : Array ShellOp
+  compTables    : Array (TableDecl × CompListBinding)
+  listProps     : Array (Array ListProp)
+  nSel          : Nat
+  edgeRs        : Array Reactive
+  trigPlans     : Array (Mask × Array (Nat × Bool) × Option Nat)
+  numFx         : Nat
+  cbCount       : Nat
+  childOffsets  : Array Nat
+  listOffsets   : Array Nat
+  /-- First tag and width of each match's arms. -/
+  matchOffsets  : Array (Nat × Nat)
+  usesShared    : Bool
+  isLeaf        : Bool
+  stateless     : Bool
+  sig           : CompSig
+  desc          : CompDesc
 
-    for (refId, _) in cv.refs do
-      unless md.refs.any (·.2 == refId.getId) do
-        throwErrorAt refId s!"Shief: undeclared ref '{refId.getId}' (add `ref {refId.getId}` to `shief_model`)"
+namespace SpecCtx
 
-    let matchArmSigs : Array (Array CompSig) ← cv.matchViews.mapM fun mb => do
-      let md' := spec.matchDecls[mb.matchIdx]!
-      md'.arms.mapM fun arm => do
-        let some s ← findCompSig? compNs arm.comp
-          | throwErrorAt arm.stx s!"Shief: internal error: match arm '{arm.comp}' not found"
-        pure s
+private def hasReactiveTriggers (c : SpecCtx) : Bool := c.numFx > 0
+private def ctxValueFor (c : SpecCtx) : Array (CtxRef × Term) → CtxRef → Term := ctxValueIn c.spec c.rs
+private def tmplOps (c : SpecCtx) (k : Nat) : Array ShellOp := c.shellOps.filter (·.binding.tmpl == k)
+private def reactive (c : SpecCtx) (n : Name) : Reactive := (c.rs.find? (·.name == n)).get!
 
-    let staticRecs := cv.children.foldl (init := #[]) fun acc c =>
-      (if c.sig.api.isAnonymous then acc else acc.push c.sig.fullName) ++ c.sig.staticRecs
-    if staticRecs.contains fullName then
-      throwErrorAt stx s!"Shief: <{nameId.getId}> renders itself outside a <For> or <Show>, which never ends"
+/-- `let` bindings for the reactives that `es` mention, read from `rtT`. -/
+private def hoist (c : SpecCtx) (rtT : Term) (es : Array Term) : CommandElabM (Array DoItem) := do
+  let ids := es.foldl (fun acc e => collectSyntaxIdents e.raw acc) #[]
+  c.rs.filterMapM fun r =>
+    if ids.contains r.name then do
+      let v ← readReactive rtT r
+      some <$> `(Lean.Parser.Term.doSeqItem| let $(mkIdent r.name) := $v)
+    else pure none
 
-    let effectiveCtx (ov : Array (CtxRef × Term)) (c : CtxRef) : Option Term :=
-      match (ov.reverse.find? (·.1.id == c.id)) with
-      | some (_, e) => some e
-      | none => (spec.provides.find? (·.1.id == c.id)).map (·.2)
+/-- A child prop that names one of this view's slot fragments becomes that fragment's root node. -/
+private def fragArg (c : SpecCtx) (baseT a : Term) : CommandElabM Term := do
+  match (List.range c.cv.frags.size).find? (fun k => a.raw.isIdent && a.raw.getId == fragLocal k) with
+  | some k => `(($baseT + $(lit c.cv.fragRoots[k]!)))
+  | none => pure a
 
-    let mut ctxNeeds : Array CtxRef := md.ctxUses.map (·.ref)
-    let addCtxNeed (ov : Array (CtxRef × Term)) (c : CtxRef) (acc : Array CtxRef) : Array CtxRef :=
-      if (effectiveCtx ov c).isSome || acc.any (·.id == c.id) then acc else acc.push c
-    for ch in cv.children do
-      for c in ch.sig.ctxNeeds do ctxNeeds := addCtxNeed ch.ctxOverrides c ctxNeeds
-    for cl in cv.compLists do
-      for c in cl.sig.ctxNeeds do ctxNeeds := addCtxNeed cl.ctxOverrides c ctxNeeds
-    for mb in cv.matchViews, armSigs in matchArmSigs do
-      for asig in armSigs do
-        for c in asig.ctxNeeds do ctxNeeds := addCtxNeed mb.ctxOverrides c ctxNeeds
-    if let some pre := spec.predeclared? then
-      ctxNeeds := pre ++ ctxNeeds.filter fun c => !pre.any (·.id == c.id)
+end SpecCtx
 
-    let mut ctxWrites : Array CtxRef := (md.ctxUses.filter (·.isMut)).map (·.ref)
-    let checkWrite (ov : Array (CtxRef × Term)) (c : CtxRef) (acc : Array CtxRef) : CommandElabM (Array CtxRef) := do
-      if acc.any (·.id == c.id) then return acc
-      match effectiveCtx ov c with
+/-! ### Analysis -/
+
+/-- Elaborates the payload structures, the model (unless `shief_model` already did) and the actions. -/
+private def elabModelPart (spec : CompSpec) (compNs : Name) : CommandElabM ModelDesc := do
+  -- Before `elabModelDesc`: `ModelOut` references them.
+  for (pn, fs) in spec.payloads do
+    let binders ← fs.mapM fun (f, ty) =>
+      `(Parser.Command.structSimpleBinder| $(mkIdent f):ident : $(mkCIdent ty))
+    withEnableInfoTree false do
+      elabCommand (← `(command| structure $(mkIdent pn):ident where $[$binders]*))
+  let md : ModelDesc ← match spec.modelDesc? with
+    | some m => pure m
+    | none =>
+      let md0 : ModelDesc := {
+        fullName := compNs, stx := spec.stx,
+        props := spec.props.filter (·.isModel),
+        signals := spec.signals,
+        memos := spec.memos.filter (·.isModel),
+        tables := spec.tables.filter (·.isModel),
+        events := spec.events,
+        callbacks := spec.callbacks,
+        ctxUses := spec.ctxUses,
+        sharedUses := spec.sharedUses,
+        vars := spec.vars,
+        refs := spec.refs
+      }
+      withEnableInfoTree false <| elabModelDesc md0 (emitMarker := false)
+  unless spec.actions.isEmpty do
+    let fxNs := mkIdent `Shief
+    withEnableInfoTree false do
+      for a in spec.actions do
+        let mut ty ← `($(mkIdent `ActionM) Unit)
+        let mut body := a.body
+        for (pn, pt) in a.params.reverse do
+          ty ← `($pt → $ty)
+          body ← `(fun ($(mkIdent pn) : $pt) => $body)
+        elabCommand (← `(command| open $fxNs:ident in def $(mkIdent a.name):ident : $ty := $body))
+  return md
+
+/-- The contexts the component needs from above and those it writes, after its own `provide`s and the
+overrides it passes down. -/
+private def ctxFlow (spec : CompSpec) (md : ModelDesc) (cv : CompiledView) (matchArmSigs : Array (Array CompSig)) :
+    CommandElabM (Array CtxRef × Array CtxRef) := do
+  let uses : Array (Array (CtxRef × Term) × CompSig) :=
+    cv.children.map (fun ch => (ch.ctxOverrides, ch.sig)) ++
+    cv.compLists.map (fun cl => (cl.ctxOverrides, cl.sig)) ++
+    ((cv.matchViews.zip matchArmSigs).map fun (mb, sigs) => sigs.map (mb.ctxOverrides, ·)).flatten
+  let mut needs : Array CtxRef := md.ctxUses.map (·.ref)
+  for (ov, s) in uses do
+    for c in s.ctxNeeds do
+      unless (effectiveCtx spec ov c).isSome || needs.any (·.id == c.id) do needs := needs.push c
+  if let some pre := spec.predeclared? then
+    needs := pre ++ needs.filter fun c => !pre.any (·.id == c.id)
+  let mut writes : Array CtxRef := (md.ctxUses.filter (·.isMut)).map (·.ref)
+  for (ov, s) in uses do
+    for c in s.ctxWrites do
+      if writes.any (·.id == c.id) then continue
+      match effectiveCtx spec ov c with
       | some e =>
         unless e.raw.isIdent && md.signals.any (·.name == e.raw.getId) do
           throwErrorAt e s!"Shief: a descendant writes context '{c.fullName}', so it must be provided by a signal"
-        return acc
-      | none => return acc.push c
-    for ch in cv.children do
-      for c in ch.sig.ctxWrites do ctxWrites ← checkWrite ch.ctxOverrides c ctxWrites
-    for cl in cv.compLists do
-      for c in cl.sig.ctxWrites do ctxWrites ← checkWrite cl.ctxOverrides c ctxWrites
-    for mb in cv.matchViews, armSigs in matchArmSigs do
-      for asig in armSigs do
-        for c in asig.ctxWrites do ctxWrites ← checkWrite mb.ctxOverrides c ctxWrites
+      | none => writes := writes.push c
+  return (needs, writes)
 
-    let viewSlotProps := spec.props.filter (!·.isModel)
-    let passThroughCtxs := ctxNeeds.filter fun c => !md.ctxUses.any (·.ref.id == c.id)
-    let passThroughCtxRs : Array Reactive ← passThroughCtxs.mapM fun c => do
-      pure { nameId := mkIdent (ctxHidden c), name := ctxHidden c, ty := ← ctxTyTerm c,
-             field := ctxField c, bit := 0, isProp := true, isModel := false, stx }
-    let viewMemos := spec.memos.filter (!·.isModel)
-    let mut rs : Array Reactive := md.modelRs
-    for r in viewSlotProps ++ passThroughCtxRs ++ viewMemos do
-      rs := rs.push { r with bit := rs.size, isModel := false }
-    let viewMemoRs := rs.filter fun r => !r.isModel && r.memo?.isSome
-    let ctxReactive (c : CtxRef) : Reactive := (rs.find? (·.field == ctxField c)).get!
-    let ctxValueFor (ov : Array (CtxRef × Term)) (c : CtxRef) : Term :=
-      match effectiveCtx ov c with
-      | some e => e
-      | none => mkIdent (ctxReactive c).name
+/-- Type-checks each `provide` and context override against its context's type. -/
+private def checkCtxTerms (spec : CompSpec) (cv : CompiledView) (rs : Array Reactive) : CommandElabM Unit :=
+  withEnableInfoTree false do
+    let overrides := (cv.children.map (·.ctxOverrides) ++ cv.compLists.map (·.ctxOverrides) ++
+      cv.matchViews.map (·.ctxOverrides)).flatten
+    for (c, e) in spec.provides ++ overrides do
+      let cty ← ctxTyTerm c
+      withReactiveLocals rs do
+        let tyE ← elabType cty
+        discard <| elabTermEnsuringType e tyE
+        synthesizeSyntheticMVarsNoPostponing
 
-    let hoist (rtT : Term) (es : Array Term) : CommandElabM (Array (TSyntax `Lean.Parser.Term.doSeqItem)) := do
-      let ids := es.foldl (fun acc e => collectSyntaxIdents e.raw acc) #[]
-      rs.filterMapM fun r =>
-        if ids.contains r.name then do
-          let v ← readReactive rtT r
-          some <$> `(Lean.Parser.Term.doSeqItem| let $(mkIdent r.name) := $v)
-        else pure none
+private def buildShellOps (cv : CompiledView) (rs : Array Reactive) : CommandElabM (Array ShellOp) :=
+  cv.shellBindings.mapM fun b => do
+    let vals ← b.exprs.mapM fun e => match b.plan with
+      | .pick .. => pure (e, Shape.bool)
+      | _ => wireValue rs e
+    let b := match b.sink, b.plan, vals[0]? with
+      | .attr k, .val, some (_, .bool) =>
+        if isBoolHtmlAttr k then { b with sink := .boolAttr k } else b
+      | _, _, _ => b
+    pure { binding := b, vals, mask := b.exprs.foldl (fun m e => m ||| depMask rs e) 0 }
 
-    withEnableInfoTree false do
-      for (c, e) in spec.provides do
-        let cty ← ctxTyTerm c
-        withReactiveLocals rs do
-          let tyE ← elabType cty
-          discard <| elabTermEnsuringType e tyE
-          synthesizeSyntheticMVarsNoPostponing
-      let allOverrides : Array (CtxRef × Term) :=
-        (cv.children.map (·.ctxOverrides) ++ cv.compLists.map (·.ctxOverrides) ++
-         cv.matchViews.map (·.ctxOverrides)).flatten
-      for (c, e) in allOverrides do
-        let cty ← ctxTyTerm c
-        withReactiveLocals rs do
-          let tyE ← elabType cty
-          discard <| elabTermEnsuringType e tyE
-          synthesizeSyntheticMVarsNoPostponing
+/-- Pairs each table with its `<For>` and classifies the props that `<For>` passes per row. -/
+private def planTables (spec : CompSpec) (cv : CompiledView) (rs : Array Reactive) :
+    CommandElabM (Array (TableDecl × CompListBinding) × Array (Array ListProp) × Nat) := do
+  let mut compTables : Array (TableDecl × CompListBinding) := #[]
+  for t in spec.tables do
+    let compsFor := cv.compLists.filter (·.tableName == t.name)
+    let some cl := compsFor[0]? | throwErrorAt t.stx s!"Shief: table '{t.name}' must be rendered by a <For>"
+    if compsFor.size > 1 then
+      throwErrorAt t.stx s!"Shief: table '{t.name}' must be rendered by exactly one <For>"
+    compTables := compTables.push (t, cl)
+  let mut listProps : Array (Array ListProp) := #[]
+  let mut nSel := 0
+  for (t, cl) in compTables do
+    let mut lps : Array ListProp := #[]
+    for e0 in cl.props.map (·.2) ++ cl.sig.ctxNeeds.map (ctxValueIn spec rs cl.ctxOverrides) do
+      let (fields, usesSlot, bare?) := rowSlotRefs cl.rowVar cl.slotVar e0
+      for f in fields do
+        unless t.schema.fields.any (·.name == f) do
+          throwErrorAt e0 s!"Shief: unknown field '{f}' on store '{t.schema.shortName}'"
+      let sel? := (matchSelector? cl.slotVar e0).filter fun k =>
+        let (kf, ks, kb) := rowSlotRefs cl.rowVar cl.slotVar k
+        kf.isEmpty && !ks && kb.isNone
+      match sel? with
+      | some k =>
+        lps := lps.push { expr := e0, sel? := some (k, nSel) }
+        nSel := nSel + 1
+      | none => lps := lps.push { expr := ⟨renameRowFields cl.rowVar e0.raw⟩, fields, usesSlot,
+                                  usesRow := bare?.isSome }
+    listProps := listProps.push lps
+  return (compTables, listProps, nSel)
 
-    let mut shellOps : Array ShellOp := #[]
-    for b in cv.shellBindings do
-      let vals ← b.exprs.mapM fun e => match b.plan with
-        | .pick .. => pure (e, Shape.bool)
-        | _ => wireValue rs e
-      let b := match b.sink, b.plan, vals[0]? with
-        | .attr k, .val, some (_, .bool) =>
-          if isBoolHtmlAttr k then { b with sink := .boolAttr k } else b
-        | _, _, _ => b
-      shellOps := shellOps.push { binding := b, vals, mask := b.exprs.foldl (fun m e => m ||| depMask rs e) 0 }
-
-    let mut compTables : Array (TableDecl × CompListBinding) := #[]
-    for t in spec.tables do
-      let compsFor := cv.compLists.filter (·.tableName == t.name)
-      let some cl := compsFor[0]? | throwErrorAt t.stx s!"Shief: table '{t.name}' must be rendered by a <For>"
-      if compsFor.size > 1 then
-        throwErrorAt t.stx s!"Shief: table '{t.name}' must be rendered by exactly one <For>"
-      compTables := compTables.push (t, cl)
-
-    let mut listProps : Array (Array ListProp) := #[]
-    let mut nSel := 0
-    for (t, cl) in compTables do
-      let mut lps : Array ListProp := #[]
-      for e0 in cl.props.map (·.2) ++ cl.sig.ctxNeeds.map (ctxValueFor cl.ctxOverrides) do
-        let (fields, usesSlot, bare?) := rowSlotRefs cl.rowVar cl.slotVar e0
-        for f in fields do
-          unless t.schema.fields.any (·.name == f) do
-            throwErrorAt e0 s!"Shief: unknown field '{f}' on store '{t.schema.shortName}'"
-        let sel? := (matchSelector? cl.slotVar e0).filter fun k =>
-          let (kf, ks, kb) := rowSlotRefs cl.rowVar cl.slotVar k
-          kf.isEmpty && !ks && kb.isNone
-        match sel? with
-        | some k =>
-          lps := lps.push { expr := e0, sel? := some (k, nSel) }
-          nSel := nSel + 1
-        | none => lps := lps.push { expr := ⟨renameRowFields cl.rowVar e0.raw⟩, fields, usesSlot,
-                                    usesRow := bare?.isSome }
-      listProps := listProps.push lps
-
-    -- Only reactive triggers get an `fx_j` slot; mount/unmount-only ones need none.
-    let mut edgeRs : Array Reactive := #[]
-    let mut trigPlans : Array (Mask × Array (Nat × Bool) × Option Nat) := #[]
-    let mut numFx : Nat := 0
-    for tr in spec.triggers do
-      let mut cm : Mask := 0
-      let mut edges : Array (Nat × Bool) := #[]
-      for tk in tr.triggers do
-        let (id, kind) := match tk with
-          | .change id => (id, 0)
-          | .posedge id => (id, 1)
-          | .negedge id => (id, 2)
-        let some r := rs.find? (·.name == id.getId)
-          | throwErrorAt id s!"Shief: unknown reactive '{id.getId}' in `on` trigger"
-        if isUser && r.isModel then pushConstInfo id (compNs ++ r.name)
-        if kind == 0 then
-          cm := cm ||| bitOf r
-        else
-          let eIdx ← match edgeRs.findIdx? (·.name == r.name) with
-            | some i => pure i
-            | none =>
-              let i := edgeRs.size
-              edgeRs := edgeRs.push r
-              pure i
-          let isPos := kind == 1
-          unless edges.any (fun (i, p) => i == eIdx && p == isPos) do
-            edges := edges.push (eIdx, isPos)
-      let fxIdx? ← if tr.isReactive then
-          let i := numFx; numFx := numFx + 1; pure (some i)
-        else pure none
-      trigPlans := trigPlans.push (cm, edges, fxIdx?)
-    let hasReactiveTriggers := numFx > 0
-
-    -- Local tags: callbacks are 1 .. cbCount (matching `Callback.mk tag`), then DOM handlers up to `ownTags`.
-    let cbCount := md.callbacks.size
-    let ownTags := cbCount + cv.handlers.size
-    let mut childOffsets : Array Nat := #[]
-    let mut nextTag := ownTags
-    for c in cv.children do
-      childOffsets := childOffsets.push nextTag
-      nextTag := nextTag + c.sig.handlerCount
-    let mut listOffsets : Array Nat := #[]
-    for _ in compTables do
-      listOffsets := listOffsets.push nextTag
-      nextTag := nextTag + 1
-    let mut matchOffsets : Array (Nat × Nat) := #[]
-    for armSigs in matchArmSigs do
-      let w := armSigs.foldl (fun acc s => max acc s.handlerCount) 0
-      matchOffsets := matchOffsets.push (nextTag, w)
-      nextTag := nextTag + w
-
-    let usesShared := !md.sharedUses.isEmpty ||
-      cv.children.any (·.sig.usesShared) ||
-      compTables.any (·.2.sig.usesShared) ||
-      (matchArmSigs.flatten).any (·.usesShared)
-    let isLeaf := cv.children.isEmpty && spec.tables.isEmpty && cv.matchViews.isEmpty &&
-      spec.triggers.isEmpty && cv.frags.isEmpty && !usesShared
-    let stateless := isLeaf && md.signals.isEmpty && md.memos.isEmpty && viewMemoRs.isEmpty &&
-      md.vars.isEmpty && md.refs.isEmpty && spec.provides.isEmpty && rs.size ≤ 32
-
-    let sig : CompSig := {
-      fullName, handlerCount := nextTag
-      props := (md.props ++ viewSlotProps).map (·.name)
-      events := md.events.map fun e => (e.name, e.payloadConst?)
-      ctxNeeds, ctxWrites, stateless, staticRecs, usesShared
-    }
-    let childTypes := (cv.children.map (·.sig.fullName) ++ compTables.map (·.2.sig.fullName) ++
-                       (matchArmSigs.flatten).map (·.fullName)).foldl
-      (fun acc n => if acc.contains n then acc else acc.push n) #[]
-    let tmplOps (k : Nat) : Array ShellOp := shellOps.filter (·.binding.tmpl == k)
-    let recWordsOf (ops : Array ShellOp) : Nat × Nat := ops.foldl (fun (a, b) op => op.vals.foldl (fun (a, b) (_, sh) =>
-      let (x, y) := sh.words; (a + x, b + y)) (a, b)) (0, 0)
-    let mut recWrites : Array Term := #[]
-    for op in tmplOps 0 do
-      recWrites := recWrites ++ (← valueWrites (← `(st)) rs op)
-    let (recU32, recF64) := recWordsOf (tmplOps 0)
-    let shiftTmpl (t : CompiledTemplate) : CompiledTemplate :=
-      if cbCount == 0 then t else { t with root := shiftWalkTags cbCount t.root }
-    let desc : CompDesc := {
-      sig, children := childTypes
-      js := { events := cv.events, shell := shiftTmpl cv.shellTmpl, frags := cv.frags.map shiftTmpl, css := spec.styles
-              bindings := shellOps.map fun op => {
-                tmpl := op.binding.tmpl
-                slotOffset := op.binding.slotOffset, sink := op.binding.sink, plan := op.binding.plan
-                shapes := op.vals.map (·.2) } }
-    }
-    modifyEnv (shiefCompExt.addEntry · desc)
-
-    -- InfoTree stays enabled here so go-to-definition works in trigger and callback bodies.
-    let fxNs := mkIdent `Shief
-    let am := mkIdent `ActionM
-    let mId := mkIdent `Model
-    for tr in spec.triggers, k in [:spec.triggers.size] do
-      let trId := mkIdent (Name.mkSimple s!"shiefTrigger_{k}")
-      if tr.onUnmount then
-        elabCommand (← `(command|
-          open $fxNs:ident in
-          def $trId:ident (m : $mId) : BaseIO Unit := do
-            let ((), _) ← ($(tr.body) : $am Unit) m
-            pure ()))
+/-- For each trigger: the change mask, the edges it waits on, and its `fx_j` slot. Only reactive triggers
+get a slot; mount/unmount-only ones need none. -/
+private def planTriggers (spec : CompSpec) (compNs : Name) (rs : Array Reactive) :
+    CommandElabM (Array Reactive × Array (Mask × Array (Nat × Bool) × Option Nat) × Nat) := do
+  let mut edgeRs : Array Reactive := #[]
+  let mut trigPlans : Array (Mask × Array (Nat × Bool) × Option Nat) := #[]
+  let mut numFx : Nat := 0
+  for tr in spec.triggers do
+    let mut cm : Mask := 0
+    let mut edges : Array (Nat × Bool) := #[]
+    for tk in tr.triggers do
+      let (id, kind) := match tk with
+        | .change id => (id, 0)
+        | .posedge id => (id, 1)
+        | .negedge id => (id, 2)
+      let some r := rs.find? (·.name == id.getId)
+        | throwErrorAt id s!"Shief: unknown reactive '{id.getId}' in `on` trigger"
+      if spec.isUser && r.isModel then pushConstInfo id (compNs ++ r.name)
+      if kind == 0 then
+        cm := cm ||| bitOf r
       else
-        elabCommand (← `(command|
-          open $fxNs:ident in
-          def $trId:ident (m : $mId) : BaseIO (Shief.EffectOut $mId) := Shief.runEffect $(tr.body) m))
-    for cb in md.callbacks, k in [:md.callbacks.size] do
-      let some (_, h) := spec.cbBindings.find? (·.1 == cb.name)
-        | throwErrorAt cb.nameId s!"Shief: callback '{cb.name}' is declared in `shief_model` but has no `on {cb.name} := ...` binding in `shief_view`"
-      let cbFn := mkIdent (Name.mkSimple s!"shiefCb_{k}")
-      match cb.payload with
-      | some ty =>
-        elabCommand (← `(command|
-          open $fxNs:ident in
-          @[inline] def $cbFn:ident (v : $ty) : $am Unit := Shief.PayloadHandler.deliver $h v))
-      | none =>
-        elabCommand (← `(command|
-          open $fxNs:ident in
-          @[inline] def $cbFn:ident : $am Unit := ($h : $am Unit)))
-
-    withEnableInfoTree false do
-      let st := mkIdent `State
-      let iLink := mkIdent `shiefLink
-      let iFlush := mkIdent `shiefFlush
-      let iDispatch := mkIdent `shiefDispatch
-      let iUnmount := mkIdent `shiefUnmount
-      let iBubble := mkIdent `shiefBubble
-      let iRef := mkIdent `gStateRef
-      let iInit := mkIdent `shiefLeanInit
-      let iDisp := mkIdent `shiefLeanDispatchEvent
-      let sub ← u64Lit subBit
-      let childFn (s : CompSig) (f : Name) : Ident := mkCIdent (s.apiNs ++ f)
-      let kidFn (s : CompSig) (f : Name) : CommandElabM Term :=
-        `($(mkCIdent (``Shief.Collection.Kid ++ f)) ($(childFn s `shiefKid) ()))
-      let propsMk (s : CompSig) : Ident := mkCIdent (s.fullName ++ `Props ++ `mk)
-      let fragArg (baseT a : Term) : CommandElabM Term := do
-        match (List.range cv.frags.size).find? (fun k => a.raw.isIdent && a.raw.getId == fragLocal k) with
-        | some k => `(($baseT + $(lit cv.fragRoots[k]!)))
-        | none => pure a
-      let childState (s : CompSig) : Ident := childFn s `State
-      let childField (i : Nat) : Ident := mkIdent (Name.mkSimple s!"child_{i}")
-      let tblField (t : TableDecl) : Ident := mkIdent (fld "tbl_" t.name)
-      let domField (t : TableDecl) : Ident := mkIdent (fld "tblDom_" t.name)
-      let colsTy (t : TableDecl) : Ident := mkCIdent (t.rowTy ++ `Columns)
-      let rowTy (t : TableDecl) : Ident := mkCIdent t.rowTy
-      let instTy (s : CompSig) : CommandElabM Term :=
-        if s.stateless then `(Unit) else `($(childState s))
-
-      if spec.predeclared?.isNone then
-        elabCommand (← `(command|
-          initialize $iLink:ident : IO.Ref Shief.Runtime.Link ← IO.mkRef {}))
-
-      let mut outCtors : Array (TSyntax ``Lean.Parser.Command.ctor) :=
-        #[← `(Lean.Parser.Command.ctor| | $(mkIdent `shiefNone):ident)]
-      for e in md.events do
-        outCtors := outCtors.push (← match e.payload with
-          | some ty => `(Lean.Parser.Command.ctor| | $(mkIdent e.name):ident (v : $ty))
-          | none => `(Lean.Parser.Command.ctor| | $(mkIdent e.name):ident))
-      for c in ctxNeeds do
-        outCtors := outCtors.push (← `(Lean.Parser.Command.ctor|
-          | $(mkIdent (Name.mkSimple s!"ctx_{c.id}")):ident (v : $(← ctxTyTerm c))))
-      if spec.predeclared?.isNone then
-        elabCommand (← `(command| inductive $(mkIdent `Out):ident where $[$outCtors]*))
-
-      let mut fields : Array (TSyntax ``Parser.Command.structSimpleBinder) := #[
-        ← `(Parser.Command.structSimpleBinder| model : $mId := default),
-        ← `(Parser.Command.structSimpleBinder| pBase : UInt32 := 0),
-        ← `(Parser.Command.structSimpleBinder| dirty : UInt64 := 0),
-        ← `(Parser.Command.structSimpleBinder| outbox : Array $(mkIdent `Out) := #[])]
-      for r in rs.filter (!·.isModel) do
-        fields := fields.push (← `(Parser.Command.structSimpleBinder| $(mkIdent r.field):ident : $(r.ty) := default))
-      for (t, cl) in compTables do
-        if t.isModel then
-          fields := fields.push (← `(Parser.Command.structSimpleBinder|
-            $(domField t):ident : Shief.Collection.TableDom $(← instTy cl.sig) := default))
-        else
-          fields := fields.push (← `(Parser.Command.structSimpleBinder|
-            $(tblField t):ident : Shief.Collection.KeyedComps $(colsTy t) $(← instTy cl.sig) := default))
-      for c in cv.children, i in [:cv.children.size] do
-        fields := fields.push (← `(Parser.Command.structSimpleBinder| $(childField i):ident : $(childState c.sig) := default))
-      for mi in [:cv.matchViews.size] do
-        let msTy := mkIdent (Name.mkSimple s!"MatchState_{mi}")
-        let mut mCtors : Array (TSyntax ``Lean.Parser.Command.ctor) :=
-          #[← `(Lean.Parser.Command.ctor| | $(mkIdent `empty):ident)]
-        for asig in matchArmSigs[mi]!, j in [:matchArmSigs[mi]!.size] do
-          mCtors := mCtors.push (← `(Lean.Parser.Command.ctor|
-            | $(mkIdent (Name.mkSimple s!"arm_{j}")):ident (s : $(childState asig))))
-        elabCommand (← `(command| inductive $msTy:ident where $[$mCtors]* deriving Inhabited))
-        fields := fields.push (← `(Parser.Command.structSimpleBinder|
-          $(mkIdent (Name.mkSimple s!"match_{mi}")):ident : $msTy := .empty))
-      for k in [:nSel] do
-        fields := fields.push (← `(Parser.Command.structSimpleBinder|
-          $(mkIdent (Name.mkSimple s!"selPrev_{k}")):ident : UInt32 := Shief.Runtime.INVALID_ID))
-      for k in [:numFx] do
-        fields := fields.push (← `(Parser.Command.structSimpleBinder|
-          $(mkIdent (Name.mkSimple s!"fx_{k}")):ident : Shief.Handle := {}))
-      for j in [:edgeRs.size] do
-        fields := fields.push (← `(Parser.Command.structSimpleBinder|
-          $(mkIdent (Name.mkSimple s!"edge_{j}")):ident : Bool := false))
-      if usesShared then
-        fields := fields.push (← `(Parser.Command.structSimpleBinder| sharedVer : UInt64 := 0))
-
-      elabCommand (← `(command| structure $st:ident where $[$fields]* deriving Inhabited))
-
-      -- Order must match `sig.props ++ sig.ctxNeeds`.
-      let orderedPropRs : Array Reactive :=
-        (md.props.map fun r => (rs.find? (·.name == r.name)).get!) ++
-        (viewSlotProps.map fun r => (rs.find? (·.name == r.name)).get!) ++
-        (ctxNeeds.map ctxReactive)
-      if spec.predeclared?.isNone then
-        elabCommand (← propsCmd (orderedPropRs.map fun r => (r.field, r.ty)))
-
-      let modelPropRs := orderedPropRs.filter (·.isModel)
-      let viewPropRs := orderedPropRs.filter (!·.isModel)
-      let mut setMBody ← `(m)
-      for r in modelPropRs.reverse do
-        let f := mkIdent r.field
-        let b ← u64Lit (bitOf r)
-        setMBody ← `(let m := if m.$f == p.$f then m else { m with $f:ident := p.$f, dirty := m.dirty ||| $b }; $setMBody)
-      let mut setVBody ← `(rt)
-      for r in viewPropRs.reverse do
-        let f := mkIdent r.field
-        let b ← u64Lit (bitOf r)
-        setVBody ← `(let rt := if rt.$f == p.$f then rt else { rt with $f:ident := p.$f, dirty := rt.dirty ||| $b }; $setVBody)
-      let setPropsFull ← if modelPropRs.isEmpty then pure setVBody else
-        `(let m := rt.model; let rt := { rt with model := default }; let m := $setMBody; let rt := { rt with model := m }; $setVBody)
-      elabCommand (← `(command|
-        @[inline] def $(mkIdent `shiefSetProps):ident (rt : $st) (p : $(mkIdent `Props)) : $st := $setPropsFull))
-
-      elabCommand (← `(command|
-        @[inline] def $iBubble:ident (m : $(mkIdent `Out)) (rt : $st) : $st :=
-          let ob := rt.outbox
-          let rt := { rt with outbox := #[] }
-          { rt with outbox := ob.push m }))
-
-      if md.hasModelOut then
-        let mut liftAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) :=
-          #[← `(Lean.Parser.Term.matchAltExpr| | $(mkIdent (`ModelOut ++ `shiefNone)) => $(mkIdent (`Out ++ `shiefNone)))]
-        for e in md.events do
-          liftAlts := liftAlts.push (← match e.payload with
-            | some _ => `(Lean.Parser.Term.matchAltExpr| | $(mkIdent (modelOutEvent e.name)) v => $(mkIdent (outEvent e.name)) v)
-            | none => `(Lean.Parser.Term.matchAltExpr| | $(mkIdent (modelOutEvent e.name)) => $(mkIdent (outEvent e.name))))
-        for cu in md.ctxUses.filter (·.isMut) do
-          liftAlts := liftAlts.push (← `(Lean.Parser.Term.matchAltExpr|
-            | $(mkIdent (modelOutCtx cu.ref)) v => $(mkIdent (outCtx cu.ref)) v))
-        elabCommand (← `(command|
-          @[inline] def $(mkIdent `shiefLiftOut):ident (o : $(mkIdent `ModelOut)) : $(mkIdent `Out) :=
-            match o with $liftAlts:matchAlt*))
-        elabCommand (← `(command|
-          @[inline] def $(mkIdent `shiefRunModel):ident (act : $am Unit) (rt : $st) : BaseIO (Unit × $st) := do
-            let m := rt.model
-            let rt := { rt with model := default }
-            let ((), m) ← act m
-            let mob := m.outbox
-            if mob.isEmpty then
-              return ((), { rt with model := m })
-            else
-              let m := { m with outbox := #[] }
-              let mut ob := rt.outbox
-              let rt := { rt with outbox := #[] }
-              for o in mob do ob := ob.push ($(mkIdent `shiefLiftOut) o)
-              return ((), { rt with model := m, outbox := ob })))
-      else
-        elabCommand (← `(command|
-          @[inline] def $(mkIdent `shiefRunModel):ident (act : $am Unit) (rt : $st) : BaseIO (Unit × $st) := do
-            let m := rt.model
-            let rt := { rt with model := default }
-            let ((), m) ← act m
-            return ((), { rt with model := m })))
-
-      let propBit (i : Nat) : Nat := 1 <<< min i 31
-      let vtName (t : TableDecl) : Ident := mkIdent (Name.mkSimple s!"shiefVt_{t.name}")
-      let itName (t : TableDecl) : Ident := mkIdent (Name.mkSimple s!"shiefTbl_{t.name}")
-      for (t, cl) in compTables, li in [:compTables.size] do
-        let cs := cl.sig
-        let lps := listProps[li]!
-        let sT ← `(s)
-        let rd := colsRead t.schema (← `(cols)) (← `(i))
-        let lets ← hoist (← `(rt)) (lps.filterMap fun lp => if lp.sel?.isNone then some lp.expr else none)
-        let args ← lps.mapM fun lp => match lp.sel? with
-          | some (_, k) => `(($sT == rt.$(mkIdent (Name.mkSimple s!"selPrev_{k}")):ident))
-          | none => listPropAt cl.rowVar cl.slotVar lp rd sT
-        let propsFn := mkIdent (t.name ++ Name.mkSimple "props✝")
-        elabCommand (← `(command|
-          @[inline] def $propsFn:ident (rt : $st) (cols : $(colsTy t)) (i s : UInt32) : $(mkCIdent (cs.fullName ++ `Props)) :=
-            Id.run do
-              $[$lets]*
-              pure ($(mkCIdent (cs.fullName ++ `Props ++ `mk)) $args*)))
-        let mut fbBody ← `((0 : UInt32))
-        for sf in t.schema.fields, k in [:t.schema.fields.size] do
-          let pb := (List.range lps.size).foldl (init := 0) fun m i =>
-            if lps[i]!.sel?.isNone && lps[i]!.reads sf.name then m ||| propBit i else m
-          if pb != 0 then
-            fbBody ← `($fbBody ||| (if fb &&& $(lit (1 <<< k)) != 0 then ($(lit pb) : UInt32) else 0))
-        if t.isModel then
-          let tf := tblField t
-          let df := domField t
-          let mk := mkCIdent (if cs.stateless then ``Shief.Collection.ViewTable.stateless else ``Shief.Collection.ViewTable.stateful)
-          elabCommand (← `(command|
-            @[macro_inline] def $(vtName t):ident :
-                Shief.Collection.ViewTable $st $(colsTy t) $(← instTy cs) $(mkCIdent (cs.fullName ++ `Out)) :=
-              $mk
-                (fun rt => rt.model.$tf)
-                (fun rt td => let m := rt.model; let rt := { rt with model := default }; { rt with model := { m with $tf:ident := td } })
-                (fun rt => rt.$df)
-                (fun rt dom dirty => { rt with $df:ident := dom, dirty := if dirty then rt.dirty ||| $sub else rt.dirty })
-                ($(childFn cs `shiefKid) ()) $propsFn (fun fb => $fbBody)))
-        else
-          let tf := tblField t
-          let mk := mkCIdent (if cs.stateless then ``Shief.Collection.Table.stateless else ``Shief.Collection.Table.stateful)
-          elabCommand (← `(command|
-            @[macro_inline] def $(itName t):ident :
-                Shief.Collection.Table $st $(colsTy t) $(← instTy cs) $(mkCIdent (cs.fullName ++ `Out)) :=
-              $mk (fun rt => rt.$tf) (fun rt kc m => { rt with $tf:ident := kc, dirty := if m then rt.dirty ||| $sub else rt.dirty })
-                ($(childFn cs `shiefKid) ()) $propsFn (fun fb => $fbBody)))
-          if let some m := t.show? then
-            let r := (rs.find? (·.name == m)).get!
-            elabCommand (← `(command|
-              def $(mkIdent (t.name ++ `toggle)):ident (rt : $st) : BaseIO (Unit × $st) :=
-                if $(← readReactive (← `(rt)) r) then Shief.Collection.Table.push $(itName t) {} rt
-                else Shief.Collection.Table.clear $(itName t) rt))
-          if let some (src, key?) := t.each? then
-            let r := (rs.find? (·.name == src)).get!
-            let srcVal ← readReactive (← `(rt)) r
-            let body ← match key? with
-              | some kf => `(Shief.Collection.Table.setAll $(itName t) $srcVal $kf rt)
-              | none => `(Shief.Collection.Table.setAllIndexed $(itName t) $srcVal rt)
-            elabCommand (← `(command| def $(mkIdent (t.name ++ `sync)):ident (rt : $st) : BaseIO (Unit × $st) := $body))
-
-      let pbT ← `(pb)
-      let baseT ← `(base)
-      elabCommand (← `(command| def $(mkIdent `shiefRecord):ident (st : $st) : BaseIO Unit :=
-        $(← doSeq recWrites)))
-
-      let fromProps (body : Term) : CommandElabM Term :=
-        orderedPropRs.foldrM (init := body) fun r b => `(let $(mkIdent r.name) := p.$(mkIdent r.field); $b)
-      if stateless then
-        let mut writes : Array Term := #[]
-        for op in tmplOps 0 do
-          writes := writes ++ (← valueWrites (← `(st)) #[] op)
-        elabCommand (← `(command| @[inline] def $(mkIdent `shiefRecordP):ident (p : $(mkIdent `Props)) : BaseIO Unit :=
-          $(← fromProps (← doSeq writes))))
-        let mut patches : Array Term := #[]
-        for op in shellOps, k in [:shellOps.size] do
-          if op.mask == 0 then continue
-          let t ← patchTerm (← `(st)) pbT baseT #[] k op
-          patches := patches.push (← `(if (mask &&& $(← u64Lit op.mask)) != 0 then $t else pure ()))
-        elabCommand (← `(command|
-          @[inline] def $(mkIdent `shiefPatch):ident (base pb : UInt32) (mask : UInt64) (p : $(mkIdent `Props)) : BaseIO Unit :=
-            $(← fromProps (← doSeq patches))))
-
-      let mut matchDeps : Array Mask := #[]
-      for mb in cv.matchViews, mi in [:cv.matchViews.size] do
-        let md' := spec.matchDecls[mb.matchIdx]!
-        let armSigs := matchArmSigs[mi]!
-        let (mOff, _) := matchOffsets[mi]!
-        let msTy := mkIdent (Name.mkSimple s!"MatchState_{mi}")
-        let unmFn := mkIdent (Name.mkSimple s!"shiefMatchUnmount_{mi}")
-        let dirtyFn := mkIdent (Name.mkSimple s!"shiefMatchDirty_{mi}")
-        let flushFn := mkIdent (Name.mkSimple s!"shiefMatchFlush_{mi}")
-        let syncFn := mkIdent (Name.mkSimple s!"shiefMatchSync_{mi}")
-        let mut unmAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) :=
-          #[← `(Lean.Parser.Term.matchAltExpr| | .empty => pure ())]
-        let mut dirtyAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) :=
-          #[← `(Lean.Parser.Term.matchAltExpr| | .empty => false)]
-        let mut flushAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) :=
-          #[← `(Lean.Parser.Term.matchAltExpr| | .empty => pure .empty)]
-        let mut syncAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
-        let mut mDep : Mask := depMask rs md'.scrut
-        for arm in md'.arms, asig in armSigs, j in [:md'.arms.size] do
-          let ctor := mkIdent (Name.mkSimple s!"arm_{j}")
-          let unm ← kidFn asig `unmount
-          let dirty ← kidFn asig `dirty
-          let fl ← kidFn asig `flush
-          let setP ← kidFn asig `setProps
-          let kid ← `($(childFn asig `shiefKid) ())
-          unmAlts := unmAlts.push (← `(Lean.Parser.Term.matchAltExpr| | .$ctor:ident c => $unm c detach))
-          dirtyAlts := dirtyAlts.push (← `(Lean.Parser.Term.matchAltExpr| | .$ctor:ident c => $dirty c))
-          flushAlts := flushAlts.push (← `(Lean.Parser.Term.matchAltExpr|
-            | .$ctor:ident c => do
-              let c ← if force || $dirty c then ($fl c) else pure c
-              pure (.$ctor:ident c)))
-          let mut propArgs : Array Term := #[]
-          for v in arm.patVars do
-            propArgs := propArgs.push (mkIdent v)
-          for (_, e) in arm.passes do
-            mDep := mDep ||| depMask rs e
-            propArgs := propArgs.push (← withReactives (← `(rt)) rs (← fragArg (← `(rt.model.base.raw)) e))
-          for c in asig.ctxNeeds do
-            let ce := ctxValueFor mb.ctxOverrides c
-            mDep := mDep ||| depMask rs ce
-            propArgs := propArgs.push (← withReactives (← `(rt)) rs ce)
-          let pTerm ← `($(propsMk asig) $propArgs*)
-          syncAlts := syncAlts.push (← `(Lean.Parser.Term.matchAltExpr|
-            | $(arm.pat) => do
-              let p := $pTerm
-              (match ms with
-              | .$ctor:ident c => do
-                let c := $setP c p
-                let c ← if $dirty c then ($fl c) else pure c
-                pure (.$ctor:ident c)
-              | other => do
-                ($unmFn:ident other true)
-                let c ← Shief.Collection.Kid.mount $kid Shief.Runtime.NodeId.none
-                  ⟨rt.model.base.raw + $(lit mb.slotOffset)⟩ (rt.model.hBase + $(lit mOff)) p
-                pure (.$ctor:ident c))))
-        matchDeps := matchDeps.push mDep
-        elabCommand (← `(command|
-          def $unmFn:ident (ms : $msTy) (detach : Bool) : BaseIO Unit :=
-            match ms with $unmAlts:matchAlt*))
-        elabCommand (← `(command|
-          @[inline] def $dirtyFn:ident (ms : $msTy) : Bool :=
-            match ms with $dirtyAlts:matchAlt*))
-        elabCommand (← `(command|
-          def $flushFn:ident (ms : $msTy) (force : Bool) : BaseIO $msTy :=
-            match ms with $flushAlts:matchAlt*))
-        let scrutT ← withReactives (← `(rt)) rs md'.scrut
-        elabCommand (← `(command|
-          def $syncFn:ident (rt : $st) (ms : $msTy) : BaseIO $msTy :=
-            match $scrutT:term with $syncAlts:matchAlt*))
-
-      let mut unmItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-      if isLeaf then
-        unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem|
-          if detach then Shief.Runtime.OpBuf.removeNode rt.model.base))
-        unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem|
-          Shief.Runtime.OpBuf.releaseNodes rt.model.base $(lit cv.shellTmpl.stride)))
-      else
-        unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem|
-          if detach then Shief.Runtime.OpBuf.removeNode rt.model.base))
-        for tr in spec.triggers, k in [:spec.triggers.size] do
-          if tr.onUnmount then
-            let trId := mkIdent (Name.mkSimple s!"shiefTrigger_{k}")
-            unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem| ($trId:ident rt.model)))
-        for k in [:numFx] do
-          let fxf := mkIdent (Name.mkSimple s!"fx_{k}")
-          unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem|
-            if (rt.$fxf).id != 0 then Shief.Runtime.Host.cancel (rt.$fxf).id))
-        for c in cv.children, i in [:cv.children.size] do
-          let unm ← kidFn c.sig `unmount
-          let cf := childField i
-          unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem| ($unm rt.$cf false)))
-        for (t, _) in compTables do
-          if t.isModel then
-            unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem| Shief.Collection.ViewTable.release $(vtName t) rt))
-          else
-            unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem| Shief.Collection.Table.release $(itName t) rt))
-        for mi in [:cv.matchViews.size] do
-          let unmFn := mkIdent (Name.mkSimple s!"shiefMatchUnmount_{mi}")
-          let mf := mkIdent (Name.mkSimple s!"match_{mi}")
-          unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem| ($unmFn:ident rt.$mf false)))
-        unmItems := unmItems.push (← `(Lean.Parser.Term.doSeqItem|
-          Shief.Runtime.OpBuf.releaseNodes rt.model.base $(lit cv.shellTmpl.stride)))
-      elabCommand (← `(command|
-        def $iUnmount:ident (rt : $st) (detach : Bool) : BaseIO Unit := do
-          $[$unmItems]*
-          pure ()))
-
-      let cur := mkIdent `cur
-      let curT : Term := cur
-      let mut flushItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-      if usesShared then
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-          let shiefGv ← Shief.Shared.getGlobalVersion))
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-          let shiefSharedChanged := shiefGv != ($cur).sharedVer))
-        if !md.sharedUses.isEmpty then
-          let mut pullItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-          for (sd, fds) in md.sharedUses do
-            for (_, fd) in fds do
-              let r := (rs.find? (·.name == fd.name)).get!
-              let f := mkIdent r.field
-              let b ← u64Lit (bitOf r)
-              let sAcc := mkCIdent (sd.fullName ++ fd.name)
-              pullItems := pullItems.push (← `(Lean.Parser.Term.doSeqItem| let v ← ($sAcc).get))
-              pullItems := pullItems.push (← `(Lean.Parser.Term.doSeqItem|
-                if v != ($cur).model.$f then
-                  let m := ($cur).model
-                  $cur:ident := { $cur with model := default }
-                  $cur:ident := { $cur with model := { m with $f:ident := v } }
-                  mask := mask ||| $b))
-          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-            if shiefSharedChanged then
-              $[$pullItems]*
-              $cur:ident := { $cur with sharedVer := shiefGv }))
-        else
-          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-            if shiefSharedChanged then
-              $cur:ident := { $cur with sharedVer := shiefGv }))
-
-      unless md.memoOrder.isEmpty do
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem| let m := ($cur).model))
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with model := default }))
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem| let (m, mask') := $(mkIdent `shiefFlushModelMemos) m mask))
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with model := m }))
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem| mask := mask'))
-      for m in viewMemoRs do
-        let dm := depMask rs m.memo?.get!
-        if dm == 0 then continue
-        let f := mkIdent m.field
-        let mb ← u64Lit (bitOf m)
-        let body ← withReactives curT rs m.memo?.get!
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-          if $(← maskTest dm) then
-            let v : $(m.ty) := $body
-            if v != ($cur).$f then
-              $cur:ident := { $cur with $f:ident := v }
-              mask := mask ||| $mb))
-      for op in shellOps, k in [:shellOps.size] do
-        if op.mask == 0 then continue
-        let t ← patchTerm curT pbT baseT rs k op
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-          if $(← maskTest op.mask) then ($t:term)))
-      for c in cv.children, i in [:cv.children.size] do
-        let cf := childField i
-        let es := c.props.map (·.2) ++ c.sig.ctxNeeds.map (ctxValueFor c.ctxOverrides)
-        let dm := es.foldl (fun m e => m ||| depMask rs e) 0
-        let dirty ← kidFn c.sig `dirty
-        let flush ← kidFn c.sig `flush
-        let setP ← if dm == 0 then pure #[] else do
-          let vals ← es.mapM fun e => do withReactives curT rs (← fragArg (← `(base)) e)
-          let setProps ← kidFn c.sig `setProps
-          pure #[← `(Lean.Parser.Term.doSeqItem|
-            if $(← maskTest dm) then c := $setProps c ($(propsMk c.sig) $vals*))]
-        let baseCond ← if dm == 0 then `($dirty ($cur).$cf) else `($(← maskTest dm) || $dirty ($cur).$cf)
-        let cond ← if c.sig.usesShared then `(shiefSharedChanged || $baseCond) else pure baseCond
-        let flushCond ← if c.sig.usesShared then `(shiefSharedChanged || $dirty c) else `($dirty c)
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-          if $cond then
-            let mut c := ($cur).$cf
-            $cur:ident := { $cur with $cf:ident := default }
-            $[$setP]*
-            if $flushCond then c ← ($flush c)
-            $cur:ident := { $cur with $cf:ident := c }))
-      for (t, _) in compTables, li in [:compTables.size] do
-        let (tSlotFn, tAllFn, tblId) :=
-          if t.isModel then (mkCIdent ``Shief.Collection.ViewTable.touchSlot, mkCIdent ``Shief.Collection.ViewTable.touchAll, vtName t)
-          else (mkCIdent ``Shief.Collection.Table.touchSlot, mkCIdent ``Shief.Collection.Table.touchAll, itName t)
-        let mut anyDm : Mask := 0
-        let mut bits : Array Term := #[]
-        for lp in listProps[li]!, i in [:listProps[li]!.size] do
-          let bitT ← `(($(lit (propBit i)) : UInt32))
-          match lp.sel? with
-          | some (key, k) =>
-            let dm := depMask rs key
-            if dm == 0 then continue
-            let lets ← hoist curT #[key]
-            let selF := mkIdent (Name.mkSimple s!"selPrev_{k}")
-            flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-              if $(← maskTest dm) then
-                $[$lets]*
-                let v : UInt32 := $key
-                let p := ($cur).$selF
-                if v != p then
-                  $cur:ident := { $cur with $selF:ident := v }
-                  $cur:ident := $tSlotFn $tblId ⟨v⟩ $bitT ($tSlotFn $tblId ⟨p⟩ $bitT $cur)))
+        let eIdx ← match edgeRs.findIdx? (·.name == r.name) with
+          | some i => pure i
           | none =>
-            let dm := depMask rs lp.expr
-            if dm == 0 then continue
-            anyDm := anyDm ||| dm
-            bits := bits.push (← `(if $(← maskTest dm) then $bitT else 0))
-        unless anyDm == 0 do
-          let all ← bits.foldlM (fun acc b => `($acc ||| $b)) (← `((0 : UInt32)))
-          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-            if $(← maskTest anyDm) then $cur:ident := $tAllFn $tblId $all $cur))
-      for t in spec.tables do
-        let (src, act) := match t.show?, t.each? with
-          | some m, _ => (m, `toggle)
-          | none, some (src, _) => (src, `sync)
-          | none, none => (.anonymous, .anonymous)
-        if src.isAnonymous then continue
-        let r := (rs.find? (·.name == src)).get!
-        flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-          if $(← maskTest (bitOf r)) then
-            let ((), c) ← $(mkIdent (t.name ++ act)):ident $cur
-            $cur:ident := c))
-      for (t, cl) in compTables do
-        if t.isModel then
-          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-            $cur:ident ← Shief.Collection.ViewTable.sync $(vtName t) $cur))
-          if cl.sig.usesShared then
-            flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-              if shiefSharedChanged then
-                $cur:ident ← Shief.Collection.ViewTable.flushAll $(vtName t) $cur))
-        else
-          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-            $cur:ident ← Shief.Collection.Table.flushDirty $(itName t) $cur))
-          if cl.sig.usesShared then
-            flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-              if shiefSharedChanged then
-                $cur:ident ← Shief.Collection.Table.flushAll $(itName t) $cur))
-      for mi in [:cv.matchViews.size] do
-        let mf := mkIdent (Name.mkSimple s!"match_{mi}")
-        let dirtyFn := mkIdent (Name.mkSimple s!"shiefMatchDirty_{mi}")
-        let flushFn := mkIdent (Name.mkSimple s!"shiefMatchFlush_{mi}")
-        let syncFn := mkIdent (Name.mkSimple s!"shiefMatchSync_{mi}")
-        let armUsesShared := matchArmSigs[mi]!.any (·.usesShared)
-        let dm := matchDeps[mi]!
-        let flushCond ← if armUsesShared then `(shiefSharedChanged || $dirtyFn:ident ($cur).$mf) else `($dirtyFn:ident ($cur).$mf)
-        let forceArg ← if armUsesShared then `(shiefSharedChanged) else `(false)
-        if dm == 0 then
-          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-            if $flushCond then
-              let ms := ($cur).$mf
-              $cur:ident := { $cur with $mf:ident := .empty }
-              let ms ← $flushFn:ident ms $forceArg
-              $cur:ident := { $cur with $mf:ident := ms }))
-        else
-          flushItems := flushItems.push (← `(Lean.Parser.Term.doSeqItem|
-            if $(← maskTest dm) then
-              let ms := ($cur).$mf
-              $cur:ident := { $cur with $mf:ident := .empty }
-              let ms ← $syncFn:ident $cur ms
-              let ms ← if $forceArg then $flushFn:ident ms true else pure ms
-              $cur:ident := { $cur with $mf:ident := ms }
-            else if $flushCond then
-              let ms := ($cur).$mf
-              $cur:ident := { $cur with $mf:ident := .empty }
-              let ms ← $flushFn:ident ms $forceArg
-              $cur:ident := { $cur with $mf:ident := ms }))
+            let i := edgeRs.size
+            edgeRs := edgeRs.push r
+            pure i
+        let isPos := kind == 1
+        unless edges.any (fun (i, p) => i == eIdx && p == isPos) do
+          edges := edges.push (eIdx, isPos)
+    let fxIdx? ← if tr.isReactive then
+        let i := numFx; numFx := numFx + 1; pure (some i)
+      else pure none
+    trigPlans := trigPlans.push (cm, edges, fxIdx?)
+  return (edgeRs, trigPlans, numFx)
 
-      let iFlushStep := mkIdent `shiefFlushStep
-      if !hasReactiveTriggers then
-        elabCommand (← `(command|
-          def $iFlush:ident (rt : $st) : BaseIO $st := do
-            let pb := rt.pBase
-            let base := rt.model.base.raw
-            let mut $cur:ident := rt
-            let mut mask := rt.dirty ||| rt.model.dirty
-            $[$flushItems]*
-            let m := ($cur).model
-            $cur:ident := { $cur with model := default }
-            return { $cur with model := { m with dirty := 0 }, dirty := 0 }))
-      else
-        let mut edgeSyncItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-        for r in edgeRs, j in [:edgeRs.size] do
-          let ef := mkIdent (Name.mkSimple s!"edge_{j}")
-          let oldId := mkIdent (Name.mkSimple s!"edgeOld_{j}")
-          let curId := mkIdent (Name.mkSimple s!"edgeCur_{j}")
-          let rd ← readReactive curT r
-          edgeSyncItems := edgeSyncItems.push (← `(Lean.Parser.Term.doSeqItem| let $oldId:ident : Bool := ($cur).$ef))
-          edgeSyncItems := edgeSyncItems.push (← `(Lean.Parser.Term.doSeqItem| let $curId:ident : Bool := $rd))
-          edgeSyncItems := edgeSyncItems.push (← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with $ef:ident := $curId }))
-        let mut trigItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-        for k in [:spec.triggers.size] do
-          let (cm, edges, fxIdx?) := trigPlans[k]!
-          let some fi := fxIdx? | continue
-          let mut condParts : Array Term := #[]
-          if cm != 0 then
-            condParts := condParts.push (← maskTest cm)
-          for (eIdx, isPos) in edges do
-            let oldId := mkIdent (Name.mkSimple s!"edgeOld_{eIdx}")
-            let curId := mkIdent (Name.mkSimple s!"edgeCur_{eIdx}")
-            condParts := condParts.push (← if isPos then `(!$oldId && $curId) else `($oldId && !$curId))
-          if condParts.isEmpty then continue
-          let cond ← condParts.extract 1 condParts.size |>.foldlM (init := condParts[0]!) fun acc c => `($acc || $c)
-          let fxf := mkIdent (Name.mkSimple s!"fx_{fi}")
-          let trId := mkIdent (Name.mkSimple s!"shiefTrigger_{k}")
-          trigItems := trigItems.push (← `(Lean.Parser.Term.doSeqItem|
-            if $cond then
-              let prev := ($cur).$fxf
-              if prev.id != 0 then Shief.Runtime.Host.cancel prev.id
-              let m := ($cur).model
-              $cur:ident := { $cur with model := default, $fxf:ident := {} }
-              let ⟨h, m⟩ ← ($trId:ident m)
-              $cur:ident := { $cur with model := m, $fxf:ident := h }))
-        elabCommand (← `(command|
-          def $iFlushStep:ident (runTrigs : Bool) : Nat → $st → BaseIO $st
-            | 0, rt => pure { rt with model := { rt.model with dirty := 0 }, dirty := 0 }
-            | fuel + 1, rt => do
-              let pb := rt.pBase
-              let base := rt.model.base.raw
-              let mut $cur:ident := rt
-              let mut mask := rt.dirty ||| rt.model.dirty
-              $[$flushItems]*
-              let m := ($cur).model
-              $cur:ident := { $cur with model := default }
-              $cur:ident := { $cur with model := { m with dirty := 0 }, dirty := 0 }
-              $[$edgeSyncItems]*
-              if runTrigs then
-                $[$trigItems]*
-                if ($cur).dirty != 0 || ($cur).model.dirty != 0 then ($iFlushStep:ident true fuel $cur) else pure $cur
-              else
-                pure $cur))
-        elabCommand (← `(command|
-          @[inline] def $iFlush:ident (rt : $st) : BaseIO $st := $iFlushStep true 4 rt))
+/-- Lowers the view, works out everything the emitters need and records the component's `CompDesc`. -/
+private def analyzeSpec (spec : CompSpec) (compNs : Name) (md : ModelDesc) : CommandElabM SpecCtx := do
+  let resolve : Resolvers := {
+    comp := fun ts cs n => findCompSig? compNs n ts cs
+    event := fun ks n => do
+      let some d := findEvent? (← getEnv) compNs n.toName | return none
+      unless ks.isMissing do pushConstInfo ks d.fullName
+      return some d.fullName
+    ctx := fun cid => do
+      try some <$> resolveContext cid catch _ => pure none }
+  let cv ← lowerView resolve (spec.tables.map fun t => (t.name, t.schema)) spec.view spec.svgRoot
 
-      let mut modelInitArgs : Array Term := #[← `(baseRaw), ← `(hBase)]
-      for (_, rn) in md.refs do
-        let off := (cv.refs.find? (·.1.getId == rn)).map (·.2) |>.getD 0
-        modelInitArgs := modelInitArgs.push (← `(Shief.Runtime.NodeId.mk (baseRaw + $(lit off))))
-      for r in md.modelRs.filter (·.isProp) do
-        modelInitArgs := modelInitArgs.push (← `(p.$(mkIdent r.field)))
-      let mut mountItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[
-        ← `(Lean.Parser.Term.doSeqItem| let shiefM := $(mkIdent `shiefInitModel) $modelInitArgs*)]
-      for r in md.modelRs do
-        mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem| let $(mkIdent r.name) := shiefM.$(mkIdent r.field)))
-      for r in rs.filter fun r => !r.isModel && r.isProp do
-        mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem| let $(mkIdent r.name) := p.$(mkIdent r.field)))
-      for m in viewMemoRs do
-        mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem| let $(mkIdent m.name) : $(m.ty) := $(m.memo?.get!)))
+  for (refId, _) in cv.refs do
+    unless md.refs.any (·.2 == refId.getId) do
+      throwErrorAt refId s!"Shief: undeclared ref '{refId.getId}' (add `ref {refId.getId}` to `shief_model`)"
 
-      let mut stateVals : Array Term := #[← `(shiefM), ← `(link.patchBase), ← `(0), ← `(#[])]
-      for r in rs.filter (!·.isModel) do stateVals := stateVals.push (mkIdent r.name)
-      for (t, cl) in compTables, li in [:compTables.size] do
-        let anchor ← match cl.anchorSlotOffset with
-          | some a => `(Shief.Runtime.NodeId.mk (baseRaw + $(lit a)))
-          | none => `(Shief.Runtime.NodeId.none)
-        if t.isModel then
-          stateVals := stateVals.push (← `(Shief.Collection.TableDom.empty
-            (Shief.Runtime.NodeId.mk (baseRaw + $(lit cl.parentSlotOffset))) $anchor
-            (hBase + $(lit (listOffsets[li]! + 1)))))
-        else
-          stateVals := stateVals.push (← `(Shief.Collection.KeyedComps.empty (Row := $(rowTy t))
-            (Shief.Runtime.NodeId.mk (baseRaw + $(lit cl.parentSlotOffset))) $anchor
-            (hBase + $(lit (listOffsets[li]! + 1)))))
-      for _ in cv.children do stateVals := stateVals.push (← `(default))
-      for _ in [:cv.matchViews.size] do stateVals := stateVals.push (← `(.empty))
-      for lps in listProps do
-        for lp in lps do
-          if let some (key, _) := lp.sel? then stateVals := stateVals.push (← `(($key : UInt32)))
-      for _ in [:numFx] do stateVals := stateVals.push (← `(({} : Shief.Handle)))
-      for r in edgeRs do stateVals := stateVals.push (← `(($(mkIdent r.name) : Bool)))
-      if usesShared then stateVals := stateVals.push (← `((0 : UInt64)))
+  let matchArmSigs : Array (Array CompSig) ← cv.matchViews.mapM fun mb => do
+    let md' := spec.matchDecls[mb.matchIdx]!
+    md'.arms.mapM fun arm => do
+      let some s ← findCompSig? compNs arm.comp
+        | throwErrorAt arm.stx s!"Shief: internal error: match arm '{arm.comp}' not found"
+      pure s
 
-      let mut restItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-      unless cv.frags.isEmpty do
-        restItems := restItems.push (← `(Lean.Parser.Term.doSeqItem| let link ← ST.Ref.get $iLink))
-      for _ in cv.frags, k in [:cv.frags.size] do
-        let ops := tmplOps (k + 1)
-        let (u, f) := recWordsOf ops
-        let mut items : Array Term := #[← `(Shief.Runtime.OpBuf.mountHead ⟨(link.tmplBase + $(lit (k + 1))).toUInt16⟩
-            Shief.Runtime.NodeId.none Shief.Runtime.NodeId.none 1 0 st.model.base st.model.hBase $(lit u) $(lit f))]
-        for op in ops do items := items ++ (← valueWrites (← `(st)) rs op)
-        items := items.push (← `(Shief.Runtime.OpBuf.mountEnd))
-        restItems := restItems.push (← `(Lean.Parser.Term.doSeqItem| $(← doSeq items):term))
-      for c in cv.children, i in [:cv.children.size] do
-        let args ← (c.props.map (·.2) ++ c.sig.ctxNeeds.map (ctxValueFor c.ctxOverrides)).mapM fun e => do
-          withReactives (← `(st)) rs (← fragArg (← `(st.model.base.raw)) e)
-        restItems := restItems.push (← `(Lean.Parser.Term.doSeqItem|
-          let st := { st with $(childField i):ident := ← (Shief.Collection.Kid.mount ($(childFn c.sig `shiefKid) ())
-            Shief.Runtime.NodeId.none ⟨st.model.base.raw + $(lit c.slotOffset)⟩ (st.model.hBase + $(lit childOffsets[i]!))
-            ($(propsMk c.sig) $args*)) }))
-      for t in spec.tables do
-        if let some m := t.show? then
-          let r := (rs.find? (·.name == m)).get!
-          restItems := restItems.push (← `(Lean.Parser.Term.doSeqItem|
-            let st ← if $(← readReactive (← `(st)) r) then
-                (do let ((), st) ← $(mkIdent (t.name ++ `toggle)):ident st; pure st)
-              else pure st))
-        if t.each?.isSome then
-          restItems := restItems.push (← `(Lean.Parser.Term.doSeqItem|
-            let st ← (do let ((), st) ← $(mkIdent (t.name ++ `sync)):ident st; pure st)))
-      for mi in [:cv.matchViews.size] do
-        let mf := mkIdent (Name.mkSimple s!"match_{mi}")
-        let syncFn := mkIdent (Name.mkSimple s!"shiefMatchSync_{mi}")
-        restItems := restItems.push (← `(Lean.Parser.Term.doSeqItem|
-          let st := { st with $mf:ident := ← ($syncFn:ident st .empty) }))
+  let staticRecs := cv.children.foldl (init := #[]) fun acc c =>
+    (if c.sig.api.isAnonymous then acc else acc.push c.sig.fullName) ++ c.sig.staticRecs
+  if staticRecs.contains spec.fullName then
+    throwErrorAt spec.stx s!"Shief: <{spec.nameId.getId}> renders itself outside a <For> or <Show>, which never ends"
 
-      let mut initHookItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-      if usesShared then
-        if hasReactiveTriggers then
-          initHookItems := initHookItems.push (← `(Lean.Parser.Term.doSeqItem| let st ← $iFlushStep:ident false 1 st))
-        else
-          initHookItems := initHookItems.push (← `(Lean.Parser.Term.doSeqItem| let st ← $iFlush:ident st))
-      for tr in spec.triggers, k in [:spec.triggers.size] do
-        if tr.onMount then
-          let trId := mkIdent (Name.mkSimple s!"shiefTrigger_{k}")
-          match trigPlans[k]!.2.2 with
-          | some fi =>
-            let fxf := mkIdent (Name.mkSimple s!"fx_{fi}")
-            initHookItems := initHookItems.push (← `(Lean.Parser.Term.doSeqItem|
-              let st ← (do
-                let m := st.model
-                let st := { st with model := default }
-                let ⟨h, m⟩ ← ($trId:ident m)
-                pure { st with model := m, $fxf:ident := h })))
-          | none =>
-            initHookItems := initHookItems.push (← `(Lean.Parser.Term.doSeqItem|
-              let st ← (do
-                let m := st.model
-                let st := { st with model := default }
-                let ⟨_, m⟩ ← ($trId:ident m)
-                pure { st with model := m })))
-      if !initHookItems.isEmpty then
-        initHookItems := initHookItems.push (← `(Lean.Parser.Term.doSeqItem|
-          let st ← (do
-            let st := { st with outbox := #[] }
-            if st.dirty != 0 || st.model.dirty != 0 then $iFlush:ident st else pure st)))
+  let (ctxNeeds, ctxWrites) ← ctxFlow spec md cv matchArmSigs
 
-      elabCommand (← `(command|
-        @[inline] def $(mkIdent `shiefInit):ident (baseRaw hBase : UInt32) (link : Shief.Runtime.Link) (p : $(mkIdent `Props))
-            : $st := Id.run do
-          $[$mountItems]*
-          return ⟨$[$stateVals],*⟩))
-      elabCommand (← `(command|
-        def $(mkIdent `shiefRest):ident (st : $st) : BaseIO $st := do
-          $[$restItems]*
-          $[$initHookItems]*
-          return st))
+  let viewSlotProps := spec.props.filter (!·.isModel)
+  let passThroughCtxs := ctxNeeds.filter fun c => !md.ctxUses.any (·.ref.id == c.id)
+  let passThroughCtxRs : Array Reactive ← passThroughCtxs.mapM fun c => do
+    pure { nameId := mkIdent (ctxHidden c), name := ctxHidden c, ty := ← ctxTyTerm c,
+           field := ctxField c, bit := 0, isProp := true, isModel := false, stx := spec.stx }
+  let mut rs : Array Reactive := md.modelRs
+  for r in viewSlotProps ++ passThroughCtxRs ++ spec.memos.filter (!·.isModel) do
+    rs := rs.push { r with bit := rs.size, isModel := false }
+  let viewMemoRs := rs.filter fun r => !r.isModel && r.memo?.isSome
 
-      let mT : Term := mkIdent `shiefMsg
-      let runM := mkIdent `shiefRunModel
-      let deliverChain (ov : Array (CtxRef × Term)) (cs : CompSig) (evs : Array (Nat × Term)) : CommandElabM (Option Term) := do
-        let ctor (n : Name) : Ident := mkCIdent (cs.fullName ++ n)
-        let vT : Term := mkIdent `shiefV
-        let mut alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
-        for (en, payload?) in cs.events, idx in [:cs.events.size] do
-          let hasPayload := payload?.isSome
-          let arm ← match evs.find? (·.1 == idx) with
-            | some (_, h) =>
-              if hasPayload then `($runM (Shief.PayloadHandler.deliver $h $vT) rt)
-              else `($runM ($h : $am Unit) rt)
-            | none => `(pure ((), rt))
-          alts := alts.push (← if hasPayload
-            then `(Lean.Parser.Term.matchAltExpr| | $(ctor (outEvent en)) $(mkIdent `shiefV) => $arm)
-            else `(Lean.Parser.Term.matchAltExpr| | $(ctor (outEvent en)) => $arm))
-        for c in cs.ctxNeeds do
-          let arm ← match effectiveCtx ov c with
-            | some e =>
-              match (if e.raw.isIdent then md.signals.find? (·.name == e.raw.getId) else none) with
-              | some s => `($runM ($(mkIdent s.name).set $vT) rt)
-              | none => `(pure ((), rt))
-            | none => `(pure ((), $iBubble ($(mkIdent (outCtx c)) $vT) rt))
-          alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(ctor (outCtx c)) $(mkIdent `shiefV) => $arm))
-        if alts.isEmpty then return none
-        alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(ctor (`Out ++ `shiefNone)) => pure ((), rt)))
-        return some (← `(match $mT:term with $alts:matchAlt*))
+  checkCtxTerms spec cv rs
+  let shellOps ← buildShellOps cv rs
+  let (compTables, listProps, nSel) ← planTables spec cv rs
+  let (edgeRs, trigPlans, numFx) ← planTriggers spec compNs rs
 
-      let deliverLoop (d : Term) : CommandElabM Term := do
-        `(do
-          let mut rt := rt
-          for $(mkIdent `shiefMsg):ident in msgs do
-            let ((), rt') ← $d:term
-            rt := rt'
-          pure ((), rt))
+  -- Local tags: callbacks are 1 .. cbCount (matching `Callback.mk tag`), then DOM handlers up to `ownTags`.
+  let cbCount := md.callbacks.size
+  let mut nextTag := cbCount + cv.handlers.size
+  let mut childOffsets : Array Nat := #[]
+  for c in cv.children do
+    childOffsets := childOffsets.push nextTag
+    nextTag := nextTag + c.sig.handlerCount
+  let mut listOffsets : Array Nat := #[]
+  for _ in compTables do
+    listOffsets := listOffsets.push nextTag
+    nextTag := nextTag + 1
+  let mut matchOffsets : Array (Nat × Nat) := #[]
+  for armSigs in matchArmSigs do
+    let w := armSigs.foldl (fun acc s => max acc s.handlerCount) 0
+    matchOffsets := matchOffsets.push (nextTag, w)
+    nextTag := nextTag + w
 
-      let mut arms : Array (Nat × Nat × Term) := #[]
-      for (t, cl) in compTables.reverse, li in (List.range compTables.size).reverse do
-        let off := listOffsets[li]!
-        let deliver ← deliverChain cl.ctxOverrides cl.sig cl.events
-        let sv := mkIdent cl.slotVar
-        let tail ← match deliver with
-          | none => `(let _ := r; pure ((), rt))
-          | some d => do
-            let dl ← deliverLoop d
-            `(match r with
-            | none => pure ((), rt)
-            | some msgs =>
-              if msgs.isEmpty then pure ((), rt) else
-              let $sv:ident : Shief.Runtime.SlotId := Shief.Runtime.SlotId.mk s
-              $dl)
-        let dispCall ← if t.isModel then `(Shief.Collection.ViewTable.dispatchSlot $(vtName t) ⟨s⟩ rt)
-          else `(Shief.Collection.Table.dispatchSlot $(itName t) ⟨s⟩ rt)
-        arms := arms.push (off + 1, off + 1, ← `(do
-            let s ← Shief.Runtime.In.routeNext
-            let (r, rt) ← ($dispCall:term)
-            $tail:term))
+  let usesShared := !md.sharedUses.isEmpty ||
+    cv.children.any (·.sig.usesShared) ||
+    compTables.any (·.2.sig.usesShared) ||
+    (matchArmSigs.flatten).any (·.usesShared)
+  let isLeaf := cv.children.isEmpty && spec.tables.isEmpty && cv.matchViews.isEmpty &&
+    spec.triggers.isEmpty && cv.frags.isEmpty && !usesShared
+  let stateless := isLeaf && md.signals.isEmpty && md.memos.isEmpty && viewMemoRs.isEmpty &&
+    md.vars.isEmpty && md.refs.isEmpty && spec.provides.isEmpty && rs.size ≤ 32
 
-      for mb in cv.matchViews.reverse, mi in (List.range cv.matchViews.size).reverse do
-        let (off, w) := matchOffsets[mi]!
-        if w == 0 then continue
-        let md' := spec.matchDecls[mb.matchIdx]!
-        let armSigs := matchArmSigs[mi]!
-        let mf := mkIdent (Name.mkSimple s!"match_{mi}")
-        let mut mAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) :=
-          #[← `(Lean.Parser.Term.matchAltExpr| | .empty => pure ((), rt))]
-        for arm in md'.arms, asig in armSigs, j in [:md'.arms.size] do
-          let ctor := mkIdent (Name.mkSimple s!"arm_{j}")
-          let deliver ← deliverChain mb.ctxOverrides asig arm.events
-          let tail ← match deliver with
-            | none => `(let _ := msgs; pure ((), rt))
-            | some d => do
-              let dl ← deliverLoop d
-              `(if msgs.isEmpty then pure ((), rt) else $dl)
-          let (dispatch, takeOut, dirty) := (← kidFn asig `dispatch, ← kidFn asig `takeOut, ← kidFn asig `dirty)
-          mAlts := mAlts.push (← `(Lean.Parser.Term.matchAltExpr|
-            | .$ctor:ident c => do
-              let ((), c) ← ($dispatch (tag - $(lit off)) c)
-              let (msgs, c) := $takeOut c
-              let d := $dirty c
-              let rt := { rt with $mf:ident := .$ctor:ident c, dirty := if d then rt.dirty ||| $sub else rt.dirty }
-              $tail:term))
-        arms := arms.push (off + 1, off + w, ← `(do
-            let ms := rt.$mf
-            let rt := { rt with $mf:ident := .empty }
-            (match ms with $mAlts:matchAlt*)))
+  let sig : CompSig := {
+    fullName := spec.fullName, handlerCount := nextTag
+    props := (md.props ++ viewSlotProps).map (·.name)
+    events := md.events.map fun e => (e.name, e.payloadConst?)
+    ctxNeeds, ctxWrites, stateless, staticRecs, usesShared
+  }
+  let find (n : Name) : Reactive := (rs.find? (·.name == n)).get!
+  let orderedPropRs : Array Reactive :=
+    (md.props ++ viewSlotProps).map (find ·.name) ++
+    ctxNeeds.map fun c => (rs.find? (·.field == ctxField c)).get!
 
-      for c in cv.children.reverse, i in (List.range cv.children.size).reverse do
-        if c.sig.handlerCount == 0 then continue
-        let off := childOffsets[i]!
-        let cf := childField i
-        let deliver ← deliverChain c.ctxOverrides c.sig c.events
-        let tail ← match deliver with
-          | none => `(let _ := msgs; pure ((), rt))
-          | some d => do
-            let dl ← deliverLoop d
-            `(if msgs.isEmpty then pure ((), rt) else $dl)
-        let (dispatch, takeOut, dirty) := (← kidFn c.sig `dispatch, ← kidFn c.sig `takeOut, ← kidFn c.sig `dirty)
-        arms := arms.push (off + 1, off + c.sig.handlerCount, ← `(do
-            let c := rt.$cf
-            let rt := { rt with $cf:ident := default }
-            let ((), c) ← ($dispatch (tag - $(lit off)) c)
-            let (msgs, c) := $takeOut c
-            let d := $dirty c
-            let rt := { rt with $cf:ident := c, dirty := if d then rt.dirty ||| $sub else rt.dirty }
-            $tail:term))
+  let childTypes := (cv.children.map (·.sig.fullName) ++ compTables.map (·.2.sig.fullName) ++
+                     (matchArmSigs.flatten).map (·.fullName)).foldl
+    (fun acc n => if acc.contains n then acc else acc.push n) #[]
+  let shiftTmpl (t : CompiledTemplate) : CompiledTemplate :=
+    if cbCount == 0 then t else { t with root := shiftWalkTags cbCount t.root }
+  let desc : CompDesc := {
+    sig, children := childTypes
+    js := { events := cv.events, shell := shiftTmpl cv.shellTmpl, frags := cv.frags.map shiftTmpl, css := spec.styles
+            bindings := shellOps.map fun op => {
+              tmpl := op.binding.tmpl
+              slotOffset := op.binding.slotOffset, sink := op.binding.sink, plan := op.binding.plan
+              shapes := op.vals.map (·.2) } }
+  }
+  modifyEnv (shiefCompExt.addEntry · desc)
+  return { spec, md, cv, matchArmSigs, ctxNeeds, rs, viewMemoRs, orderedPropRs, shellOps, compTables,
+           listProps, nSel, edgeRs, trigPlans, numFx, cbCount, childOffsets, listOffsets, matchOffsets,
+           usesShared, isLeaf, stateless, sig, desc }
 
-      for cb in md.callbacks, k in [:md.callbacks.size] do
-        let cbFn := mkIdent (Name.mkSimple s!"shiefCb_{k}")
-        let arm ← match cb.payload with
-          | some ty => `(do let shiefPayload : $ty ← Shief.HostRepr.read; ($runM:ident ($cbFn shiefPayload) rt))
-          | none => `($runM $cbFn rt)
-        arms := arms.push (cb.tag, cb.tag, arm)
+/-! ### Declarations -/
 
-      for hb in cv.handlers.reverse do
-        let actualTag := cbCount + hb.tag
-        let arm ← `($runM (Shief.EventHandler.dispatch $(hb.expr) (Shief.Event.read $(mkCIdent hb.event))) rt)
-        arms := arms.push (actualTag, actualTag, arm)
-
-      let sorted := arms.qsort (·.1 < ·.1)
-      let none ← `(pure ((), rt))
-      let body ← tagSearch sorted none 0 sorted.size
+/-- `shiefTrigger_k` per `on` clause and `shiefCb_k` per callback. -/
+private def emitTriggersCallbacks (c : SpecCtx) : CommandElabM Unit := do
+  let fxNs := mkIdent `Shief
+  let am := mkIdent `ActionM
+  let mId := mkIdent `Model
+  for tr in c.spec.triggers, k in [:c.spec.triggers.size] do
+    let trId := numbered "shiefTrigger_" k
+    if tr.onUnmount then
       elabCommand (← `(command|
         open $fxNs:ident in
-        def $iDispatch:ident (tag : UInt32) (rt : $st) : BaseIO (Unit × $st) := $body))
-
-      let leafT ← if isLeaf then `(true) else `(false)
-      let kidT ← `({
-        link := ST.Ref.get $iLink
-        info := fun link => { tmpl := ⟨link.tmplBase.toUInt16⟩, stride := $(lit cv.shellTmpl.stride)
-                              recU32 := $(lit recU32), recF64 := $(lit recF64), leaf := $leafT }
-        init := $(mkIdent `shiefInit), record := $(mkIdent `shiefRecord), rest := $(mkIdent `shiefRest), setProps := $(mkIdent `shiefSetProps)
-        flush := $iFlush, dispatch := $iDispatch, unmount := $iUnmount
-        takeOut := fun c => (c.outbox, { c with outbox := #[] })
-        dirty := fun c => c.dirty != 0 || c.model.dirty != 0 })
-      let kidTy ← `(Shief.Collection.Kid $st $(mkIdent `Props) $(mkIdent `Out))
-      let kidT ← if !stateless then pure kidT else `({ ($kidT : $kidTy) with
-        recordP := $(mkIdent `shiefRecordP), patch := $(mkIdent `shiefPatch)
-        release := fun base d => do
-          if d then Shief.Runtime.OpBuf.removeNode ⟨base⟩
-          Shief.Runtime.OpBuf.releaseNodes ⟨base⟩ $(lit cv.shellTmpl.stride) })
+        def $trId:ident (m : $mId) : BaseIO Unit := do
+          let ((), _) ← ($(tr.body) : $am Unit) m
+          pure ()))
+    else
       elabCommand (← `(command|
-        set_option compiler.extract_closed false in
-        @[inline] def $(mkIdent `shiefKid):ident (_ : Unit) : $kidTy := $kidT))
+        open $fxNs:ident in
+        def $trId:ident (m : $mId) : BaseIO (Shief.EffectOut $mId) := Shief.runEffect $(tr.body) m))
+  for cb in c.md.callbacks, k in [:c.md.callbacks.size] do
+    let some (_, h) := c.spec.cbBindings.find? (·.1 == cb.name)
+      | throwErrorAt cb.nameId s!"Shief: callback '{cb.name}' is declared in `shief_model` but has no `on {cb.name} := ...` binding in `shief_view`"
+    let cbFn := numbered "shiefCb_" k
+    match cb.payload with
+    | some ty =>
+      elabCommand (← `(command|
+        open $fxNs:ident in
+        @[inline] def $cbFn:ident (v : $ty) : $am Unit := Shief.PayloadHandler.deliver $h v))
+    | none =>
+      elabCommand (← `(command|
+        open $fxNs:ident in
+        @[inline] def $cbFn:ident : $am Unit := ($h : $am Unit)))
 
-      if let some mstr := manifest? then
-        let envNow ← getEnv
-        let rootDesc := ((shiefCompExt.getState envNow).reverse.find? (·.sig.fullName == fullName)).getD desc
-        let linked ← match link envNow rootDesc with
-          | .ok l => pure l
-          | .error e => throwErrorAt stx e
-        let host ← match linkHost envNow linked with
-          | .ok h => pure h
-          | .error e => throwErrorAt stx e
-        try writeManifestFile mstr.getString linked host (← getMainModule).toString
-        catch e => throwErrorAt mstr m!"Shief: failed to write manifest: {e.toMessageData}"
-        let mut initItems : Array (TSyntax `Lean.Parser.Term.doSeqItem) := #[]
-        for l in linked do
-          let ref := mkCIdent (l.desc.sig.fullName ++ `shiefLink)
-          initItems := initItems.push (← `(Lean.Parser.Term.doSeqItem|
-            ST.Ref.set $ref ⟨$(lit l.patchBase), $(lit l.tmplBase)⟩))
-        let defaults : Array Term ← ctxNeeds.mapM ctxDefaultTerm
-        elabCommand (← `(command| initialize $iRef:ident : IO.Ref $st:ident ← IO.mkRef default))
-        let sharedFlushT ← if usesShared then
-            `(Lean.Parser.Term.doSeqItem| Shief.Shared.flushAll)
-          else `(Lean.Parser.Term.doSeqItem| pure ())
+/-- `shiefLink`, `Out`, the `MatchState_i` types and `State`. -/
+private def emitStateDecls (c : SpecCtx) : CommandElabM Unit := do
+  let cv := c.cv
+  if c.spec.predeclared?.isNone then
+    elabCommand (← `(command|
+      initialize $(mkIdent `shiefLink):ident : IO.Ref Shief.Runtime.Link ← IO.mkRef {}))
+
+  let mut outCtors : Array (TSyntax ``Lean.Parser.Command.ctor) :=
+    #[← `(Lean.Parser.Command.ctor| | $(mkIdent `shiefNone):ident)]
+  for e in c.md.events do
+    outCtors := outCtors.push (← match e.payload with
+      | some ty => `(Lean.Parser.Command.ctor| | $(mkIdent e.name):ident (v : $ty))
+      | none => `(Lean.Parser.Command.ctor| | $(mkIdent e.name):ident))
+  for r in c.ctxNeeds do
+    outCtors := outCtors.push (← `(Lean.Parser.Command.ctor|
+      | $(mkIdent (Name.mkSimple s!"ctx_{r.id}")):ident (v : $(← ctxTyTerm r))))
+  if c.spec.predeclared?.isNone then
+    elabCommand (← `(command| inductive $(mkIdent `Out):ident where $[$outCtors]*))
+
+  let mut fields : Array (TSyntax ``Parser.Command.structSimpleBinder) := #[
+    ← `(Parser.Command.structSimpleBinder| model : $(mkIdent `Model) := default),
+    ← `(Parser.Command.structSimpleBinder| pBase : UInt32 := 0),
+    ← `(Parser.Command.structSimpleBinder| dirty : UInt64 := 0),
+    ← `(Parser.Command.structSimpleBinder| outbox : Array $(mkIdent `Out) := #[])]
+  for r in c.rs.filter (!·.isModel) do
+    fields := fields.push (← `(Parser.Command.structSimpleBinder| $(mkIdent r.field):ident : $(r.ty) := default))
+  for (t, cl) in c.compTables do
+    if t.isModel then
+      fields := fields.push (← `(Parser.Command.structSimpleBinder|
+        $(domField t):ident : Shief.Collection.TableDom $(← instTy cl.sig) := default))
+    else
+      fields := fields.push (← `(Parser.Command.structSimpleBinder|
+        $(tblField t):ident : Shief.Collection.KeyedComps $(colsTy t) $(← instTy cl.sig) := default))
+  for ch in cv.children, i in [:cv.children.size] do
+    fields := fields.push (← `(Parser.Command.structSimpleBinder| $(childField i):ident : $(childState ch.sig) := default))
+  for mi in [:cv.matchViews.size] do
+    let msTy := numbered "MatchState_" mi
+    let mut mCtors : Array (TSyntax ``Lean.Parser.Command.ctor) :=
+      #[← `(Lean.Parser.Command.ctor| | $(mkIdent `empty):ident)]
+    for asig in c.matchArmSigs[mi]!, j in [:c.matchArmSigs[mi]!.size] do
+      mCtors := mCtors.push (← `(Lean.Parser.Command.ctor|
+        | $(numbered "arm_" j):ident (s : $(childState asig))))
+    elabCommand (← `(command| inductive $msTy:ident where $[$mCtors]* deriving Inhabited))
+    fields := fields.push (← `(Parser.Command.structSimpleBinder|
+      $(numbered "match_" mi):ident : $msTy := .empty))
+  for k in [:c.nSel] do
+    fields := fields.push (← `(Parser.Command.structSimpleBinder|
+      $(numbered "selPrev_" k):ident : UInt32 := Shief.Runtime.INVALID_ID))
+  for k in [:c.numFx] do
+    fields := fields.push (← `(Parser.Command.structSimpleBinder|
+      $(numbered "fx_" k):ident : Shief.Handle := {}))
+  for j in [:c.edgeRs.size] do
+    fields := fields.push (← `(Parser.Command.structSimpleBinder|
+      $(numbered "edge_" j):ident : Bool := false))
+  if c.usesShared then
+    fields := fields.push (← `(Parser.Command.structSimpleBinder| sharedVer : UInt64 := 0))
+  elabCommand (← `(command| structure $(mkIdent `State):ident where $[$fields]* deriving Inhabited))
+
+/-- `Props`, `shiefSetProps`, `shiefBubble` and the model take/put helpers handlers run through. -/
+private def emitPropsAndModel (c : SpecCtx) : CommandElabM Unit := do
+  let st := mkIdent `State
+  let mId := mkIdent `Model
+  let am := mkIdent `ActionM
+  if c.spec.predeclared?.isNone then
+    elabCommand (← propsCmd (c.orderedPropRs.map fun r => (r.field, r.ty)))
+
+  let mut setMBody ← `(m)
+  for r in (c.orderedPropRs.filter (·.isModel)).reverse do
+    let f := mkIdent r.field
+    let b ← u64Lit (bitOf r)
+    setMBody ← `(let m := if m.$f == p.$f then m else { m with $f:ident := p.$f, dirty := m.dirty ||| $b }; $setMBody)
+  let mut setVBody ← `(rt)
+  for r in (c.orderedPropRs.filter (!·.isModel)).reverse do
+    let f := mkIdent r.field
+    let b ← u64Lit (bitOf r)
+    setVBody ← `(let rt := if rt.$f == p.$f then rt else { rt with $f:ident := p.$f, dirty := rt.dirty ||| $b }; $setVBody)
+  let setPropsFull ← if !c.orderedPropRs.any (·.isModel) then pure setVBody else
+    `(let m := rt.model; let rt := { rt with model := default }; let m := $setMBody; let rt := { rt with model := m }; $setVBody)
+  elabCommand (← `(command|
+    def $(mkIdent `shiefSetProps):ident (rt : $st) (p : $(mkIdent `Props)) : $st := $setPropsFull))
+
+  elabCommand (← `(command|
+    @[inline] def $(mkIdent `shiefBubble):ident (m : $(mkIdent `Out)) (rt : $st) : $st :=
+      let ob := rt.outbox
+      let rt := { rt with outbox := #[] }
+      { rt with outbox := ob.push m }))
+
+  if c.md.hasModelOut then
+    let mut liftAlts : Array MatchAlt :=
+      #[← `(Lean.Parser.Term.matchAltExpr| | $(mkIdent (`ModelOut ++ `shiefNone)) => $(mkIdent (`Out ++ `shiefNone)))]
+    for e in c.md.events do
+      liftAlts := liftAlts.push (← match e.payload with
+        | some _ => `(Lean.Parser.Term.matchAltExpr| | $(mkIdent (modelOutEvent e.name)) v => $(mkIdent (outEvent e.name)) v)
+        | none => `(Lean.Parser.Term.matchAltExpr| | $(mkIdent (modelOutEvent e.name)) => $(mkIdent (outEvent e.name))))
+    for cu in c.md.ctxUses.filter (·.isMut) do
+      liftAlts := liftAlts.push (← `(Lean.Parser.Term.matchAltExpr|
+        | $(mkIdent (modelOutCtx cu.ref)) v => $(mkIdent (outCtx cu.ref)) v))
+    elabCommand (← `(command|
+      @[inline] def $(mkIdent `shiefLiftOut):ident (o : $(mkIdent `ModelOut)) : $(mkIdent `Out) :=
+        match o with $liftAlts:matchAlt*))
+    elabCommand (← `(command|
+      @[noinline] def $(mkIdent `shiefPutModel):ident (rt : $st) (m : $mId) : $st :=
+        let mob := m.outbox
+        if mob.isEmpty then { rt with model := m }
+        else
+          let m := { m with outbox := #[] }
+          let ob := rt.outbox
+          let rt := { rt with outbox := #[] }
+          { rt with model := m, outbox := mob.foldl (fun ob o => ob.push ($(mkIdent `shiefLiftOut) o)) ob }))
+  else
+    elabCommand (← `(command|
+      @[noinline] def $(mkIdent `shiefPutModel):ident (rt : $st) (m : $mId) : $st := { rt with model := m }))
+  -- The handler stays inline (no boxed captures); the state rebuilds, sized by the field count, don't.
+  elabCommand (← `(command|
+    @[noinline] def $(mkIdent `shiefTakeModel):ident (rt : $st) : $st := { rt with model := default }))
+  elabCommand (← `(command|
+    @[inline] def $(mkIdent `shiefRunModel):ident (act : $am Unit) (rt : $st) : BaseIO (Unit × $st) := do
+      let m := rt.model
+      let rt := $(mkIdent `shiefTakeModel) rt
+      let ((), m) ← act m
+      return ((), $(mkIdent `shiefPutModel) rt m)))
+
+/-- Per table: the row props builder, the `Table`/`ViewTable` instance and its `toggle`/`sync`. -/
+private def emitTables (c : SpecCtx) : CommandElabM Unit := do
+  let st := mkIdent `State
+  let sub ← u64Lit subBit
+  for (t, cl) in c.compTables, li in [:c.compTables.size] do
+    let cs := cl.sig
+    let lps := c.listProps[li]!
+    let sT ← `(s)
+    let rd := colsRead t.schema (← `(cols)) (← `(i))
+    let lets ← c.hoist (← `(rt)) (lps.filterMap fun lp => if lp.sel?.isNone then some lp.expr else none)
+    let args ← lps.mapM fun lp => match lp.sel? with
+      | some (_, k) => `(($sT == rt.$(numbered "selPrev_" k):ident))
+      | none => listPropAt cl.rowVar cl.slotVar lp rd sT
+    let propsFn := mkIdent (t.name ++ Name.mkSimple "props✝")
+    elabCommand (← `(command|
+      def $propsFn:ident (rt : $st) (cols : $(colsTy t)) (i s : UInt32) : $(mkCIdent (cs.fullName ++ `Props)) :=
+        Id.run do
+          $[$lets]*
+          pure ($(propsMk cs) $args*)))
+    let mut fbBody ← `((0 : UInt32))
+    for sf in t.schema.fields, k in [:t.schema.fields.size] do
+      let pb := (List.range lps.size).foldl (init := 0) fun m i =>
+        if lps[i]!.sel?.isNone && lps[i]!.reads sf.name then m ||| propBit i else m
+      if pb != 0 then
+        fbBody ← `($fbBody ||| (if fb &&& $(lit (1 <<< k)) != 0 then ($(lit pb) : UInt32) else 0))
+    let tf := tblField t
+    if t.isModel then
+      let df := domField t
+      let mk := mkCIdent (if cs.stateless then ``Shief.Collection.ViewTable.stateless else ``Shief.Collection.ViewTable.stateful)
+      elabCommand (← `(command|
+        @[macro_inline] def $(vtName t):ident :
+            Shief.Collection.ViewTable $st $(colsTy t) $(← instTy cs) $(mkCIdent (cs.fullName ++ `Out)) :=
+          $mk
+            (fun rt => rt.model.$tf)
+            (fun rt td => let m := rt.model; let rt := { rt with model := default }; { rt with model := { m with $tf:ident := td } })
+            (fun rt => rt.$df)
+            (fun rt dom dirty => { rt with $df:ident := dom, dirty := if dirty then rt.dirty ||| $sub else rt.dirty })
+            ($(childFn cs `shiefKid) ()) $propsFn (fun fb => $fbBody)))
+    else
+      let mk := mkCIdent (if cs.stateless then ``Shief.Collection.Table.stateless else ``Shief.Collection.Table.stateful)
+      elabCommand (← `(command|
+        @[macro_inline] def $(itName t):ident :
+            Shief.Collection.Table $st $(colsTy t) $(← instTy cs) $(mkCIdent (cs.fullName ++ `Out)) :=
+          $mk (fun rt => rt.$tf) (fun rt kc m => { rt with $tf:ident := kc, dirty := if m then rt.dirty ||| $sub else rt.dirty })
+            ($(childFn cs `shiefKid) ()) $propsFn (fun fb => $fbBody)))
+      if let some m := t.show? then
         elabCommand (← `(command|
-          @[export $(mkIdent `shief_lean_init):ident]
-          def $iInit:ident (rootNodeId : UInt32) : BaseIO Unit := do
-            $[$initItems]*
-            $sharedFlushT:doSeqItem
-            let st ← Shief.Collection.Kid.mount ($(mkIdent `shiefKid) ()) ⟨rootNodeId⟩ Shief.Runtime.NodeId.none 0
-              ($(mkIdent `Props.mk) $defaults*)
-            ST.Ref.set $iRef st
-            Shief.Runtime.OpBuf.flush))
-        elabCommand (← `(command|
-          @[export $(mkIdent `shief_lean_dispatch_event):ident]
-          def $iDisp:ident (_tag : UInt32) : BaseIO Unit := do
-            let rt ← ST.Ref.swap $iRef default
-            let ((), rt) ← ($iDispatch (← Shief.Runtime.In.levelTag) rt)
-            $sharedFlushT:doSeqItem
-            let rt := { rt with outbox := #[] }
-            let rt ← ($iFlush rt)
-            ST.Ref.set $iRef rt
-            Shief.Runtime.OpBuf.flush))
-    return sig
+          def $(mkIdent (t.name ++ `toggle)):ident (rt : $st) : BaseIO (Unit × $st) :=
+            if $(← readReactive (← `(rt)) (c.reactive m)) then Shief.Collection.Table.push $(itName t) {} rt
+            else Shief.Collection.Table.clear $(itName t) rt))
+      if let some (src, key?) := t.each? then
+        let srcVal ← readReactive (← `(rt)) (c.reactive src)
+        let body ← match key? with
+          | some kf => `(Shief.Collection.Table.setAll $(itName t) $srcVal $kf rt)
+          | none => `(Shief.Collection.Table.setAllIndexed $(itName t) $srcVal rt)
+        elabCommand (← `(command| def $(mkIdent (t.name ++ `sync)):ident (rt : $st) : BaseIO (Unit × $st) := $body))
+
+/-- `shiefRecord`, plus `shiefRecordP`/`shiefPatch` for stateless components, which keep no state. -/
+private def emitRecord (c : SpecCtx) : CommandElabM Unit := do
+  let mut recWrites : Array Term := #[]
+  for op in c.tmplOps 0 do
+    recWrites := recWrites ++ (← valueWrites (← `(st)) c.rs op)
+  elabCommand (← `(command| def $(mkIdent `shiefRecord):ident (st : $(mkIdent `State)) : BaseIO Unit :=
+    $(← doSeq recWrites)))
+  unless c.stateless do return
+  let fromProps (body : Term) : CommandElabM Term :=
+    c.orderedPropRs.foldrM (init := body) fun r b => `(let $(mkIdent r.name) := p.$(mkIdent r.field); $b)
+  let mut writes : Array Term := #[]
+  for op in c.tmplOps 0 do
+    writes := writes ++ (← valueWrites (← `(st)) #[] op)
+  elabCommand (← `(command| def $(mkIdent `shiefRecordP):ident (p : $(mkIdent `Props)) : BaseIO Unit :=
+    $(← fromProps (← doSeq writes))))
+  let mut patches : Array Term := #[]
+  for op in c.shellOps, k in [:c.shellOps.size] do
+    if op.mask == 0 then continue
+    let t ← patchTerm (← `(st)) (← `(pb)) (← `(base)) #[] k op
+    patches := patches.push (← `(if (mask &&& $(← u64Lit op.mask)) != 0 then $t else pure ()))
+  elabCommand (← `(command|
+    def $(mkIdent `shiefPatch):ident (base pb : UInt32) (mask : UInt64) (p : $(mkIdent `Props)) : BaseIO Unit :=
+      $(← fromProps (← doSeq patches))))
+
+/-- Per `<Match>`: unmount, dirty, flush and sync over its `MatchState_i`. Returns each match's dependency
+mask. -/
+private def emitMatches (c : SpecCtx) : CommandElabM (Array Mask) := do
+  let st := mkIdent `State
+  let mut matchDeps : Array Mask := #[]
+  for mb in c.cv.matchViews, mi in [:c.cv.matchViews.size] do
+    let md' := c.spec.matchDecls[mb.matchIdx]!
+    let armSigs := c.matchArmSigs[mi]!
+    let (mOff, _) := c.matchOffsets[mi]!
+    let msTy := numbered "MatchState_" mi
+    let unmFn := numbered "shiefMatchUnmount_" mi
+    let mut unmAlts : Array MatchAlt := #[← `(Lean.Parser.Term.matchAltExpr| | .empty => pure ())]
+    let mut dirtyAlts : Array MatchAlt := #[← `(Lean.Parser.Term.matchAltExpr| | .empty => false)]
+    let mut flushAlts : Array MatchAlt := #[← `(Lean.Parser.Term.matchAltExpr| | .empty => pure .empty)]
+    let mut syncAlts : Array MatchAlt := #[]
+    let mut mDep : Mask := depMask c.rs md'.scrut
+    for arm in md'.arms, asig in armSigs, j in [:md'.arms.size] do
+      let ctor := numbered "arm_" j
+      let unm ← kidFn asig `unmount
+      let dirty ← kidFn asig `dirty
+      let fl ← kidFn asig `flush
+      let setP ← kidFn asig `setProps
+      let kid ← `($(childFn asig `shiefKid) ())
+      unmAlts := unmAlts.push (← `(Lean.Parser.Term.matchAltExpr| | .$ctor:ident c => $unm c detach))
+      dirtyAlts := dirtyAlts.push (← `(Lean.Parser.Term.matchAltExpr| | .$ctor:ident c => $dirty c))
+      flushAlts := flushAlts.push (← `(Lean.Parser.Term.matchAltExpr|
+        | .$ctor:ident c => do
+          let c ← if force || $dirty c then ($fl c) else pure c
+          pure (.$ctor:ident c)))
+      let mut propArgs : Array Term := arm.patVars.map fun v => mkIdent v
+      for (_, e) in arm.passes do
+        mDep := mDep ||| depMask c.rs e
+        propArgs := propArgs.push (← withReactives (← `(rt)) c.rs (← c.fragArg (← `(rt.model.base.raw)) e))
+      for r in asig.ctxNeeds do
+        let ce := c.ctxValueFor mb.ctxOverrides r
+        mDep := mDep ||| depMask c.rs ce
+        propArgs := propArgs.push (← withReactives (← `(rt)) c.rs ce)
+      let pTerm ← `($(propsMk asig) $propArgs*)
+      syncAlts := syncAlts.push (← `(Lean.Parser.Term.matchAltExpr|
+        | $(arm.pat) => do
+          let p := $pTerm
+          (match ms with
+          | .$ctor:ident c => do
+            let c := $setP c p
+            let c ← if $dirty c then ($fl c) else pure c
+            pure (.$ctor:ident c)
+          | other => do
+            ($unmFn:ident other true)
+            let c ← Shief.Collection.Kid.mount $kid Shief.Runtime.NodeId.none
+              ⟨rt.model.base.raw + $(lit mb.slotOffset)⟩ (rt.model.hBase + $(lit mOff)) p
+            pure (.$ctor:ident c))))
+    matchDeps := matchDeps.push mDep
+    elabCommand (← `(command|
+      def $unmFn:ident (ms : $msTy) (detach : Bool) : BaseIO Unit :=
+        match ms with $unmAlts:matchAlt*))
+    elabCommand (← `(command|
+      @[inline] def $(numbered "shiefMatchDirty_" mi):ident (ms : $msTy) : Bool :=
+        match ms with $dirtyAlts:matchAlt*))
+    elabCommand (← `(command|
+      def $(numbered "shiefMatchFlush_" mi):ident (ms : $msTy) (force : Bool) : BaseIO $msTy :=
+        match ms with $flushAlts:matchAlt*))
+    let scrutT ← withReactives (← `(rt)) c.rs md'.scrut
+    elabCommand (← `(command|
+      def $(numbered "shiefMatchSync_" mi):ident (rt : $st) (ms : $msTy) : BaseIO $msTy :=
+        match $scrutT:term with $syncAlts:matchAlt*))
+  return matchDeps
+
+private def emitUnmount (c : SpecCtx) : CommandElabM Unit := do
+  let mut items : Array DoItem := #[← `(Lean.Parser.Term.doSeqItem|
+    if detach then Shief.Runtime.OpBuf.removeNode rt.model.base)]
+  unless c.isLeaf do
+    for tr in c.spec.triggers, k in [:c.spec.triggers.size] do
+      if tr.onUnmount then
+        items := items.push (← `(Lean.Parser.Term.doSeqItem| ($(numbered "shiefTrigger_" k):ident rt.model)))
+    for k in [:c.numFx] do
+      let fxf := numbered "fx_" k
+      items := items.push (← `(Lean.Parser.Term.doSeqItem|
+        if (rt.$fxf).id != 0 then Shief.Runtime.Host.cancel (rt.$fxf).id))
+    for ch in c.cv.children, i in [:c.cv.children.size] do
+      items := items.push (← `(Lean.Parser.Term.doSeqItem| ($(← kidFn ch.sig `unmount) rt.$(childField i) false)))
+    for (t, _) in c.compTables do
+      items := items.push (← if t.isModel
+        then `(Lean.Parser.Term.doSeqItem| Shief.Collection.ViewTable.release $(vtName t) rt)
+        else `(Lean.Parser.Term.doSeqItem| Shief.Collection.Table.release $(itName t) rt))
+    for mi in [:c.cv.matchViews.size] do
+      items := items.push (← `(Lean.Parser.Term.doSeqItem|
+        ($(numbered "shiefMatchUnmount_" mi):ident rt.$(numbered "match_" mi) false)))
+  items := items.push (← `(Lean.Parser.Term.doSeqItem|
+    Shief.Runtime.OpBuf.releaseNodes rt.model.base $(lit c.cv.shellTmpl.stride)))
+  elabCommand (← `(command|
+    def $(mkIdent `shiefUnmount):ident (rt : $(mkIdent `State)) (detach : Bool) : BaseIO Unit := do
+      $[$items]*
+      pure ()))
+
+/-! ### Flush
+
+The flush body is a `do` block over `let mut cur` and `let mut mask`; each part below adds its items. -/
+
+/-- Pulls changed shared-store fields into the model and binds `shiefSharedChanged`. -/
+private def flushSharedItems (c : SpecCtx) : CommandElabM (Array DoItem) := do
+  unless c.usesShared do return #[]
+  let cur := curId
+  let mut items : Array DoItem := #[
+    ← `(Lean.Parser.Term.doSeqItem| let shiefGv ← Shief.Shared.getGlobalVersion),
+    ← `(Lean.Parser.Term.doSeqItem| let shiefSharedChanged := shiefGv != ($cur).sharedVer)]
+  let mut pullItems : Array DoItem := #[]
+  for (sd, fds) in c.md.sharedUses do
+    for (_, fd) in fds do
+      let r := c.reactive fd.name
+      let f := mkIdent r.field
+      let b ← u64Lit (bitOf r)
+      pullItems := pullItems.push (← `(Lean.Parser.Term.doSeqItem| let v ← ($(mkCIdent (sd.fullName ++ fd.name))).get))
+      pullItems := pullItems.push (← `(Lean.Parser.Term.doSeqItem|
+        if v != ($cur).model.$f then
+          let m := ($cur).model
+          $cur:ident := { $cur with model := default }
+          $cur:ident := { $cur with model := { m with $f:ident := v } }
+          mask := mask ||| $b))
+  items := items.push (← `(Lean.Parser.Term.doSeqItem|
+    if shiefSharedChanged then
+      $[$pullItems]*
+      $cur:ident := { $cur with sharedVer := shiefGv }))
+  return items
+
+/-- Model memos, view memos, then the shell's own patches. -/
+private def flushOwnItems (c : SpecCtx) : CommandElabM (Array DoItem) := do
+  let cur := curId
+  let mut items : Array DoItem := #[]
+  unless c.md.memoOrder.isEmpty do
+    items := items ++ #[
+      ← `(Lean.Parser.Term.doSeqItem| let m := ($cur).model),
+      ← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with model := default }),
+      ← `(Lean.Parser.Term.doSeqItem| let (m, mask') := $(mkIdent `shiefFlushModelMemos) m mask),
+      ← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with model := m }),
+      ← `(Lean.Parser.Term.doSeqItem| mask := mask')]
+  for m in c.viewMemoRs do
+    let dm := depMask c.rs m.memo?.get!
+    if dm == 0 then continue
+    let f := mkIdent m.field
+    let body ← withReactives cur c.rs m.memo?.get!
+    let mb ← u64Lit (bitOf m)
+    items := items.push (← `(Lean.Parser.Term.doSeqItem|
+      if $(← maskTest dm) then
+        let v : $(m.ty) := $body
+        if v != ($cur).$f then
+          $cur:ident := { $cur with $f:ident := v }
+          mask := mask ||| $mb))
+  for op in c.shellOps, k in [:c.shellOps.size] do
+    if op.mask == 0 then continue
+    let t ← patchTerm cur (← `(pb)) (← `(base)) c.rs k op
+    items := items.push (← `(Lean.Parser.Term.doSeqItem| if $(← maskTest op.mask) then ($t:term)))
+  return items
+
+/-- Static children leave the state once and go back once: each `{ cur with child_i := _ }` emits a copy of
+every field, so per-child updates would grow with children × fields. -/
+private def flushKidItems (c : SpecCtx) : CommandElabM (Array DoItem) := do
+  let cur := curId
+  let mut items : Array DoItem := #[]
+  let mut putKids : Array DoItem := #[]
+  for i in [:c.cv.children.size] do
+    let k := kidLocal i
+    let cf := childField i
+    items := items.push (← `(Lean.Parser.Term.doSeqItem| let mut $k:ident := ($cur).$cf))
+    items := items.push (← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with $cf:ident := default }))
+    putKids := putKids.push (← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with $cf:ident := $k }))
+  for ch in c.cv.children, i in [:c.cv.children.size] do
+    let k := kidLocal i
+    let es := ch.props.map (·.2) ++ ch.sig.ctxNeeds.map (c.ctxValueFor ch.ctxOverrides)
+    let dm := es.foldl (fun m e => m ||| depMask c.rs e) 0
+    let dirty ← kidFn ch.sig `dirty
+    let flush ← kidFn ch.sig `flush
+    let setP ← if dm == 0 then pure #[] else do
+      let vals ← es.mapM fun e => do withReactives cur c.rs (← c.fragArg (← `(base)) e)
+      let setProps ← kidFn ch.sig `setProps
+      pure #[← `(Lean.Parser.Term.doSeqItem|
+        if $(← maskTest dm) then $k:ident := $setProps $k ($(propsMk ch.sig) $vals*))]
+    let baseCond ← if dm == 0 then `($dirty $k) else `($(← maskTest dm) || $dirty $k)
+    let cond ← if ch.sig.usesShared then `(shiefSharedChanged || $baseCond) else pure baseCond
+    let flushCond ← if ch.sig.usesShared then `(shiefSharedChanged || $dirty $k) else `($dirty $k)
+    items := items.push (← `(Lean.Parser.Term.doSeqItem|
+      if $cond then
+        $[$setP]*
+        if $flushCond then $k:ident ← ($flush $k)))
+  return items ++ putKids
+
+/-- Marks list items whose props changed, runs `toggle`/`sync`, then flushes each list's dirty items. -/
+private def flushTableItems (c : SpecCtx) : CommandElabM (Array DoItem) := do
+  let cur := curId
+  let mut items : Array DoItem := #[]
+  for (t, _) in c.compTables, li in [:c.compTables.size] do
+    let (tSlotFn, tAllFn, tblId) :=
+      if t.isModel then (mkCIdent ``Shief.Collection.ViewTable.touchSlot, mkCIdent ``Shief.Collection.ViewTable.touchAll, vtName t)
+      else (mkCIdent ``Shief.Collection.Table.touchSlot, mkCIdent ``Shief.Collection.Table.touchAll, itName t)
+    let mut anyDm : Mask := 0
+    let mut bits : Array Term := #[]
+    for lp in c.listProps[li]!, i in [:c.listProps[li]!.size] do
+      let bitT ← `(($(lit (propBit i)) : UInt32))
+      match lp.sel? with
+      | some (key, k) =>
+        let dm := depMask c.rs key
+        if dm == 0 then continue
+        let lets ← c.hoist cur #[key]
+        let selF := numbered "selPrev_" k
+        items := items.push (← `(Lean.Parser.Term.doSeqItem|
+          if $(← maskTest dm) then
+            $[$lets]*
+            let v : UInt32 := $key
+            let p := ($cur).$selF
+            if v != p then
+              $cur:ident := { $cur with $selF:ident := v }
+              $cur:ident := $tSlotFn $tblId ⟨v⟩ $bitT ($tSlotFn $tblId ⟨p⟩ $bitT $cur)))
+      | none =>
+        let dm := depMask c.rs lp.expr
+        if dm == 0 then continue
+        anyDm := anyDm ||| dm
+        bits := bits.push (← `(if $(← maskTest dm) then $bitT else 0))
+    unless anyDm == 0 do
+      let all ← bits.foldlM (fun acc b => `($acc ||| $b)) (← `((0 : UInt32)))
+      items := items.push (← `(Lean.Parser.Term.doSeqItem|
+        if $(← maskTest anyDm) then $cur:ident := $tAllFn $tblId $all $cur))
+  for t in c.spec.tables do
+    let (src, act) := match t.show?, t.each? with
+      | some m, _ => (m, `toggle)
+      | none, some (src, _) => (src, `sync)
+      | none, none => (.anonymous, .anonymous)
+    if src.isAnonymous then continue
+    items := items.push (← `(Lean.Parser.Term.doSeqItem|
+      if $(← maskTest (bitOf (c.reactive src))) then
+        let ((), c) ← $(mkIdent (t.name ++ act)):ident $cur
+        $cur:ident := c))
+  for (t, cl) in c.compTables do
+    let sync ← if t.isModel then `(Shief.Collection.ViewTable.sync $(vtName t))
+      else `(Shief.Collection.Table.flushDirty $(itName t))
+    let flushAll ← if t.isModel then `(Shief.Collection.ViewTable.flushAll $(vtName t))
+      else `(Shief.Collection.Table.flushAll $(itName t))
+    items := items.push (← `(Lean.Parser.Term.doSeqItem| $cur:ident ← ($sync $cur)))
+    if cl.sig.usesShared then
+      items := items.push (← `(Lean.Parser.Term.doSeqItem|
+        if shiefSharedChanged then
+          $cur:ident ← ($flushAll $cur)))
+  return items
+
+/-- Re-syncs a match whose dependencies changed, else flushes its arm if dirty. -/
+private def flushMatchItems (c : SpecCtx) (matchDeps : Array Mask) : CommandElabM (Array DoItem) := do
+  let cur := curId
+  let mut items : Array DoItem := #[]
+  for mi in [:c.cv.matchViews.size] do
+    let mf := numbered "match_" mi
+    let dirtyFn := numbered "shiefMatchDirty_" mi
+    let flushFn := numbered "shiefMatchFlush_" mi
+    let armUsesShared := c.matchArmSigs[mi]!.any (·.usesShared)
+    let flushCond ← if armUsesShared then `(shiefSharedChanged || $dirtyFn:ident ($cur).$mf) else `($dirtyFn:ident ($cur).$mf)
+    let forceArg ← if armUsesShared then `(shiefSharedChanged) else `(false)
+    let flushOnly : TSyntax ``Lean.Parser.Term.doSeq ← `(Lean.Parser.Term.doSeq|
+      let ms := ($cur).$mf
+      $cur:ident := { $cur with $mf:ident := .empty }
+      let ms ← $flushFn:ident ms $forceArg
+      $cur:ident := { $cur with $mf:ident := ms })
+    let dm := matchDeps[mi]!
+    if dm == 0 then
+      items := items.push (← `(Lean.Parser.Term.doSeqItem| if $flushCond then $flushOnly))
+    else
+      items := items.push (← `(Lean.Parser.Term.doSeqItem|
+        if $(← maskTest dm) then
+          let ms := ($cur).$mf
+          $cur:ident := { $cur with $mf:ident := .empty }
+          let ms ← $(numbered "shiefMatchSync_" mi):ident $cur ms
+          let ms ← if $forceArg then $flushFn:ident ms true else pure ms
+          $cur:ident := { $cur with $mf:ident := ms }
+        else if $flushCond then $flushOnly))
+  return items
+
+/-- Runs the reactive triggers whose masks or edges fired; returns the edge bookkeeping and trigger items. -/
+private def flushTriggerItems (c : SpecCtx) : CommandElabM (Array DoItem × Array DoItem) := do
+  let cur := curId
+  let mut edgeSyncItems : Array DoItem := #[]
+  for r in c.edgeRs, j in [:c.edgeRs.size] do
+    let ef := numbered "edge_" j
+    let oldId := numbered "edgeOld_" j
+    let curE := numbered "edgeCur_" j
+    edgeSyncItems := edgeSyncItems ++ #[
+      ← `(Lean.Parser.Term.doSeqItem| let $oldId:ident : Bool := ($cur).$ef),
+      ← `(Lean.Parser.Term.doSeqItem| let $curE:ident : Bool := $(← readReactive cur r)),
+      ← `(Lean.Parser.Term.doSeqItem| $cur:ident := { $cur with $ef:ident := $curE })]
+  let mut trigItems : Array DoItem := #[]
+  for k in [:c.spec.triggers.size] do
+    let (cm, edges, fxIdx?) := c.trigPlans[k]!
+    let some fi := fxIdx? | continue
+    let mut condParts : Array Term := #[]
+    if cm != 0 then
+      condParts := condParts.push (← maskTest cm)
+    for (eIdx, isPos) in edges do
+      let oldId := numbered "edgeOld_" eIdx
+      let curE := numbered "edgeCur_" eIdx
+      condParts := condParts.push (← if isPos then `(!$oldId && $curE) else `($oldId && !$curE))
+    let some first := condParts[0]? | continue
+    let cond ← condParts.extract 1 condParts.size |>.foldlM (init := first) fun acc p => `($acc || $p)
+    let fxf := numbered "fx_" fi
+    trigItems := trigItems.push (← `(Lean.Parser.Term.doSeqItem|
+      if $cond then
+        let prev := ($cur).$fxf
+        if prev.id != 0 then Shief.Runtime.Host.cancel prev.id
+        let m := ($cur).model
+        $cur:ident := { $cur with model := default, $fxf:ident := {} }
+        let ⟨h, m⟩ ← ($(numbered "shiefTrigger_" k):ident m)
+        $cur:ident := { $cur with model := m, $fxf:ident := h }))
+  return (edgeSyncItems, trigItems)
+
+private def emitFlush (c : SpecCtx) (matchDeps : Array Mask) : CommandElabM Unit := do
+  let st := mkIdent `State
+  let cur := curId
+  let iFlush := mkIdent `shiefFlush
+  let flushItems := (← flushSharedItems c) ++ (← flushOwnItems c) ++ (← flushKidItems c) ++
+    (← flushTableItems c) ++ (← flushMatchItems c matchDeps)
+  if !c.hasReactiveTriggers then
+    elabCommand (← `(command|
+      def $iFlush:ident (rt : $st) : BaseIO $st := do
+        let pb := rt.pBase
+        let base := rt.model.base.raw
+        let mut $cur:ident := rt
+        let mut mask := rt.dirty ||| rt.model.dirty
+        $[$flushItems]*
+        let m := ($cur).model
+        $cur:ident := { $cur with model := default }
+        return { $cur with model := { m with dirty := 0 }, dirty := 0 }))
+  else
+    let iFlushStep := mkIdent `shiefFlushStep
+    let (edgeSyncItems, trigItems) ← flushTriggerItems c
+    elabCommand (← `(command|
+      def $iFlushStep:ident (runTrigs : Bool) : Nat → $st → BaseIO $st
+        | 0, rt => pure { rt with model := { rt.model with dirty := 0 }, dirty := 0 }
+        | fuel + 1, rt => do
+          let pb := rt.pBase
+          let base := rt.model.base.raw
+          let mut $cur:ident := rt
+          let mut mask := rt.dirty ||| rt.model.dirty
+          $[$flushItems]*
+          let m := ($cur).model
+          $cur:ident := { $cur with model := default }
+          $cur:ident := { $cur with model := { m with dirty := 0 }, dirty := 0 }
+          $[$edgeSyncItems]*
+          if runTrigs then
+            $[$trigItems]*
+            if ($cur).dirty != 0 || ($cur).model.dirty != 0 then ($iFlushStep:ident true fuel $cur) else pure $cur
+          else
+            pure $cur))
+    elabCommand (← `(command|
+      @[inline] def $iFlush:ident (rt : $st) : BaseIO $st := $iFlushStep true 4 rt))
+
+/-! ### Mount -/
+
+/-- `shiefInit`: builds the state for a fresh mount, before any child exists. -/
+private def emitInit (c : SpecCtx) : CommandElabM Unit := do
+  let md := c.md
+  let mut modelInitArgs : Array Term := #[← `(baseRaw), ← `(hBase)]
+  for (_, rn) in md.refs do
+    let off := (c.cv.refs.find? (·.1.getId == rn)).map (·.2) |>.getD 0
+    modelInitArgs := modelInitArgs.push (← `(Shief.Runtime.NodeId.mk (baseRaw + $(lit off))))
+  for r in md.modelRs.filter (·.isProp) do
+    modelInitArgs := modelInitArgs.push (← `(p.$(mkIdent r.field)))
+  let mut mountItems : Array DoItem := #[
+    ← `(Lean.Parser.Term.doSeqItem| let shiefM := $(mkIdent `shiefInitModel) $modelInitArgs*)]
+  for r in md.modelRs do
+    mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem| let $(mkIdent r.name) := shiefM.$(mkIdent r.field)))
+  for r in c.rs.filter fun r => !r.isModel && r.isProp do
+    mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem| let $(mkIdent r.name) := p.$(mkIdent r.field)))
+  for m in c.viewMemoRs do
+    mountItems := mountItems.push (← `(Lean.Parser.Term.doSeqItem| let $(mkIdent m.name) : $(m.ty) := $(m.memo?.get!)))
+
+  -- In `State` field order (see `emitStateDecls`).
+  let mut stateVals : Array Term := #[← `(shiefM), ← `(link.patchBase), ← `(0), ← `(#[])]
+  for r in c.rs.filter (!·.isModel) do stateVals := stateVals.push (mkIdent r.name)
+  for (t, cl) in c.compTables, li in [:c.compTables.size] do
+    let anchor ← match cl.anchorSlotOffset with
+      | some a => `(Shief.Runtime.NodeId.mk (baseRaw + $(lit a)))
+      | none => `(Shief.Runtime.NodeId.none)
+    let parent ← `(Shief.Runtime.NodeId.mk (baseRaw + $(lit cl.parentSlotOffset)))
+    let hb ← `(hBase + $(lit (c.listOffsets[li]! + 1)))
+    stateVals := stateVals.push (← if t.isModel
+      then `(Shief.Collection.TableDom.empty $parent $anchor $hb)
+      else `(Shief.Collection.KeyedComps.empty (Row := $(rowTy t)) $parent $anchor $hb))
+  for _ in c.cv.children do stateVals := stateVals.push (← `(default))
+  for _ in [:c.cv.matchViews.size] do stateVals := stateVals.push (← `(.empty))
+  for lps in c.listProps do
+    for lp in lps do
+      if let some (key, _) := lp.sel? then stateVals := stateVals.push (← `(($key : UInt32)))
+  for _ in [:c.numFx] do stateVals := stateVals.push (← `(({} : Shief.Handle)))
+  for r in c.edgeRs do stateVals := stateVals.push (← `(($(mkIdent r.name) : Bool)))
+  if c.usesShared then stateVals := stateVals.push (← `((0 : UInt64)))
+
+  elabCommand (← `(command|
+    def $(mkIdent `shiefInit):ident (baseRaw hBase : UInt32) (link : Shief.Runtime.Link) (p : $(mkIdent `Props))
+        : $(mkIdent `State) := Id.run do
+      $[$mountItems]*
+      return ⟨$[$stateVals],*⟩))
+
+/-- `shiefRest`: mounts slot fragments, children, lists and matches once the shell exists, then runs mount
+triggers. -/
+private def emitRest (c : SpecCtx) : CommandElabM Unit := do
+  let cv := c.cv
+  let iFlush := mkIdent `shiefFlush
+  let mut items : Array DoItem := #[]
+  unless cv.frags.isEmpty do
+    items := items.push (← `(Lean.Parser.Term.doSeqItem| let link ← ST.Ref.get $(mkIdent `shiefLink)))
+  for k in [:cv.frags.size] do
+    let ops := c.tmplOps (k + 1)
+    let (u, f) := recWordsOf ops
+    let mut writes : Array Term := #[← `(Shief.Runtime.OpBuf.mountHead ⟨(link.tmplBase + $(lit (k + 1))).toUInt16⟩
+        Shief.Runtime.NodeId.none Shief.Runtime.NodeId.none 1 0 st.model.base st.model.hBase $(lit u) $(lit f))]
+    for op in ops do writes := writes ++ (← valueWrites (← `(st)) c.rs op)
+    writes := writes.push (← `(Shief.Runtime.OpBuf.mountEnd))
+    items := items.push (← `(Lean.Parser.Term.doSeqItem| $(← doSeq writes):term))
+  for ch in cv.children, i in [:cv.children.size] do
+    let args ← (ch.props.map (·.2) ++ ch.sig.ctxNeeds.map (c.ctxValueFor ch.ctxOverrides)).mapM fun e => do
+      withReactives (← `(st)) c.rs (← c.fragArg (← `(st.model.base.raw)) e)
+    items := items.push (← `(Lean.Parser.Term.doSeqItem|
+      let st := { st with $(childField i):ident := ← (Shief.Collection.Kid.mount ($(childFn ch.sig `shiefKid) ())
+        Shief.Runtime.NodeId.none ⟨st.model.base.raw + $(lit ch.slotOffset)⟩ (st.model.hBase + $(lit c.childOffsets[i]!))
+        ($(propsMk ch.sig) $args*)) }))
+  for t in c.spec.tables do
+    if let some m := t.show? then
+      items := items.push (← `(Lean.Parser.Term.doSeqItem|
+        let st ← if $(← readReactive (← `(st)) (c.reactive m)) then
+            (do let ((), st) ← $(mkIdent (t.name ++ `toggle)):ident st; pure st)
+          else pure st))
+    if t.each?.isSome then
+      items := items.push (← `(Lean.Parser.Term.doSeqItem|
+        let st ← (do let ((), st) ← $(mkIdent (t.name ++ `sync)):ident st; pure st)))
+  for mi in [:cv.matchViews.size] do
+    items := items.push (← `(Lean.Parser.Term.doSeqItem|
+      let st := { st with $(numbered "match_" mi):ident := ← ($(numbered "shiefMatchSync_" mi):ident st .empty) }))
+
+  let mut hookItems : Array DoItem := #[]
+  if c.usesShared then
+    hookItems := hookItems.push (← if c.hasReactiveTriggers
+      then `(Lean.Parser.Term.doSeqItem| let st ← $(mkIdent `shiefFlushStep):ident false 1 st)
+      else `(Lean.Parser.Term.doSeqItem| let st ← $iFlush:ident st))
+  for tr in c.spec.triggers, k in [:c.spec.triggers.size] do
+    unless tr.onMount do continue
+    let trId := numbered "shiefTrigger_" k
+    hookItems := hookItems.push (← match c.trigPlans[k]!.2.2 with
+      | some fi =>
+        let fxf := numbered "fx_" fi
+        `(Lean.Parser.Term.doSeqItem|
+          let st ← (do
+            let m := st.model
+            let st := { st with model := default }
+            let ⟨h, m⟩ ← ($trId:ident m)
+            pure { st with model := m, $fxf:ident := h }))
+      | none =>
+        `(Lean.Parser.Term.doSeqItem|
+          let st ← (do
+            let m := st.model
+            let st := { st with model := default }
+            let ⟨_, m⟩ ← ($trId:ident m)
+            pure { st with model := m })))
+  if !hookItems.isEmpty then
+    hookItems := hookItems.push (← `(Lean.Parser.Term.doSeqItem|
+      let st ← (do
+        let st := { st with outbox := #[] }
+        if st.dirty != 0 || st.model.dirty != 0 then $iFlush:ident st else pure st)))
+
+  elabCommand (← `(command|
+    def $(mkIdent `shiefRest):ident (st : $(mkIdent `State)) : BaseIO $(mkIdent `State) := do
+      $[$items]*
+      $[$hookItems]*
+      return st))
+
+/-! ### Dispatch -/
+
+/-- A `match shiefMsg` delivering a child's `Out` messages: events go to their handlers, context writes to the
+providing signal or further up. `none` when the child sends nothing. -/
+private def deliverChain (c : SpecCtx) (ov : Array (CtxRef × Term)) (cs : CompSig) (evs : Array (Nat × Term)) :
+    CommandElabM (Option Term) := do
+  let runM := mkIdent `shiefRunModel
+  let am := mkIdent `ActionM
+  let ctor (n : Name) : Ident := mkCIdent (cs.fullName ++ n)
+  let vT : Term := mkIdent `shiefV
+  let mut alts : Array MatchAlt := #[]
+  for (en, payload?) in cs.events, idx in [:cs.events.size] do
+    let hasPayload := payload?.isSome
+    let arm ← match evs.find? (·.1 == idx) with
+      | some (_, h) =>
+        if hasPayload then `($runM (Shief.PayloadHandler.deliver $h $vT) rt)
+        else `($runM ($h : $am Unit) rt)
+      | none => `(pure ((), rt))
+    alts := alts.push (← if hasPayload
+      then `(Lean.Parser.Term.matchAltExpr| | $(ctor (outEvent en)) $(mkIdent `shiefV) => $arm)
+      else `(Lean.Parser.Term.matchAltExpr| | $(ctor (outEvent en)) => $arm))
+  for r in cs.ctxNeeds do
+    let arm ← match effectiveCtx c.spec ov r with
+      | some e =>
+        match (if e.raw.isIdent then c.md.signals.find? (·.name == e.raw.getId) else none) with
+        | some s => `($runM ($(mkIdent s.name).set $vT) rt)
+        | none => `(pure ((), rt))
+      | none => `(pure ((), $(mkIdent `shiefBubble) ($(mkIdent (outCtx r)) $vT) rt))
+    alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(ctor (outCtx r)) $(mkIdent `shiefV) => $arm))
+  if alts.isEmpty then return none
+  alts := alts.push (← `(Lean.Parser.Term.matchAltExpr| | $(ctor (`Out ++ `shiefNone)) => pure ((), rt)))
+  return some (← `(match $(mkIdent `shiefMsg):term with $alts:matchAlt*))
+
+private def deliverLoop (d : Term) : CommandElabM Term :=
+  `(do
+    let mut rt := rt
+    for $(mkIdent `shiefMsg):ident in msgs do
+      let ((), rt') ← $d:term
+      rt := rt'
+    pure ((), rt))
+
+/-- Delivers `msgs` through `deliverChain`, or drops them when the child sends nothing. -/
+private def deliverTail (c : SpecCtx) (ov : Array (CtxRef × Term)) (cs : CompSig) (evs : Array (Nat × Term)) :
+    CommandElabM Term := do
+  match ← deliverChain c ov cs evs with
+  | none => `(let _ := msgs; pure ((), rt))
+  | some d =>
+    let dl ← deliverLoop d
+    `(if msgs.isEmpty then pure ((), rt) else $dl)
+
+/-- Tag ranges for lists, matches, callbacks and DOM handlers, as terms over `rt`. -/
+private def dispatchArms (c : SpecCtx) : CommandElabM (Array (Nat × Nat × Term)) := do
+  let runM := mkIdent `shiefRunModel
+  let sub ← u64Lit subBit
+  let mut arms : Array (Nat × Nat × Term) := #[]
+  for (t, cl) in c.compTables.reverse, li in (List.range c.compTables.size).reverse do
+    let off := c.listOffsets[li]!
+    let tail ← match ← deliverChain c cl.ctxOverrides cl.sig cl.events with
+      | none => `(let _ := r; pure ((), rt))
+      | some d => do
+        let dl ← deliverLoop d
+        `(match r with
+        | none => pure ((), rt)
+        | some msgs =>
+          if msgs.isEmpty then pure ((), rt) else
+          let $(mkIdent cl.slotVar):ident : Shief.Runtime.SlotId := Shief.Runtime.SlotId.mk s
+          $dl)
+    let dispCall ← if t.isModel then `(Shief.Collection.ViewTable.dispatchSlot $(vtName t) ⟨s⟩ rt)
+      else `(Shief.Collection.Table.dispatchSlot $(itName t) ⟨s⟩ rt)
+    arms := arms.push (off + 1, off + 1, ← `(do
+        let s ← Shief.Runtime.In.routeNext
+        let (r, rt) ← ($dispCall:term)
+        $tail:term))
+
+  for mb in c.cv.matchViews.reverse, mi in (List.range c.cv.matchViews.size).reverse do
+    let (off, w) := c.matchOffsets[mi]!
+    if w == 0 then continue
+    let md' := c.spec.matchDecls[mb.matchIdx]!
+    let mf := numbered "match_" mi
+    let mut mAlts : Array MatchAlt := #[← `(Lean.Parser.Term.matchAltExpr| | .empty => pure ((), rt))]
+    for arm in md'.arms, asig in c.matchArmSigs[mi]!, j in [:md'.arms.size] do
+      let ctor := numbered "arm_" j
+      let tail ← deliverTail c mb.ctxOverrides asig arm.events
+      let (dispatch, takeOut, dirty) := (← kidFn asig `dispatch, ← kidFn asig `takeOut, ← kidFn asig `dirty)
+      mAlts := mAlts.push (← `(Lean.Parser.Term.matchAltExpr|
+        | .$ctor:ident c => do
+          let ((), c) ← ($dispatch (tag - $(lit off)) c)
+          let (msgs, c) := $takeOut c
+          let d := $dirty c
+          let rt := { rt with $mf:ident := .$ctor:ident c, dirty := if d then rt.dirty ||| $sub else rt.dirty }
+          $tail:term))
+    arms := arms.push (off + 1, off + w, ← `(do
+        let ms := rt.$mf
+        let rt := { rt with $mf:ident := .empty }
+        (match ms with $mAlts:matchAlt*)))
+
+  for cb in c.md.callbacks, k in [:c.md.callbacks.size] do
+    let cbFn := numbered "shiefCb_" k
+    let arm ← match cb.payload with
+      | some ty => `(do let shiefPayload : $ty ← Shief.HostRepr.read; ($runM:ident ($cbFn shiefPayload) rt))
+      | none => `($runM $cbFn rt)
+    arms := arms.push (cb.tag, cb.tag, arm)
+
+  for hb in c.cv.handlers.reverse do
+    let actualTag := c.cbCount + hb.tag
+    let arm ← `($runM (Shief.EventHandler.dispatch $(hb.expr) (Shief.Event.read $(mkCIdent hb.event))) rt)
+    arms := arms.push (actualTag, actualTag, arm)
+  return arms
+
+/-- Children with handlers leave the state once per dispatch (see `flushKidItems`); their arms work on
+locals. Returns the arms and the take/put items around them. -/
+private def kidDispatchArms (c : SpecCtx) :
+    CommandElabM (Array (Nat × Nat × TSyntax ``Lean.Parser.Term.doSeq) × Array DoItem × Array DoItem) := do
+  let sub ← u64Lit subBit
+  let mut arms : Array (Nat × Nat × TSyntax ``Lean.Parser.Term.doSeq) := #[]
+  let mut takeKids : Array DoItem := #[]
+  let mut putKids : Array DoItem := #[]
+  for ch in c.cv.children.reverse, i in (List.range c.cv.children.size).reverse do
+    if ch.sig.handlerCount == 0 then continue
+    let off := c.childOffsets[i]!
+    let cf := childField i
+    let k := kidLocal i
+    let tail ← deliverTail c ch.ctxOverrides ch.sig ch.events
+    let (dispatch, takeOut, dirty) := (← kidFn ch.sig `dispatch, ← kidFn ch.sig `takeOut, ← kidFn ch.sig `dirty)
+    takeKids := takeKids ++ #[
+      ← `(Lean.Parser.Term.doSeqItem| let mut $k:ident := rt.$cf),
+      ← `(Lean.Parser.Term.doSeqItem| rt := { rt with $cf:ident := default })]
+    putKids := putKids.push (← `(Lean.Parser.Term.doSeqItem| rt := { rt with $cf:ident := $k }))
+    arms := arms.push (off + 1, off + ch.sig.handlerCount, ← `(Lean.Parser.Term.doSeq|
+        let ((), c) ← ($dispatch (tag - $(lit off)) $k)
+        let (msgs, c) := $takeOut c
+        if $dirty c then rt := $(mkIdent `shiefMarkDirty) rt $sub
+        $k:ident := c
+        let ((), r) ← ($tail:term)
+        rt := r))
+  return (arms, takeKids, putKids)
+
+private def emitDispatch (c : SpecCtx) : CommandElabM Unit := do
+  let st := mkIdent `State
+  let fxNs := mkIdent `Shief
+  let iDispatch := mkIdent `shiefDispatch
+  let arms ← dispatchArms c
+  let (kidArms, takeKids, putKids) ← kidDispatchArms c
+  if kidArms.isEmpty then
+    let sorted := arms.qsort (·.1 < ·.1)
+    let body ← tagSearch sorted (← `(pure ((), rt))) 0 sorted.size
+    elabCommand (← `(command|
+      open $fxNs:ident in
+      def $iDispatch:ident (tag : UInt32) (rt : $st) : BaseIO (Unit × $st) := $body))
+  else
+    elabCommand (← `(command|
+      @[noinline] def $(mkIdent `shiefMarkDirty):ident (rt : $st) (bits : UInt64) : $st :=
+        { rt with dirty := rt.dirty ||| bits }))
+    let mut doArms := kidArms
+    for (a, b, t) in arms do
+      doArms := doArms.push (a, b, ← `(Lean.Parser.Term.doSeq| let ((), r) ← ($t:term); rt := r))
+    let sorted := doArms.qsort (·.1 < ·.1)
+    let body := #[← tagSearchDo sorted 0 sorted.size]
+    elabCommand (← `(command|
+      open $fxNs:ident in
+      def $iDispatch:ident (tag : UInt32) (rt : $st) : BaseIO (Unit × $st) := do
+        let mut rt := rt
+        $[$takeKids]*
+        $[$body]*
+        $[$putKids]*
+        return ((), rt)))
+
+/-! ### Kid record and root -/
+
+/-- `shiefKid`: the `Kid` record parents and lists mount this component through. -/
+private def emitKid (c : SpecCtx) : CommandElabM Unit := do
+  let (recU32, recF64) := recWordsOf (c.tmplOps 0)
+  let stride := lit c.cv.shellTmpl.stride
+  let leafT ← if c.isLeaf then `(true) else `(false)
+  let kidT ← `({
+    link := ST.Ref.get $(mkIdent `shiefLink)
+    info := fun link => { tmpl := ⟨link.tmplBase.toUInt16⟩, stride := $stride
+                          recU32 := $(lit recU32), recF64 := $(lit recF64), leaf := $leafT }
+    init := $(mkIdent `shiefInit), record := $(mkIdent `shiefRecord), rest := $(mkIdent `shiefRest)
+    setProps := $(mkIdent `shiefSetProps)
+    flush := $(mkIdent `shiefFlush), dispatch := $(mkIdent `shiefDispatch), unmount := $(mkIdent `shiefUnmount)
+    takeOut := fun c => (c.outbox, { c with outbox := #[] })
+    dirty := fun c => c.dirty != 0 || c.model.dirty != 0 })
+  let kidTy ← `(Shief.Collection.Kid $(mkIdent `State) $(mkIdent `Props) $(mkIdent `Out))
+  let kidT ← if !c.stateless then pure kidT else `({ ($kidT : $kidTy) with
+    recordP := $(mkIdent `shiefRecordP), patch := $(mkIdent `shiefPatch)
+    release := fun base d => do
+      if d then Shief.Runtime.OpBuf.removeNode ⟨base⟩
+      Shief.Runtime.OpBuf.releaseNodes ⟨base⟩ $stride })
+  elabCommand (← `(command|
+    set_option compiler.extract_closed false in
+    @[inline] def $(mkIdent `shiefKid):ident (_ : Unit) : $kidTy := $kidT))
+
+/-- For an app root: links the component tree, writes the manifest and exports the wasm entry points. -/
+private def emitRoot (c : SpecCtx) (mstr : StrLit) : CommandElabM Unit := do
+  let stx := c.spec.stx
+  let st := mkIdent `State
+  let iRef := mkIdent `gStateRef
+  let iFlush := mkIdent `shiefFlush
+  let envNow ← getEnv
+  let rootDesc := ((shiefCompExt.getState envNow).reverse.find? (·.sig.fullName == c.spec.fullName)).getD c.desc
+  let linked ← match link envNow rootDesc with
+    | .ok l => pure l
+    | .error e => throwErrorAt stx e
+  let host ← match linkHost envNow linked with
+    | .ok h => pure h
+    | .error e => throwErrorAt stx e
+  try writeManifestFile mstr.getString linked host (← getMainModule).toString
+  catch e => throwErrorAt mstr m!"Shief: failed to write manifest: {e.toMessageData}"
+  let mut initItems : Array DoItem := #[]
+  for l in linked do
+    let ref := mkCIdent (l.desc.sig.fullName ++ `shiefLink)
+    initItems := initItems.push (← `(Lean.Parser.Term.doSeqItem|
+      ST.Ref.set $ref ⟨$(lit l.patchBase), $(lit l.tmplBase)⟩))
+  let defaults : Array Term ← c.ctxNeeds.mapM ctxDefaultTerm
+  elabCommand (← `(command| initialize $iRef:ident : IO.Ref $st:ident ← IO.mkRef default))
+  let sharedFlushT ← if c.usesShared then
+      `(Lean.Parser.Term.doSeqItem| Shief.Shared.flushAll)
+    else `(Lean.Parser.Term.doSeqItem| pure ())
+  elabCommand (← `(command|
+    @[export $(mkIdent `shief_lean_init):ident]
+    def $(mkIdent `shiefLeanInit):ident (rootNodeId : UInt32) : BaseIO Unit := do
+      $[$initItems]*
+      $sharedFlushT:doSeqItem
+      let st ← Shief.Collection.Kid.mount ($(mkIdent `shiefKid) ()) ⟨rootNodeId⟩ Shief.Runtime.NodeId.none 0
+        ($(mkIdent `Props.mk) $defaults*)
+      ST.Ref.set $iRef st
+      Shief.Runtime.OpBuf.flush))
+  elabCommand (← `(command|
+    @[export $(mkIdent `shief_lean_dispatch_event):ident]
+    def $(mkIdent `shiefLeanDispatchEvent):ident (_tag : UInt32) : BaseIO Unit := do
+      let rt ← ST.Ref.swap $iRef default
+      let ((), rt) ← ($(mkIdent `shiefDispatch) (← Shief.Runtime.In.levelTag) rt)
+      $sharedFlushT:doSeqItem
+      let rt := { rt with outbox := #[] }
+      let rt ← ($iFlush rt)
+      ST.Ref.set $iRef rt
+      Shief.Runtime.OpBuf.flush))
+
+/-- Elaborates one component: its model, then every declaration its view needs, in dependency order. -/
+private def elabSpec (spec : CompSpec) : CommandElabM CompSig := do
+  unless spec.isUser do
+    elabCommand (← `(command| namespace $(spec.nameId):ident))
+  try
+    let compNs ← getCurrNamespace
+    let md ← elabModelPart spec compNs
+    let c ← analyzeSpec spec compNs md
+    -- InfoTree stays enabled here so go-to-definition works in trigger and callback bodies.
+    emitTriggersCallbacks c
+    withEnableInfoTree false do
+      emitStateDecls c
+      emitPropsAndModel c
+      emitTables c
+      emitRecord c
+      let matchDeps ← emitMatches c
+      emitUnmount c
+      emitFlush c matchDeps
+      emitInit c
+      emitRest c
+      emitDispatch c
+      emitKid c
+      if let some mstr := spec.manifest? then emitRoot c mstr
+    return c.sig
   finally
-    unless isUser do
-      elabCommand (← `(command| end $nameId:ident))
+    unless spec.isUser do
+      elabCommand (← `(command| end $(spec.nameId):ident))
 
 private def recSym (fullName : Name) (f : String) : String := s!"shief_rec_{fullName.hash}_{f}"
 

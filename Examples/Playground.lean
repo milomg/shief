@@ -89,6 +89,23 @@ def key (k : Key) : ActionM Unit := do
 def toggleLog : ActionM Unit := showLog.modify (!·)
 
 shief_app where
+  style "
+    .pg { height: 100%; display: flex; flex-direction: column; }
+    .pg header { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: #111827; color: #f9fafb; }
+    .pg header button { font: inherit; padding: 3px 12px; border-radius: 6px; border: 1px solid #4b5563; background: #1f2937; color: inherit; cursor: pointer; }
+    .pg header button:disabled { opacity: .5; cursor: default; }
+    .pg header .tab.on { background: #f9fafb; color: #111827; }
+    .pg .status { flex: 1; color: #9ca3af; }
+    .pg .status.err { color: #fca5a5; }
+    .pg .status.busy { color: #fcd34d; }
+    .pg main { flex: 1; display: flex; min-height: 0; }
+    .pg textarea { flex: 1; resize: none; border: 0; border-right: 1px solid #d1d5db; padding: 14px; tab-size: 2;
+    font: 13px/1.5 ui-monospace, Menlo, monospace; background: #fff; outline: none; }
+    .pg .out { flex: 1; display: flex; min-width: 0; }
+    .pg iframe { flex: 1; border: 0; background: #fff; }
+    .pg .log { flex: 1; margin: 0; padding: 14px; overflow: auto; white-space: pre-wrap;
+    font: 12px/1.5 ui-monospace, Menlo, monospace; background: #1f2937; color: #e5e7eb; }
+    .pg .hidden { display: none !important; }"
   on onLoaded := loaded
   on onCompiled := compiled
   on onCompile := compileNow

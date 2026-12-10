@@ -103,83 +103,35 @@ def i32? : Json → Option Int32
   | .num n => some n.toInt32
   | _ => none
 
-private structure PState where
-  bs  : ByteArray
-  pos : Nat
+/-! Parsing: plain recursion over the bytes, one result type, no monad stack. -/
 
-private abbrev P := ExceptT String (StateM PState)
+private inductive R where
+  | ok  (v : Json) (i : Nat)
+  | err (msg : String)
 
-private def peek? : P (Option UInt8) := do
-  let st ← get
-  if h : st.pos < st.bs.size then return some st.bs[st.pos]
-  else return none
+private instance : Inhabited R := ⟨.err ""⟩
 
-private def bump : P UInt8 := do
-  let st ← get
-  if h : st.pos < st.bs.size then
-    let b := st.bs[st.pos]
-    set { st with pos := st.pos + 1 }
-    return b
-  else throw "unexpected end of JSON"
+/-- The byte at `i`, or 0 past the end (0 never starts or continues a JSON token). -/
+@[inline] private def byteAt (bs : ByteArray) (i : Nat) : UInt8 :=
+  if h : i < bs.size then bs[i] else 0
 
-private partial def skipWs : P Unit := do
-  match ← peek? with
-  | some 0x20 | some 0x09 | some 0x0A | some 0x0D =>
-    discard bump; skipWs
-  | _ => pure ()
+private partial def skipWs (bs : ByteArray) (i : Nat) : Nat :=
+  let b := byteAt bs i
+  if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D then skipWs bs (i + 1) else i
 
-private def expectByte (b : UInt8) (msg : String) : P Unit := do
-  let got ← bump
-  if got != b then throw msg
+private partial def skipDigits (bs : ByteArray) (i : Nat) : Nat :=
+  let b := byteAt bs i
+  if b >= 0x30 && b <= 0x39 then skipDigits bs (i + 1) else i
 
-private def expectAscii (s : String) : P Unit := do
-  for b in s.toUTF8.toList do
-    expectByte b s!"expected '{s}'"
+private partial def digitsToFloat (bs : ByteArray) (i stop : Nat) (acc : Float) : Float :=
+  if i < stop then digitsToFloat bs (i + 1) stop (acc * 10.0 + (byteAt bs i - 0x30).toFloat)
+  else acc
 
-private def hexVal (b : UInt8) : P Nat := do
-  if b >= 48 && b <= 57 then return (b - 48).toNat
-  else if b >= 65 && b <= 70 then return (b - 55).toNat
-  else if b >= 97 && b <= 102 then return (b - 87).toNat
-  else throw "invalid hex escape in JSON string"
-
-private def parseHex4 : P Nat := do
-  let a ← hexVal (← bump)
-  let b ← hexVal (← bump)
-  let c ← hexVal (← bump)
-  let d ← hexVal (← bump)
-  return (a <<< 12) ||| (b <<< 8) ||| (c <<< 4) ||| d
-
-private partial def parseString : P String := do
-  expectByte 0x22 "expected '\"'"
-  let mut out := ByteArray.empty
-  let mut done := false
-  while !done do
-    let b ← bump
-    if b == 0x22 then
-      done := true
-    else if b == 0x5C then
-      let esc ← bump
-      match esc with
-      | 0x22 => out := out.push 0x22
-      | 0x5C => out := out.push 0x5C
-      | 0x2F => out := out.push 0x2F
-      | 0x62 => out := out.push 0x08
-      | 0x66 => out := out.push 0x0C
-      | 0x6E => out := out.push 0x0A
-      | 0x72 => out := out.push 0x0D
-      | 0x74 => out := out.push 0x09
-      | 0x75 =>
-        let cp ← parseHex4
-        let c := Char.ofNat cp
-        out := out ++ (String.singleton c).toUTF8
-      | _ => throw "invalid escape sequence in JSON string"
-    else if b < 0x20 then
-      throw "unescaped control character in JSON string"
-    else
-      out := out.push b
-  match String.fromUTF8? out with
-  | some s => return s
-  | none => throw "invalid UTF-8 in JSON string"
+/-- Exponent digits, saturating: anything past 9999 is ±infinity or 0 anyway. -/
+private partial def digitsToExp (bs : ByteArray) (i stop : Nat) (acc : Nat) : Nat :=
+  if i < stop then
+    digitsToExp bs (i + 1) stop (if acc < 10000 then acc * 10 + (byteAt bs i - 0x30).toNat else acc)
+  else acc
 
 private def pow10 (n : Nat) : Float := Id.run do
   let mut acc : Float := 1.0
@@ -191,116 +143,169 @@ private def pow10 (n : Nat) : Float := Id.run do
     e := e / 2
   return acc
 
-private partial def parseNumber : P Float := do
-  let mut neg := false
-  if (← peek?) == some 0x2D then
-    discard bump; neg := true
-  let mut intPart : Float := 0.0
-  let mut digits := 0
-  let mut looping := true
-  while looping do
-    match ← peek? with
-    | some b =>
-      if b >= 48 && b <= 57 then
-        discard bump
-        intPart := intPart * 10.0 + Float.ofNat (b - 48).toNat
-        digits := digits + 1
-      else looping := false
-    | none => looping := false
-  if digits == 0 then throw "invalid JSON number"
-  let mut val := intPart
-  if (← peek?) == some 0x2E then
-    discard bump
-    let mut frac : Float := 0.0
-    let mut fdigits := 0
-    let mut fl := true
-    while fl do
-      match ← peek? with
-      | some b =>
-        if b >= 48 && b <= 57 then
-          discard bump
-          frac := frac * 10.0 + Float.ofNat (b - 48).toNat
-          fdigits := fdigits + 1
-        else fl := false
-      | none => fl := false
-    if fdigits == 0 then throw "invalid JSON fraction"
-    val := val + frac / pow10 fdigits
-  match ← peek? with
-  | some 0x65 | some 0x45 =>
-    discard bump
-    let mut expNeg := false
-    match ← peek? with
-    | some 0x2D => discard bump; expNeg := true
-    | some 0x2B => discard bump
-    | _ => pure ()
-    let mut exp : Nat := 0
-    let mut edigits := 0
-    let mut el := true
-    while el do
-      match ← peek? with
-      | some b =>
-        if b >= 48 && b <= 57 then
-          discard bump
-          exp := exp * 10 + (b - 48).toNat
-          edigits := edigits + 1
-        else el := false
-      | none => el := false
-    if edigits == 0 then throw "invalid JSON exponent"
-    let scale := pow10 exp
-    val := if expNeg then val / scale else val * scale
-  | _ => pure ()
-  return if neg then -val else val
+/-- `bs[i] = '-'` or a digit. All digits form one mantissa, then a single scale by 10^k
+(exact, so correctly rounded, for up to 15 significant digits and |k| ≤ 22). -/
+private def parseNumber (bs : ByteArray) (i : Nat) : R :=
+  let neg := byteAt bs i == 0x2D
+  let i0 := if neg then i + 1 else i
+  let i1 := skipDigits bs i0
+  if i1 == i0 then .err "invalid JSON number" else
+  let hasFrac := byteAt bs i1 == 0x2E
+  let i2 := if hasFrac then skipDigits bs (i1 + 1) else i1
+  if hasFrac && i2 == i1 + 1 then .err "invalid JSON fraction" else
+  let m := digitsToFloat bs i0 i1 0.0
+  let m := if hasFrac then digitsToFloat bs (i1 + 1) i2 m else m
+  let fracDigits := if hasFrac then i2 - (i1 + 1) else 0
+  let e := byteAt bs i2
+  let (expNeg, ex, stop) :=
+    if e == 0x65 || e == 0x45 then
+      let s := byteAt bs (i2 + 1)
+      let j := if s == 0x2D || s == 0x2B then i2 + 2 else i2 + 1
+      let k := skipDigits bs j
+      (s == 0x2D, if k == j then none else some (digitsToExp bs j k 0), k)
+    else (false, some 0, i2)
+  match ex with
+  | none => .err "invalid JSON exponent"
+  | some ex =>
+    let v :=
+      if expNeg then m / pow10 (ex + fracDigits)
+      else if ex >= fracDigits then m * pow10 (ex - fracDigits)
+      else m / pow10 (fracDigits - ex)
+    .ok (.num (if neg then -v else v)) stop
 
-private partial def parseValue : P Json := do
-  skipWs
-  match ← peek? with
-  | some 0x6E => expectAscii "null"; return .null
-  | some 0x74 => expectAscii "true"; return .bool true
-  | some 0x66 => expectAscii "false"; return .bool false
-  | some 0x22 => return .str (← parseString)
-  | some 0x5B =>
-    discard bump
-    skipWs
-    if (← peek?) == some 0x5D then discard bump; return .arr #[]
-    let mut xs := #[]
-    let mut more := true
-    while more do
-      xs := xs.push (← parseValue)
-      skipWs
-      match ← peek? with
-      | some 0x2C => discard bump
-      | some 0x5D => discard bump; more := false
-      | _ => throw "expected ',' or ']' in JSON array"
-    return .arr xs
-  | some 0x7B =>
-    discard bump
-    skipWs
-    if (← peek?) == some 0x7D then discard bump; return .obj #[]
-    let mut fs := #[]
-    let mut more := true
-    while more do
-      skipWs
-      let k ← parseString
-      skipWs
-      expectByte 0x3A "expected ':' in JSON object"
-      let v ← parseValue
-      fs := fs.push (k, v)
-      skipWs
-      match ← peek? with
-      | some 0x2C => discard bump
-      | some 0x7D => discard bump; more := false
-      | _ => throw "expected ',' or '}' in JSON object"
-    return .obj fs
-  | some b =>
-    if b == 0x2D || (b >= 48 && b <= 57) then return .num (← parseNumber)
-    else throw "unexpected character in JSON"
-  | none => throw "unexpected end of JSON"
+@[inline] private def hexVal (b : UInt8) : UInt32 :=
+  if b >= 0x30 && b <= 0x39 then (b - 0x30).toUInt32
+  else if b >= 0x41 && b <= 0x46 then (b - 0x37).toUInt32
+  else if b >= 0x61 && b <= 0x66 then (b - 0x57).toUInt32
+  else 16
+
+/-- The four hex digits at `i`, or `none`. -/
+private def hex4 (bs : ByteArray) (i : Nat) : Option UInt32 :=
+  let a := hexVal (byteAt bs i)
+  let b := hexVal (byteAt bs (i + 1))
+  let c := hexVal (byteAt bs (i + 2))
+  let d := hexVal (byteAt bs (i + 3))
+  if a < 16 && b < 16 && c < 16 && d < 16 then some ((a <<< 12) ||| (b <<< 8) ||| (c <<< 4) ||| d)
+  else none
+
+private def pushUtf8 (out : ByteArray) (c : UInt32) : ByteArray :=
+  let cont (s : UInt32) : UInt8 := ((0x80 : UInt32) ||| ((c >>> s) &&& 0x3F)).toUInt8
+  if c < 0x80 then out.push c.toUInt8
+  else if c < 0x800 then (out.push ((0xC0 : UInt32) ||| (c >>> 6)).toUInt8).push (cont 0)
+  else if c < 0x10000 then ((out.push ((0xE0 : UInt32) ||| (c >>> 12)).toUInt8).push (cont 6)).push (cont 0)
+  else (((out.push ((0xF0 : UInt32) ||| (c >>> 18)).toUInt8).push (cont 12)).push (cont 6)).push (cont 0)
+
+/-- `\u` escape whose digits start at `i`: a code point (surrogate pairs joined, a lone
+surrogate becomes U+FFFD) and the index after it. -/
+private def unicodeEscape (bs : ByteArray) (i : Nat) : Option (UInt32 × Nat) :=
+  match hex4 bs i with
+  | none => none
+  | some hi =>
+    if hi >= 0xD800 && hi <= 0xDBFF && byteAt bs (i + 4) == 0x5C && byteAt bs (i + 5) == 0x75 then
+      match hex4 bs (i + 6) with
+      | some lo =>
+        if lo >= 0xDC00 && lo <= 0xDFFF then
+          some ((0x10000 : UInt32) + ((hi - 0xD800) <<< 10) + (lo - 0xDC00), i + 10)
+        else some (0xFFFD, i + 4)
+      | none => some (0xFFFD, i + 4)
+    else if hi >= 0xD800 && hi <= 0xDFFF then some (0xFFFD, i + 4)
+    else some (hi, i + 4)
+
+/-- String body from `i` (just past the opening quote); unescaped runs are copied whole. -/
+private partial def parseStringFrom (bs : ByteArray) (i : Nat) (start : Nat) (out : ByteArray) : R :=
+  if h : i < bs.size then
+    let b := bs[i]
+    if b == 0x22 then
+      match String.fromUTF8? (bs.copySlice start out out.size (i - start)) with
+      | some s => .ok (.str s) (i + 1)
+      | none => .err "invalid UTF-8 in JSON string"
+    else if b == 0x5C then
+      let out := bs.copySlice start out out.size (i - start)
+      let e := byteAt bs (i + 1)
+      let simple : UInt8 :=
+        match e with
+        | 0x22 => 0x22 | 0x5C => 0x5C | 0x2F => 0x2F
+        | 0x62 => 0x08 | 0x66 => 0x0C | 0x6E => 0x0A | 0x72 => 0x0D | 0x74 => 0x09
+        | _ => 0
+      if simple != 0 then parseStringFrom bs (i + 2) (i + 2) (out.push simple)
+      else if e == 0x75 then
+        match unicodeEscape bs (i + 2) with
+        | some (c, j) => parseStringFrom bs j j (pushUtf8 out c)
+        | none => .err "invalid hex escape in JSON string"
+      else if i + 1 < bs.size then .err "invalid escape sequence in JSON string"
+      else .err "unexpected end of JSON"
+    else if b < 0x20 then .err "unescaped control character in JSON string"
+    else parseStringFrom bs (i + 1) start out
+  else .err "unexpected end of JSON"
+
+/-- A string whose opening quote is at `i`. -/
+@[inline] private def parseString (bs : ByteArray) (i : Nat) : R :=
+  if byteAt bs i == 0x22 then parseStringFrom bs (i + 1) (i + 1) .empty
+  else if i < bs.size then .err "expected '\"'"
+  else .err "unexpected end of JSON"
+
+/-- The ASCII word `w` at `i`. -/
+private def word (bs : ByteArray) (i : Nat) (w : String) (v : Json) : R :=
+  let ws := w.toUTF8
+  if (List.range ws.size).all (fun k => byteAt bs (i + k) == ws[k]!) then .ok v (i + ws.size)
+  else .err s!"expected '{w}'"
+
+mutual
+
+private partial def parseValue (bs : ByteArray) (i : Nat) : R :=
+  let i := skipWs bs i
+  if h : i < bs.size then
+    match bs[i] with
+    | 0x22 => parseString bs i
+    | 0x5B =>
+      let j := skipWs bs (i + 1)
+      if byteAt bs j == 0x5D then .ok (.arr #[]) (j + 1) else parseArray bs j #[]
+    | 0x7B =>
+      let j := skipWs bs (i + 1)
+      if byteAt bs j == 0x7D then .ok (.obj #[]) (j + 1) else parseObject bs j #[]
+    | 0x6E => word bs i "null" .null
+    | 0x74 => word bs i "true" (.bool true)
+    | 0x66 => word bs i "false" (.bool false)
+    | b =>
+      if b == 0x2D || (b >= 0x30 && b <= 0x39) then parseNumber bs i
+      else .err "unexpected character in JSON"
+  else .err "unexpected end of JSON"
+
+/-- Elements from `i` (after `[` or `,`). -/
+private partial def parseArray (bs : ByteArray) (i : Nat) (xs : Array Json) : R :=
+  match parseValue bs i with
+  | .ok v j =>
+    let j := skipWs bs j
+    match byteAt bs j with
+    | 0x2C => parseArray bs (j + 1) (xs.push v)
+    | 0x5D => .ok (.arr (xs.push v)) (j + 1)
+    | _ => .err "expected ',' or ']' in JSON array"
+  | r => r
+
+/-- Members from `i` (after `{` or `,`). -/
+private partial def parseObject (bs : ByteArray) (i : Nat) (fs : Array (String × Json)) : R :=
+  match parseString bs (skipWs bs i) with
+  | .ok (.str k) j =>
+    let j := skipWs bs j
+    if byteAt bs j != 0x3A then .err "expected ':' in JSON object" else
+    match parseValue bs (j + 1) with
+    | .ok v j =>
+      let j := skipWs bs j
+      match byteAt bs j with
+      | 0x2C => parseObject bs (j + 1) (fs.push (k, v))
+      | 0x7D => .ok (.obj (fs.push (k, v))) (j + 1)
+      | _ => .err "expected ',' or '}' in JSON object"
+    | r => r
+  | .ok _ _ => .err "expected '\"'"
+  | r => r
+
+end
 
 def parse (s : String) : Except String Json :=
-  let (r, st) := (do let v ← parseValue; skipWs; pure v).run { bs := s.toUTF8, pos := 0 }
-  match r with
-  | .error e => .error e
-  | .ok v => if st.pos == st.bs.size then .ok v else .error "trailing data after JSON value"
+  let bs := s.toUTF8
+  match parseValue bs 0 with
+  | .ok v i => if skipWs bs i == bs.size then .ok v else .error "trailing data after JSON value"
+  | .err e => .error e
 
 end Json
 

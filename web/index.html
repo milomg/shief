@@ -122,21 +122,6 @@
       content: "\00d7";
       font-size: 16px;
     }
-    #perf-bar {
-      position: fixed;
-      right: 12px;
-      bottom: 12px;
-      background: rgba(20, 24, 32, 0.92);
-      color: #e6edf3;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 12px;
-      padding: 8px 12px;
-      border-radius: 6px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-      z-index: 1000;
-    }
-    #perf-bar .val { color: #7ee787; font-weight: 600; }
-    #perf-bar .err { color: #ff7b72; }
     .nav-bar {
       max-width: 1170px;
       margin: 12px auto 0;
@@ -151,74 +136,16 @@
   <div class="nav-bar">
     <strong>Shief Apps:</strong>
     <span>10k Keyed Benchmark</span> ·
-    <a href="./todo.html">Counter &amp; Todo</a>
+    <a href="./todo.html">Counter &amp; Todo</a> ·
+    <a href="./dashboard.html">Components Dashboard</a> ·
+    <a href="./whiteboard.html">Whiteboard</a>
   </div>
   <div id="main"></div>
-  <div id="perf-bar">Loading Shief WASM…</div>
 
   <script type="module">
     import { mountShief } from "./shief-host.js";
-    import * as manifest from "../dist/bench-manifest.js";
-
-    const mainEl = document.getElementById("main");
-    const perfBar = document.getElementById("perf-bar");
-
-    async function loadWasmUrl() {
-      for (const candidate of ["../dist/shief_bench.wasm", "./shief_bench.wasm"]) {
-        try {
-          const head = await fetch(candidate, { method: "HEAD" });
-          if (head.ok) return candidate;
-        } catch {
-          // Try next candidate
-        }
-      }
-      return "../dist/shief_bench.wasm";
-    }
-
-    async function boot() {
-      const t0 = performance.now();
-      const wasmUrl = await loadWasmUrl();
-      let lastFlushInfo = null;
-
-      const app = await mountShief(wasmUrl, mainEl, manifest, {
-        onFlush: (info) => { lastFlushInfo = info; },
-        onPanic: (msg) => {
-          perfBar.innerHTML = `<span class="err">PANIC: ${msg}</span>`;
-        },
-      });
-      const initMs = (performance.now() - t0).toFixed(2);
-      perfBar.innerHTML =
-        `Shief ready in <span class="val">${initMs} ms</span> | ` +
-        `flushes: <span class="val">${app.stats.flushes}</span>`;
-
-      // Measure click -> WASM+DOM synchronous time & paint frame time
-      mainEl.addEventListener("click", (e) => {
-        const start = performance.now();
-        const flushesBefore = app.stats.flushes;
-        const target = e.target.closest("button, a");
-        const label = target ? (target.id || target.textContent.trim().slice(0, 18) || "row") : "click";
-        queueMicrotask(() => {
-          const syncMs = (performance.now() - start).toFixed(2);
-          requestAnimationFrame(() => {
-            const rafMs = (performance.now() - start).toFixed(2);
-            const rows = document.getElementById("tbody")?.childElementCount ?? 0;
-            const dFlushes = app.stats.flushes - flushesBefore;
-            const ops = lastFlushInfo ? lastFlushInfo.opCount : 0;
-            perfBar.innerHTML =
-              `${label}: sync <span class="val">${syncMs} ms</span> | ` +
-              `rAF <span class="val">${rafMs} ms</span> | ` +
-              `rows <span class="val">${rows}</span> | ` +
-              `flushes <span class="val">${dFlushes}</span> (ops: ${ops})`;
-          });
-        });
-      }, true);
-
-      window.__shief = app;
-    }
-
-    boot().catch((err) => {
-      perfBar.innerHTML = `<span class="err">Boot failed: ${err.message}</span>`;
-      console.error(err);
+    window.__shief = await mountShief("../dist/shief_bench.wasm", document.getElementById("main"), "../dist/bench-manifest.js", {
+      onPanic: (msg) => console.error("Shief panic:", msg),
     });
   </script>
 </body>

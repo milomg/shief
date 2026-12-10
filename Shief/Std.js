@@ -88,6 +88,27 @@ export function every(rt, ms, tick) {
   return () => clear(h);
 }
 
+const frames = (rt) => ({
+  raf: rt.options.requestAnimationFrame ?? globalThis.requestAnimationFrame,
+  caf: rt.options.cancelAnimationFrame ?? globalThis.cancelAnimationFrame,
+});
+
+export function onFrame(rt, tick) {
+  const { raf, caf } = frames(rt);
+  if (typeof raf !== "function") return;
+  let h;
+  const loop = (t) => { h = raf(loop); tick(t); };
+  h = raf(loop);
+  return () => caf?.(h);
+}
+
+export function nextFrame(rt, done) {
+  const { raf, caf } = frames(rt);
+  if (typeof raf !== "function") return;
+  const h = raf(() => done.end(performance.now()));
+  return () => caf?.(h);
+}
+
 const typing = (t) =>
   t != null && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable === true);
 

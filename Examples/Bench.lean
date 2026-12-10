@@ -3,7 +3,7 @@ import Shief.Runtime.OpBuf
 import Shief.Collection
 import Shief.Compiler
 
-namespace Bench.Main
+namespace Examples.Bench
 
 open Shief.Runtime
 
@@ -148,4 +148,4 @@ shief_app manifest:="dist/bench-manifest.js" {
 
 end BenchmarkApp
 
-end Bench.Main
+end Examples.Bench

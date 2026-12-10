@@ -36,21 +36,25 @@ def remove (slot : SlotId) : ActionM Unit := do
   size.modify (· - 1)
   sizeChanged.emit (← size.get)
 
-shief_view {
-  <div class="todos">
-    <input class="draft" type="text" prop:value={draft} on:input={onInput} />
-    <button class="add" type="button" on:click={add}>"Add"</button>
-    <ul>
-      <For each={items} as=(item, slot)>
-        <li class:done={item.done}>
-          <input type="checkbox" prop:checked={item.done} on:check={toggle slot} />
-          <span>{item.title}</span>
-          <button class="rm" type="button" on:click={remove slot}>"×"</button>
-        </li>
-      </For>
-    </ul>
-  </div>
-}
+shief_view where
+  style "
+    .todos ul { padding-left: 0; list-style: none; }
+    .todos li.done span { text-decoration: line-through; color: #9ca3af; }"
+  view {
+    <div class="todos">
+      <input class="draft" type="text" prop:value={draft} on:input={onInput} />
+      <button class="add" type="button" on:click={add}>"Add"</button>
+      <ul>
+        <For each={items} as=(item, slot)>
+          <li class:done={item.done}>
+            <input type="checkbox" prop:checked={item.done} on:check={toggle slot} />
+            <span>{item.title}</span>
+            <button class="rm" type="button" on:click={remove slot}>"×"</button>
+          </li>
+        </For>
+      </ul>
+    </div>
+  }
 
 end TodoList
 

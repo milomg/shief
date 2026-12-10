@@ -389,6 +389,17 @@ LEAN_EXPORT void lean_inc_ref_huge_n(lean_object * o, size_t n) {
 
 LEAN_EXPORT void lean_mark_mt(lean_object * o) { (void)o; }
 
+// Out-of-line, single-threaded refcount ops declared by shief_rc.h; 0 is a persistent object
+LEAN_EXPORT void lean_inc_ref_n(lean_object * o, size_t n) { if (o->m_rc != 0) o->m_rc += (int)n; }
+LEAN_EXPORT void lean_inc_ref(lean_object * o) { if (o->m_rc != 0) o->m_rc++; }
+LEAN_EXPORT void lean_dec_ref(lean_object * o) {
+    if (LEAN_LIKELY(o->m_rc > 1)) o->m_rc--;
+    else if (o->m_rc != 0) lean_dec_ref_cold(o);
+}
+LEAN_EXPORT void lean_inc_n(lean_object * o, size_t n) { if (!lean_is_scalar(o)) lean_inc_ref_n(o, n); }
+LEAN_EXPORT void lean_inc(lean_object * o) { if (!lean_is_scalar(o)) lean_inc_ref(o); }
+LEAN_EXPORT void lean_dec(lean_object * o) { if (!lean_is_scalar(o)) lean_dec_ref(o); }
+
 LEAN_EXPORT void lean_mark_persistent(lean_object * o) {
     if (lean_is_scalar(o) || o == NULL || o->m_rc == 0) return;
     o->m_rc = 0;

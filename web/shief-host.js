@@ -235,6 +235,7 @@ async function mountModule(wasmSource, rootEl, manifest, options) {
     doc,
     nodes,
     options,
+    stats,
     SKIP,
     cb(owner, tag, enc) {
       const el = nodes[owner], res = curRes;

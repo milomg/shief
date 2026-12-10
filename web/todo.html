@@ -15,117 +15,10 @@
       background-color: #f3f4f6;
       padding: 24px 16px 72px;
     }
-    [hidden] { display: none !important; }
-    .hidden, .shief-hidden { display: none !important; }
     #main {
       max-width: 640px;
       margin: 0 auto;
     }
-    .app, .container, .card {
-      background: #fff;
-      border-radius: 10px;
-      padding: 24px;
-      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-    }
-    h1, h2 {
-      margin-top: 0;
-      color: #111827;
-    }
-    .counter-section, .todo-section {
-      margin-bottom: 24px;
-      padding-bottom: 20px;
-      border-bottom: 1px solid #e5e7eb;
-    }
-    .todo-section {
-      margin-bottom: 0;
-      padding-bottom: 0;
-      border-bottom: none;
-    }
-    .stats {
-      display: flex;
-      align-items: center;
-      gap: 18px;
-      margin: 12px 0 16px;
-      flex-wrap: wrap;
-    }
-    .stat {
-      font-size: 16px;
-      font-weight: 600;
-    }
-    .stat .label {
-      font-weight: 400;
-      color: #6b7280;
-    }
-    .controls, .todo-form {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .todo-form input[type="text"] {
-      flex: 1;
-    }
-    button {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 6px 14px;
-      font-size: 14px;
-      font-weight: 500;
-      color: #fff;
-      background-color: #2563eb;
-      border: 1px solid #1d4ed8;
-      border-radius: 6px;
-      cursor: pointer;
-      margin-right: 8px;
-    }
-    button:hover { background-color: #1d4ed8; }
-    input[type="text"], input:not([type]) {
-      padding: 7px 12px;
-      font-size: 14px;
-      border: 1px solid #d1d5db;
-      border-radius: 6px;
-      min-width: 240px;
-      margin-right: 8px;
-    }
-    .badge, #even-badge {
-      display: inline-block;
-      margin-left: 8px;
-      padding: 2px 10px;
-      font-size: 12px;
-      font-weight: 600;
-      color: #065f46;
-      background-color: #d1fae5;
-      border-radius: 999px;
-    }
-    ul {
-      list-style: none;
-      padding: 0;
-      margin: 14px 0 0;
-    }
-    li {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 12px;
-      border: 1px solid #e5e7eb;
-      border-radius: 6px;
-      margin-bottom: 8px;
-      background: #fafafa;
-    }
-    li.completed span, li.completed .todo-title {
-      text-decoration: line-through;
-      color: #9ca3af;
-    }
-    li .delete-btn {
-      margin-left: auto;
-      margin-right: 0;
-      background-color: #dc2626;
-      border-color: #b91c1c;
-      padding: 4px 10px;
-      font-size: 14px;
-      line-height: 1;
-    }
-    li .delete-btn:hover { background-color: #b91c1c; }
     .nav-bar {
       max-width: 640px;
       margin: 0 auto 14px;
@@ -137,21 +30,6 @@
       font-weight: 500;
     }
     .nav-bar a:hover { text-decoration: underline; }
-    #perf-bar {
-      position: fixed;
-      right: 12px;
-      bottom: 12px;
-      background: rgba(20, 24, 32, 0.92);
-      color: #e6edf3;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 12px;
-      padding: 8px 12px;
-      border-radius: 6px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-      z-index: 1000;
-    }
-    #perf-bar .val { color: #7ee787; font-weight: 600; }
-    #perf-bar .err { color: #ff7b72; }
   </style>
 </head>
 <body>
@@ -159,63 +37,15 @@
     <strong>Shief Apps:</strong>
     <a href="./index.html">10k Keyed Benchmark</a> ·
     <span>Counter &amp; Todo</span> ·
-    <a href="./dashboard.html">Components Dashboard</a>
+    <a href="./dashboard.html">Components Dashboard</a> ·
+    <a href="./whiteboard.html">Whiteboard</a>
   </div>
   <div id="main"></div>
-  <div id="perf-bar">Loading Shief Todo WASM…</div>
 
   <script type="module">
     import { mountShief } from "./shief-host.js";
-
-    const mainEl = document.getElementById("main");
-    const perfBar = document.getElementById("perf-bar");
-
-    async function loadWasmUrl() {
-      for (const candidate of ["../dist/shief_todo.wasm", "./shief_todo.wasm"]) {
-        try {
-          const head = await fetch(candidate, { method: "HEAD" });
-          if (head.ok) return candidate;
-        } catch {
-          // Try next candidate
-        }
-      }
-      return "../dist/shief_todo.wasm";
-    }
-
-    async function boot() {
-      const t0 = performance.now();
-      const wasmUrl = await loadWasmUrl();
-      let lastFlushInfo = null;
-
-      const app = await mountShief(wasmUrl, mainEl, "../dist/todo-manifest.js", {
-        onFlush: (info) => { lastFlushInfo = info; },
-        onPanic: (msg) => {
-          perfBar.innerHTML = `<span class="err">PANIC: ${msg}</span>`;
-        },
-      });
-      const initMs = (performance.now() - t0).toFixed(2);
-      perfBar.innerHTML =
-        `Shief Todo ready in <span class="val">${initMs} ms</span> | ` +
-        `flushes: <span class="val">${app.stats.flushes}</span>`;
-
-      for (const evtName of ["click", "input", "change"]) {
-        mainEl.addEventListener(evtName, () => {
-          queueMicrotask(() => {
-            const ops = lastFlushInfo ? lastFlushInfo.opCount : 0;
-            perfBar.innerHTML =
-              `event <span class="val">${evtName}</span> | ` +
-              `flushes <span class="val">${app.stats.flushes}</span> | ` +
-              `last ops: <span class="val">${ops}</span>`;
-          });
-        }, true);
-      }
-
-      window.__shiefTodo = app;
-    }
-
-    boot().catch((err) => {
-      perfBar.innerHTML = `<span class="err">Boot failed: ${err.message}</span>`;
-      console.error(err);
+    window.__shiefTodo = await mountShief("../dist/shief_todo.wasm", document.getElementById("main"), "../dist/todo-manifest.js", {
+      onPanic: (msg) => console.error("Shief panic:", msg),
     });
   </script>
 </body>

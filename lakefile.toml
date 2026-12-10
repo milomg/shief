@@ -1,16 +1,12 @@
 name = "shief"
 version = "0.1.0"
-defaultTargets = ["Shief", "Bench", "Examples"]
+defaultTargets = ["Shief", "Examples"]
 
 [[lean_lib]]
 name = "Shief"
 
 [[lean_lib]]
 name = "ShiefTools"
-
-[[lean_lib]]
-name = "Bench"
-roots = ["Bench.Main"]
 
 [[lean_lib]]
 name = "Examples"

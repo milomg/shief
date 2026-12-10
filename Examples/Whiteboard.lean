@@ -1,6 +1,7 @@
 import Examples.Whiteboard.ShapeView
 import Examples.Whiteboard.Toolbar
 import Examples.Whiteboard.StatusBar
+import Shief.Perf
 
 namespace Examples.Whiteboard
 
@@ -289,6 +290,12 @@ def key (k : Key) : ActionM Unit := do
     camY.set 0
 
 shief_app manifest:="dist/whiteboard-manifest.js" where
+  style "
+    .wb { height: 100%; display: grid; grid-template-rows: auto 1fr auto; }
+    .canvas { width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair;
+    background-color: #f8f9fa;
+    background-image: radial-gradient(#dee2e6 1px, transparent 1px); background-size: 20px 20px; }
+    .marquee { fill: rgba(28, 126, 214, .08); stroke: #1c7ed6; stroke-width: 1; pointer-events: none; }"
   provide Examples.Whiteboard.tool := tool
   provide Examples.Whiteboard.zoom := zoom
   provide Examples.Whiteboard.ink := ink
@@ -312,6 +319,7 @@ shief_app manifest:="dist/whiteboard-manifest.js" where
         </Show>
       </svg>
       <StatusBar count={count} selected={selCount} />
+      <PerfBar />
     </main>
   }
 

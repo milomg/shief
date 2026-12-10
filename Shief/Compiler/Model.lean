@@ -325,7 +325,7 @@ def elabModelDesc (md0 : ModelDesc) (emitMarker : Bool := true) : CommandElabM M
   for t in md0.tables do
     mVals := mVals.push (← `(Shief.Collection.TableData.empty (Row := $(mkCIdent t.rowTy))))
   elabCommand (← `(command|
-    @[inline] def $(mkIdent `shiefInitModel):ident $[$initBinders]* : $mId := Id.run do
+    def $(mkIdent `shiefInitModel):ident $[$initBinders]* : $mId := Id.run do
       $[$initLets]*
       return ⟨$[$mVals],*⟩))
 

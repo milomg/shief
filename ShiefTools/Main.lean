@@ -19,11 +19,11 @@ def main (args : List String) : IO UInt32 := do
   match parseArgs args with
   | .error msg =>
     IO.eprintln s!"Error: {msg}"
-    IO.eprintln "Usage: lake exe shief-wasm [--app <Mod>] [--out <Path>] [--opt -O3|-Oz] [--skip-lake]"
+    IO.eprintln "Usage: lake exe shief-wasm [--app <Mod>] [--out <Path>] [--opt -Os|-O3|-Oz] [--skip-lake]"
     return 1
   | .ok (appOpt, outOpt, skipLake, optArg) =>
     let envOpt ← IO.getEnv "SHIEF_OPT"
-    let opts : Options := { optLevel := optArg.getD (envOpt.getD "-O3") }
+    let opts : Options := { optLevel := optArg.getD (envOpt.getD "-Os") }
     let targets := selectTargets appOpt.toArray outOpt
     printSummary (← run targets opts skipLake)
     return 0

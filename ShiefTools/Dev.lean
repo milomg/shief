@@ -23,7 +23,7 @@ def publish (st : IO.Ref State) (event data : String) : IO Unit :=
       else if event == "built" then none else s.lastError
     { seq := msg.seq, recent, lastError }
 
-def sourceRoots : Array System.FilePath := #["Shief", "Examples", "Bench", "c/src"]
+def sourceRoots : Array System.FilePath := #["Shief", "Examples", "c/src"]
 def webRoot : System.FilePath := "web"
 
 def snapshot (roots : Array System.FilePath) (exts : Array String) : IO (Array String) := do

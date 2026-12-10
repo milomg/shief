@@ -15,7 +15,7 @@ structure BuildResult where
   boxingIssues  : Array String
 
 def defaultTargets : Array Target := #[
-  { appMod := "Bench.Main",           outWasm := "dist/shief_bench.wasm" },
+  { appMod := "Examples.Bench",       outWasm := "dist/shief_bench.wasm" },
   { appMod := "Examples.CounterTodo", outWasm := "dist/shief_todo.wasm" },
   { appMod := "Examples.Dashboard",   outWasm := "dist/shief_dashboard.wasm" },
   { appMod := "Examples.Whiteboard",  outWasm := "dist/shief_whiteboard.wasm" },
@@ -173,29 +173,22 @@ private def extractFnName (header : String) : Option String :=
 private def isIdentChar (c : Char) : Bool :=
   c.isAlphanum || c == '_'
 
-private def containsWord (text word : String) : Bool :=
-  if word.isEmpty then false
-  else
-    let parts := text.splitOn word
-    if parts.length <= 1 then false
-    else
-      let rec check : List String → Bool
-        | [] => false
-        | [_] => false
-        | prev :: next :: rest =>
-          let prevOk := match prev.toList.getLast? with
-            | none => true
-            | some c => !isIdentChar c
-          let nextOk := match next.toList.head? with
-            | none => true
-            | some c => !isIdentChar c
-          if prevOk && nextOk then true else check (next :: rest)
-      check parts
-
 private def entryPointFns : Array String := #[
   "shief_lean_init",
   "shief_lean_dispatch_event"
 ]
+
+/-- The C identifiers in `text`, in order (with repeats). -/
+private def identifiers (text : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut cur : String := ""
+  for c in text.toList do
+    if isIdentChar c then cur := cur.push c
+    else if !cur.isEmpty then
+      out := out.push cur
+      cur := ""
+  if !cur.isEmpty then out := out.push cur
+  return out
 
 private def auditHotBoxing (cPaths : Array System.FilePath) : IO (Nat × Array String) := do
   let mut text := ""
@@ -236,15 +229,16 @@ private def auditHotBoxing (cPaths : Array System.FilePath) : IO (Nat × Array S
       visited := visited.set! i true
       queue := queue.push i
 
+  let mut index : Std.HashMap String Nat := {}
+  for i in [:n] do
+    index := index.insert fnNames[i]! i
   let mut head : Nat := 0
   while head < queue.size do
     let u := queue[head]!
     head := head + 1
-    let body := fnBodies[u]!
-    for v in [:n] do
-      if !visited[v]! then
-        let callee := fnNames[v]!
-        if hasSubstr body callee && containsWord body callee then
+    for w in identifiers fnBodies[u]! do
+      if let some v := index[w]? then
+        if !visited[v]! then
           visited := visited.set! v true
           queue := queue.push v
 
@@ -286,9 +280,12 @@ private def upToDate (out : System.FilePath) (key : UInt64) : IO Bool := do
   unless (← out.pathExists) && (← (keyPath out).pathExists) do return false
   return (← IO.FS.readFile (keyPath out)).trimAscii.toString == toString key
 
+/-- Force-included into every unit (see the header), so its text is part of each compile key -/
+private def rcHeader : System.FilePath := "c/src/shief_rc.h"
+
 private def compileC (flags : Array String) (src obj : System.FilePath) (quiet : Bool)
     : IO (UInt64 × Bool) := do
-  let key := stepKey #[← IO.FS.readFile src] flags
+  let key := stepKey #[← IO.FS.readFile src, ← IO.FS.readFile rcHeader] flags
   if ← upToDate obj key then return (key, false)
   runCmd "zig" (flags ++ #["-c", src.toString, "-o", obj.toString]) quiet
   IO.FS.writeFile (keyPath obj) (toString key)
@@ -456,7 +453,7 @@ def findLeanIncludeDir : IO System.FilePath := do
   pure incDir
 
 structure Options where
-  optLevel : String := "-O3"
+  optLevel : String := "-Os"
   dev      : Bool   := false
 
 def Options.devDefault : Options := { optLevel := "-O1", dev := true }
@@ -482,7 +479,8 @@ private def makeCFlags (opts : Options) (leanInclude : System.FilePath) : Array 
   "-Wno-unused-label",
   "-Wno-unused-but-set-variable",
   "-Wno-incompatible-pointer-types-discards-qualifiers",
-  s!"-I{leanInclude}"
+  s!"-I{leanInclude}",
+  "-include", rcHeader.toString
 ]
 
 private def srcToObjPath (objDir : System.FilePath) (src : System.FilePath) : System.FilePath :=

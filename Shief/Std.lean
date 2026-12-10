@@ -128,6 +128,11 @@ end On
 host_fn fetch (req : Request) (done : Callback Response) : Handle
 host_fn after (ms : UInt32) (done : Callback Unit) : Handle
 host_fn every (ms : UInt32) (tick : Callback Unit) : Handle
+/-- Each animation frame's timestamp (ms, the `performance.now()` clock). Without
+`requestAnimationFrame` (Node) it never fires. -/
+host_fn onFrame (tick : Callback Float) : Handle
+/-- Once, at the next animation frame: `performance.now()` when its callbacks run. -/
+host_fn nextFrame (done : Callback Float) : Handle
 host_fn onKeyDown (cb : Callback Key) : Handle
 host_fn onKeyUp (cb : Callback Key) : Handle
 host_fn focus (el : NodeRef) : Unit
