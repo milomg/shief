@@ -1,7 +1,3 @@
-// test_all.mjs — Zero-dependency Node.js end-to-end WASM test suite for Shief
-// Proves BOTH compiler-generated Shief apps (Bench.Main + Examples.CounterTodo) work end-to-end
-// against real dist/*.wasm + compiler-emitted dist/*-manifest.js with ZERO hand-written JS manifests.
-
 import { readFile, access } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { performance } from "node:perf_hooks";
@@ -32,11 +28,9 @@ const WIDE_WASM_PATH = resolve(DIST_DIR, "shief_wide.wasm");
 const WIDE_MANIFEST_PATH = resolve(DIST_DIR, "wide-manifest.js");
 const CAT_WASM_PATH = resolve(DIST_DIR, "shief_catalog.wasm");
 const CAT_MANIFEST_PATH = resolve(DIST_DIR, "catalog-manifest.js");
+const FULL_WASM_PATH = resolve(DIST_DIR, "shief_fullapp.wasm");
+const FULL_MANIFEST_PATH = resolve(DIST_DIR, "fullapp-manifest.js");
 const OLD_HANDWRITTEN_MANIFEST = resolve(__dirname, "shief-manifest.js");
-
-// ============================================================================
-// 2. Test Helpers & Assertions
-// ============================================================================
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
@@ -120,10 +114,6 @@ function makeSuiteRunner(results, getApp, domStats, resetDomStats) {
   };
 }
 
-// ============================================================================
-// 3. Compiler Artifact Integrity Verification
-// ============================================================================
-
 async function runArtifactChecks(results) {
   const dummyStats = {};
   const runCase = makeSuiteRunner(results, () => null, dummyStats, () => {});
@@ -151,10 +141,6 @@ async function runArtifactChecks(results) {
   });
 }
 
-// ============================================================================
-// 4. App 1: BenchmarkApp (Bench.Main) — All 10 Keyed DOM Tests + Leak Stress
-// ============================================================================
-
 async function runBenchmarkAppTests(results) {
   const wasmBytes = await readFile(BENCH_WASM_PATH);
   const manifest = await import(pathToFileURL(BENCH_MANIFEST_PATH).href);
@@ -165,7 +151,6 @@ async function runBenchmarkAppTests(results) {
 
   const runCase = makeSuiteRunner(results, () => app, domStats, resetDomStats);
 
-  // Test 1: shief_init -> shell mounted
   await runCase("BenchApp", "1. init (mount shell)", async () => {
     app = await mountShief(wasmBytes, rootEl, manifest, {
       document,
@@ -195,7 +180,6 @@ async function runBenchmarkAppTests(results) {
   const btnSwap = document.getElementById("swaprows");
   const tbody = document.getElementById("tbody");
 
-  // Test 2: run1k
   let rowStride = 0;
   await runCase("BenchApp", "2. run1k (create 1,000 rows)", async () => {
     const f0 = app.stats.flushes;
@@ -217,7 +201,6 @@ async function runBenchmarkAppTests(results) {
     return `1,000 rows (stride=${rowStride}), cloneNode=${domStats.cloneNode}, append=${domStats.appendChild}`;
   });
 
-  // Test 3: updateEvery10th (x16)
   await runCase("BenchApp", "3. updateEvery10th (x16)", async () => {
     const rows = tbody.childrenArray;
     const origLabels = rows.map((tr) => getBenchRowParts(tr).lblText.data);
@@ -238,7 +221,6 @@ async function runBenchmarkAppTests(results) {
     return `100 rows x 16 updates, 900 untouched`;
   });
 
-  // Test 4: selectSlot (O(1) 2-op move)
   await runCase("BenchApp", "4. selectSlot (O(1) 2-op move)", async () => {
     const rows = tbody.childrenArray;
     click(getBenchRowParts(rows[5]).aSelect);
@@ -263,7 +245,6 @@ async function runBenchmarkAppTests(results) {
     return `2 ops (clear #5, set #42)`;
   });
 
-  // Test 5: swapRows (1, 998) — exact <tr> DOM identity preserved
   await runCase("BenchApp", "5. swapRows (1, 998 keyed)", async () => {
     const before = tbody.childrenArray;
     const tr1 = before[1];
@@ -281,7 +262,6 @@ async function runBenchmarkAppTests(results) {
     return `isKeyed=true (2 move ops)`;
   });
 
-  // Test 6: removeRow + stale guard
   await runCase("BenchApp", "6. removeRow + stale guard", async () => {
     const before = tbody.childrenArray;
     const targetTr = before[10];
@@ -309,7 +289,6 @@ async function runBenchmarkAppTests(results) {
     return `999 rows preserved, stale click & tombstone verified`;
   });
 
-  // Test 7: append1k
   await runCase("BenchApp", "7. append1k (1001..2000)", async () => {
     const before = tbody.childrenArray;
     const f0 = app.stats.flushes;
@@ -327,7 +306,6 @@ async function runBenchmarkAppTests(results) {
     return `1,999 total rows (999 preserved + 1,000 appended)`;
   });
 
-  // Test 8: replace1k
   await runCase("BenchApp", "8. replace1k (2001..3000 + free)", async () => {
     const prevNodesLen = app.nodes.length;
     const f0 = app.stats.flushes;
@@ -352,7 +330,6 @@ async function runBenchmarkAppTests(results) {
     return `1,000 rows (2001..3000), ${nonNull} live handles, 0 leaked`;
   });
 
-  // Test 9: create10k in 1 single flush with power-of-2 chunk cloning
   await runCase("BenchApp", "9. create10k (1 flush, pow2)", async () => {
     const f0 = app.stats.flushes;
     const dec0 = app.stats.batchTextDecodes;
@@ -370,7 +347,6 @@ async function runBenchmarkAppTests(results) {
     return `10k rows in 1 flush, cloneNode=${domStats.cloneNode}, append=${domStats.appendChild}, 1 TextDecode`;
   });
 
-  // Test 10: clear + 0-leak stress check
   await runCase("BenchApp", "10. clear + 0-leak stress", async () => {
     const f0 = app.stats.flushes;
     click(btnClear);
@@ -382,7 +358,6 @@ async function runBenchmarkAppTests(results) {
     }
     assert(nonNull === 0, `expected all row nodes[] handles nulled, found ${nonNull}`);
 
-    // Stress cycle: 10 rounds of run1k -> remove 10 rows -> append1k -> clear
     const memBefore = app.memory.buffer.byteLength;
     for (let round = 0; round < 10; round++) {
       click(btnRun);
@@ -408,10 +383,6 @@ async function runBenchmarkAppTests(results) {
   return { wasmBytes };
 }
 
-// ============================================================================
-// 5. App 2: CounterTodoApp (Examples.CounterTodo) — Signals, Memos, <Show>, <input>, <For>
-// ============================================================================
-
 async function runCounterTodoAppTests(results) {
   const wasmBytes = await readFile(TODO_WASM_PATH);
   const manifest = await import(pathToFileURL(TODO_MANIFEST_PATH).href);
@@ -421,7 +392,6 @@ async function runCounterTodoAppTests(results) {
 
   const runCase = makeSuiteRunner(results, () => app, domStats, resetDomStats);
 
-  // Test 1: Initial render
   await runCase("TodoApp", "1. init (count=0, doubled=0, Show)", async () => {
     app = await mountShief(wasmBytes, rootEl, manifest, {
       document,
@@ -469,7 +439,6 @@ async function runCounterTodoAppTests(results) {
   const addBtn = document.getElementById("add-todo");
   const listEl = document.getElementById("todo-list");
 
-  // Test 2: Counter signals + memos + <Show> toggle
   await runCase("TodoApp", "2. #inc/#dec signals, memos, <Show>", async () => {
     click(incBtn);
     assert(countEl.textContent.trim() === "1", `after #inc #count="${countEl.textContent}", expected "1"`);
@@ -488,7 +457,6 @@ async function runCounterTodoAppTests(results) {
     return `0→1→2→1, doubled 0→2→4→2, Show on→off→on→off`;
   });
 
-  // Test 3: Input UTF-8 ingress + add todos into <For> + clear input
   await runCase("TodoApp", "3. input UTF-8 ingress & add todos", async () => {
     typeInput(inputEl, "Buy milk");
     click(addBtn);
@@ -509,7 +477,6 @@ async function runCounterTodoAppTests(results) {
     return `2 rows mounted ("Buy milk", "Ship Shief"), input cleared`;
   });
 
-  // Test 4: Toggle checkbox (change event) -> class:completed + prop:checked
   await runCase("TodoApp", "4. checkbox toggle (completed)", async () => {
     const [row1, row2] = listEl.childrenArray;
     const cb1 = row1.querySelector('input[type="checkbox"]');
@@ -524,7 +491,6 @@ async function runCounterTodoAppTests(results) {
     return `row1 completed=true, row2 untouched`;
   });
 
-  // Test 5: Delete row 1 -> row 2 DOM identity preserved
   await runCase("TodoApp", "5. delete row 1 (row 2 identity)", async () => {
     const [row1, row2] = listEl.childrenArray;
     const delBtn1 = row1.querySelector("button");
@@ -538,7 +504,6 @@ async function runCounterTodoAppTests(results) {
     return `row1 removed, row2 exact DOM identity preserved`;
   });
 
-  // Test 6: Non-ASCII UTF-8 ingress round-trip + uncheck toggle + cleanup
   await runCase("TodoApp", "6. UTF-8 non-ASCII + uncheck", async () => {
     const utf8Title = "Ship café 🚀";
     typeInput(inputEl, utf8Title);
@@ -556,7 +521,6 @@ async function runCounterTodoAppTests(results) {
     return `"${utf8Title}" round-tripped via ingress + check/uncheck`;
   });
 
-  // Test 7: keyed reconcile (`setAll`): open todos first, each <li> kept, one node moved
   await runCase("TodoApp", "7. setAll reconcile (sort, keyed)", async () => {
     typeInput(inputEl, "Third");
     click(addBtn);
@@ -573,7 +537,6 @@ async function runCounterTodoAppTests(results) {
     assert(ops === 1, `expected 1 move op, got ${ops}`);
     click(document.getElementById("sort-todos"));
     assert(app.stats.opCount - ops0 === 1, "sorting a sorted list must touch nothing");
-    // a click on a moved row still reaches its own row
     toggleCheckbox(after[2].querySelector('input[type="checkbox"]'), false);
     assert(!after[2].classList.contains("completed"), "moved row still routes its events");
     assert(panics.length === 0, `unexpected WASM panics: ${panics.join("; ")}`);
@@ -583,12 +546,6 @@ async function runCounterTodoAppTests(results) {
 
   return { wasmBytes };
 }
-
-// ============================================================================
-// 6. Main Entry Point & Summary Table
-// ============================================================================
-// 6. App 3: Dashboard (Examples.Dashboard) — multi-file components
-// ============================================================================
 
 async function runDashboardTests(results) {
   const wasmBytes = await readFile(DASH_WASM_PATH);
@@ -610,7 +567,6 @@ async function runDashboardTests(results) {
     const apples = $("#apples"), pears = $("#pears");
     assert(apples && pears && $("#list"), "component hosts missing");
     assert(text($("h3", apples)) === "Apples" && text($("h3", pears)) === "Pears", "string props not rendered");
-    // Component placed before its anchor comment, inside the host element.
     const counter = $(".counter", apples);
     assert(counter && counter.parentNode === apples, ".counter should be a child of #apples");
     assert(counter.nextSibling && counter.nextSibling.nodeType === 8, "anchor comment should follow the component");
@@ -670,11 +626,6 @@ async function runDashboardTests(results) {
   return { wasmBytes };
 }
 
-
-// ============================================================================
-// 7. App 4: Whiteboard (Examples.Whiteboard) — SVG, pointer/wheel/key events,
-//    component lists, contexts
-// ============================================================================
 
 function pointer(el, type, x, y, extra = {}) {
   el.dispatchEvent({ type, bubbles: true, clientX: x, clientY: y, buttons: type === "pointerup" ? 0 : 1,
@@ -760,7 +711,7 @@ async function runWhiteboardTests(results) {
     pointer(canvas(), "pointerup", 480, 340);
     assert(shapes().length === 2, "second shape");
     assert(text($("#selcount")) === "1", "only the new ellipse selected");
-    pointer(canvas(), "pointerdown", 700, 600);   // empty canvas: deselect + marquee
+    pointer(canvas(), "pointerdown", 700, 600);
     assert(text($("#selcount")) === "0", "click on empty canvas clears selection");
     const marquee = $(".marquee");
     assert(visible(marquee), "marquee shown");
@@ -831,7 +782,6 @@ async function runWhiteboardTests(results) {
     const moveMs = performance.now() - t1;
     const moveOps = app.stats.opCount - o0;
     pointer(canvas(), "pointerup", 5, 5);
-    // 1 op for the press (its capturePointer call), then 1 transform per shape
     assert(moveOps === 5003, `press + moving 5002 shapes should be 5003 ops, got ${moveOps}`);
     const t2 = performance.now();
     click($("#clear"));
@@ -843,10 +793,6 @@ async function runWhiteboardTests(results) {
   return { wasmBytes };
 }
 
-// ============================================================================
-// 8. App 5: Playground (Examples.Playground) — fetch, timers, cancel, mount hook
-// ============================================================================
-
 async function runPlaygroundTests(results) {
   const wasmBytes = await readFile(PG_WASM_PATH);
   const manifest = await import(pathToFileURL(PG_MANIFEST_PATH).href);
@@ -856,7 +802,6 @@ async function runPlaygroundTests(results) {
   const $ = (sel, root = document) => root.querySelector(sel);
   const text = (el) => el.textContent.trim();
 
-  // Fake network and clock: requests and timers wait until the test resolves them
   const requests = [];
   const fakeFetch = (url, init) => new Promise((resolve, reject) => {
     const req = { url, init, resolve, reject };
@@ -1050,10 +995,6 @@ async function runInteropTests(results) {
   return { wasmBytes };
 }
 
-// ============================================================================
-// Slots and nested <For> (Examples/Nested.lean)
-// ============================================================================
-
 async function runNestedTests(results) {
   const wasmBytes = await readFile(NEST_WASM_PATH);
   const manifest = await import(pathToFileURL(NEST_MANIFEST_PATH).href);
@@ -1079,13 +1020,11 @@ async function runNestedTests(results) {
     });
     const pc = panelCard();
     assert(text($("h3", pc)) === "Board", `panel title "${text($("h3", pc))}"`);
-    // Forwarded named slot: the app's button sits in the card's header, before the fold button
     const header = $("header", pc);
     assert(within(header, $("#add-col")), "tools content in the card's header");
     const order = [];
     for (let c = header.firstChild; c; c = c.nextSibling) if (c.nodeType === 1) order.push(c);
     assert(order.findIndex((c) => within(c, $("#add-col"))) < order.indexOf($(".fold", header)), "actions before the fold button");
-    // Default slot: Panel's intro, then the app's content
     const body = $(".card-body", pc);
     assert($(".intro", body) != null && within(body, $("#clicks")), "default slot content in the card body");
     assert(text($("#clicks")) === "0", "clicks 0");
@@ -1150,14 +1089,12 @@ async function runNestedTests(results) {
     const lis = $$("li", col(1));
     click($(".fold", col(1)));
     assert($(".card-body", col(1)) == null && $(".tasks", col(1)) == null, "content hidden");
-    // The actions slot is still there: add a task while folded
     click($(".add-task", col(1)));
     click($(".fold", col(1)));
     assert($(".tasks", col(1)) === ul, "same list element");
     const lis2 = $$("li", col(1));
     assert(lis2[0] === lis[0] && lis2[1] === lis[1], "same rows");
     assert(titles(col(1)).join("|") === "Task 6|Task 5|Task 7", `tasks ${titles(col(1))}`);
-    // The panel's default slot (the app's content, passed on by Panel)
     click($(".fold", panelCard()));
     assert($("#clicks") == null, "panel body hidden");
     click($("#add-col"));
@@ -1183,10 +1120,6 @@ async function runNestedTests(results) {
 
   return { wasmBytes };
 }
-
-// ============================================================================
-// A component that renders itself (Examples/Tree.lean)
-// ============================================================================
 
 async function runTreeTests(results) {
   const wasmBytes = await readFile(TREE_WASM_PATH);
@@ -1284,10 +1217,6 @@ async function runTreeTests(results) {
   return { wasmBytes };
 }
 
-// ============================================================================
-// More reactive values than one dirty word holds (Examples/Wide.lean)
-// ============================================================================
-
 async function runWideTests(results) {
   const wasmBytes = await readFile(WIDE_WASM_PATH);
   const manifest = await import(pathToFileURL(WIDE_MANIFEST_PATH).href);
@@ -1358,10 +1287,6 @@ async function runWideTests(results) {
 
   return { wasmBytes };
 }
-
-// ============================================================================
-// Generic components and slots that pass values (Examples/Catalog.lean)
-// ============================================================================
 
 async function runCatalogTests(results) {
   const wasmBytes = await readFile(CAT_WASM_PATH);
@@ -1448,7 +1373,179 @@ async function runCatalogTests(results) {
   return { wasmBytes };
 }
 
-// ============================================================================
+async function runFullAppTests(results) {
+  const wasmBytes = await readFile(FULL_WASM_PATH);
+  const manifest = await import(pathToFileURL(FULL_MANIFEST_PATH).href);
+  const { document, rootEl, body, domStats, resetDomStats } = createMockDOM();
+  let app = null;
+  const runCase = makeSuiteRunner(results, () => app, domStats, resetDomStats);
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => root.querySelectorAll(sel);
+  const text = (el) => el.textContent.trim();
+
+  const fetches = [];
+  const storageMap = new Map([["role", "editor"]]);
+  const storage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+  const location = { pathname: "/", search: "", hash: "" };
+  const historyLog = [];
+  const history = {
+    pushState(_st, _t, url) {
+      historyLog.push(url);
+      const u = new URL(url, "http://shief.local");
+      location.pathname = u.pathname;
+      location.search = u.search;
+      location.hash = u.hash;
+    },
+    replaceState(_st, _t, url) {
+      const u = new URL(url, "http://shief.local");
+      location.pathname = u.pathname;
+      location.search = u.search;
+      location.hash = u.hash;
+    },
+  };
+  const winListeners = Object.create(null);
+  const globalTarget = {
+    addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) {
+      const l = winListeners[type];
+      if (l) { const i = l.indexOf(fn); if (i !== -1) l.splice(i, 1); }
+    },
+    emit(type) { for (const fn of (winListeners[type] || []).slice()) fn({ type }); },
+  };
+  const mockFetch = (url, init) => new Promise((resolve, reject) => {
+    const entry = { url, init, aborted: false, resolve, reject };
+    if (init?.signal) {
+      init.signal.addEventListener("abort", () => {
+        entry.aborted = true;
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    }
+    fetches.push(entry);
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  await runCase("FullApp", "1. init: shared store, CSS, <Match>, <Provide> in <For>", async () => {
+    app = await mountShief(wasmBytes, rootEl, manifest, {
+      document,
+      fetch: mockFetch,
+      storage,
+      location,
+      history,
+      globalTarget,
+      onPanic: (msg) => { throw new Error(`WASM panic: ${msg}`); },
+    });
+    assert(!app.isCrashed(), "not crashed");
+    const styleEl = body.querySelector("style");
+    assert(styleEl != null && styleEl.textContent.includes(".full-app") && styleEl.textContent.includes(".badge"),
+      `styles injected: ${styleEl?.textContent}`);
+    assert(text($("#user-banner")) === "Hi, Ada", `banner: ${text($("#user-banner"))}`);
+    assert($("#page-home") != null && $("#page-home").tagName === "SECTION", "home <section> mounted");
+    assert($("#doc-link").getAttribute("href") === "https://lean-lang.org", "initial href");
+    const badges = $$(".badge", $("#cards")).map(text);
+    assert(badges.join(",") === "red,blue", `badges: ${badges.join(",")}`);
+    assert($("#locked-btn").disabled === false && !$("#locked-btn").hasAttribute("disabled"), "unlocked initially");
+    assert(text($("#lock-edges")) === "0" && text($("#unlock-edges")) === "0",
+      `edge triggers should not fire on mount: pos=${text($("#lock-edges"))} neg=${text($("#unlock-edges"))}`);
+    return "shared, CSS, Match, Provide-in-For ok";
+  });
+  if (!app) return { wasmBytes };
+
+  await runCase("FullApp", "2. .stop, .prevent, bool disabled, href update", async () => {
+    click($("#stop-btn"));
+    assert(text($("#inner-hits")) === "1" && text($("#outer-hits")) === "0",
+      `stop failed: inner=${text($("#inner-hits"))} outer=${text($("#outer-hits"))}`);
+    click($("#bubble-btn"));
+    assert(text($("#inner-hits")) === "2" && text($("#outer-hits")) === "1",
+      `bubble failed: inner=${text($("#inner-hits"))} outer=${text($("#outer-hits"))}`);
+    const evRes = $("#doc-link").dispatchEvent({ type: "click", bubbles: true });
+    assert(evRes === false, "preventDefault should make dispatchEvent return false");
+    assert(text($("#link-hits")) === "1", "link click handled");
+    assert($("#doc-link").getAttribute("href") === "https://example.com/docs", "href updated");
+    click($("#lock-toggle"));
+    assert($("#locked-btn").disabled === true && $("#locked-btn").hasAttribute("disabled"), "locked");
+    assert(text($("#lock-edges")) === "1" && text($("#unlock-edges")) === "0",
+      `posedge locked expected (1,0), got (${text($("#lock-edges"))},${text($("#unlock-edges"))})`);
+    click($("#lock-toggle"));
+    assert($("#locked-btn").disabled === false && !$("#locked-btn").hasAttribute("disabled"), "unlocked");
+    assert(text($("#lock-edges")) === "1" && text($("#unlock-edges")) === "1",
+      `negedge locked expected (1,1), got (${text($("#lock-edges"))},${text($("#unlock-edges"))})`);
+    return ".stop, .prevent, disabled, posedge/negedge, href ok";
+  });
+
+  await runCase("FullApp", "3. dynamic <Provide> update in <For> + shief_shared", async () => {
+    click($("#recolor-btn"));
+    const badges = $$(".badge", $("#cards")).map(text);
+    assert(badges.join(",") === "gold,blue", `recolored badges: ${badges.join(",")}`);
+    click($("#signin-bob"));
+    assert(text($("#user-banner")) === "Hi, Bob" && $("#user-banner").getAttribute("data-user") === "Bob",
+      `shared banner: ${text($("#user-banner"))}`);
+    return "Provide updated gold,blue + Session Bob";
+  });
+
+  await runCase("FullApp", "4. <Match> route switch + effect fetch + abort on prop change", async () => {
+    click($("#nav-item1"));
+    await tick();
+    assert($("#page-home") == null && $("#item-detail") != null, "switched to item detail");
+    assert(text($("#item-title")) === "One" && text($("#item-id")) === "1", "pattern vars bound");
+    assert(historyLog[historyLog.length - 1] === "/items/1?t=One", "pushState recorded");
+    assert(fetches.length === 1 && fetches[0].url === "/api/items/1", `fetch1: ${fetches[0]?.url}`);
+    assert(fetches[0].init.headers.Authorization === "Bearer tok-bob",
+      `auth header: ${JSON.stringify(fetches[0].init.headers)}`);
+
+    click($("#nav-item2"));
+    await tick();
+    assert(text($("#item-title")) === "Two" && text($("#item-id")) === "2", "in-place arm update");
+    assert(fetches[0].aborted === true, "previous fetch aborted on prop change");
+    assert(fetches.length === 2 && fetches[1].url === "/api/items/2", "fetch2 started");
+
+    fetches[1].resolve({
+      status: 200,
+      headers: { "X-Req-Id": "req-42" },
+      text: async () => JSON.stringify({ summary: "Loaded item two" }),
+    });
+    await tick();
+    assert(text($("#item-status")) === "ready", `status: ${text($("#item-status"))}`);
+    assert(text($("#item-req")) === "req-42", `reqId: ${text($("#item-req"))}`);
+    assert(text($("#item-body")) === "Loaded item two", `body: ${text($("#item-body"))}`);
+    return "Match arm + effect abort + JSON + headers";
+  });
+
+  await runCase("FullApp", "5. <Match> branch event, popstate, <select> + watch storage", async () => {
+    click($("#back-btn"));
+    assert($("#page-home") != null && $("#item-detail") == null, "back event returned to home");
+    location.pathname = "/settings";
+    location.search = "";
+    globalTarget.emit("popstate");
+    assert($("#page-settings") != null, "popstate navigated to settings");
+    assert($("#role-select").value === "editor", `initial storage role: ${$("#role-select").value}`);
+    assert(text($("#saved-pref")) === "editor", `savedPref: ${text($("#saved-pref"))}`);
+    $("#role-select")._value = "admin";
+    $("#role-select").dispatchEvent({ type: "change", bubbles: true });
+    assert(storageMap.get("role") === "admin", `storage updated: ${storageMap.get("role")}`);
+    assert(text($("#saved-pref")) === "admin", `savedPref updated: ${text($("#saved-pref"))}`);
+    return "popstate + select + watch storage ok";
+  });
+
+  await runCase("FullApp", "6. unmount cancels branch effect + destroy cleans CSS", async () => {
+    click($("#nav-item1"));
+    await tick();
+    assert(fetches.length === 3 && !fetches[2].aborted, "fetch3 active");
+    click($("#nav-home"));
+    assert(fetches[2].aborted === true, "fetch3 aborted on branch unmount");
+    assert(storageMap.get("lastClosedItem") === "1", `on unmount wrote lastClosedItem: ${storageMap.get("lastClosedItem")}`);
+    app.destroy();
+    assert(body.querySelector("style") == null, "injected <style> removed on destroy");
+    return "cleanup + CSS teardown ok";
+  });
+
+  return { wasmBytes };
+}
 
 async function main() {
   const results = [];
@@ -1463,6 +1560,7 @@ async function main() {
   await runTreeTests(results);
   await runWideTests(results);
   await runCatalogTests(results);
+  await runFullAppTests(results);
 
   printTable(results, benchInfo.wasmBytes, todoInfo.wasmBytes, dashInfo.wasmBytes, wbInfo.wasmBytes);
 

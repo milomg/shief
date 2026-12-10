@@ -1,36 +1,3 @@
-/-
-  Shief.Build — Pure Lean 4 → wasm32-freestanding AOT Build & Verification Driver
-
-  Replaces all external Python build scripts with a self-contained Lean 4 CLI
-  (`lake exe shief-wasm`). Compiles Lean-emitted C11 IR + `libleanrt_web.c` +
-  `shief_bridge.c` via `zig cc -target wasm32-freestanding`, optionally runs
-  `wasm-opt -Oz`, parses the resulting WASM binary in pure Lean to verify
-  imports/exports, audits emitted C for hot-path scalar boxing, and reports
-  exact raw + gzip (-9) binary sizes.
-
-  Usage:
-    lake exe shief-wasm
-      Builds the default apps:
-        - Bench.Main           -> dist/shief_bench.wasm
-        - Examples.CounterTodo -> dist/shief_todo.wasm
-        - Examples.Dashboard   -> dist/shief_dashboard.wasm
-        - Examples.Whiteboard  -> dist/shief_whiteboard.wasm
-        - Examples.Playground  -> dist/shief_playground.wasm
-        - Examples.Interop     -> dist/shief_interop.wasm
-        - Examples.Nested      -> dist/shief_nested.wasm
-        - Examples.Tree        -> dist/shief_tree.wasm
-        - Examples.Wide        -> dist/shief_wide.wasm
-        - Examples.Catalog     -> dist/shief_catalog.wasm
-
-    lake exe shief-wasm --app Bench.Main --out dist/shief_bench.wasm
-    lake exe shief-wasm --app Examples.CounterTodo --out dist/shief_todo.wasm
-    lake exe shief-wasm --skip-lake ...
-
-  The CLI entry point is `ShiefTools.Main`; `lake exe shief-dev` (`ShiefTools.Dev`) calls `run`
-  with `Options.devDefault`. Compile and link steps are skipped when their inputs and flags
-  are unchanged (see "Build cache").
--/
-
 import Std.Data.HashMap
 
 namespace Shief.Build
@@ -57,7 +24,8 @@ def defaultTargets : Array Target := #[
   { appMod := "Examples.Nested",      outWasm := "dist/shief_nested.wasm" },
   { appMod := "Examples.Tree",        outWasm := "dist/shief_tree.wasm" },
   { appMod := "Examples.Wide",        outWasm := "dist/shief_wide.wasm" },
-  { appMod := "Examples.Catalog",     outWasm := "dist/shief_catalog.wasm" }
+  { appMod := "Examples.Catalog",     outWasm := "dist/shief_catalog.wasm" },
+  { appMod := "Examples.FullApp",     outWasm := "dist/shief_fullapp.wasm" }
 ]
 
 def expectedImports : Array (String × String) := #[
@@ -87,8 +55,6 @@ private def fmtKB (bytes : Nat) : String :=
   let frac := hundredths % 100
   let fracStr := if frac < 10 then s!"0{frac}" else s!"{frac}"
   s!"{whole}.{fracStr} KB"
-
-/-! ### Pure Lean 4 WASM Binary Import/Export Inspector -/
 
 private def readUleb128 (data : ByteArray) (pos : Nat) : Except String (Nat × Nat) :=
   go pos 0 0
@@ -190,8 +156,6 @@ private def inspectWasm (wasmPath : System.FilePath) : IO (Array (String × Stri
       pos := secEnd
   pure (imports, exports)
 
-/-! ### Pure Lean 4 Hot-Path Scalar Boxing Audit -/
-
 private def boxingSyms : Array String := #[
   "lean_box_uint32",
   "lean_box_uint64",
@@ -233,14 +197,11 @@ private def entryPointFns : Array String := #[
   "shief_lean_dispatch_event"
 ]
 
-/-- Audits all C functions in `cPaths` reachable from the WASM entrypoints
-    (`shief_lean_*`) for wasm32 scalar boxing (`lean_box_uint32/uint64/usize/float`). -/
 private def auditHotBoxing (cPaths : Array System.FilePath) : IO (Nat × Array String) := do
   let mut text := ""
   for cPath in cPaths do
     text := text ++ (← IO.FS.readFile cPath) ++ "\n"
   let lines := text.splitOn "\n"
-  -- 1. Parse all top-level function definitions (name, header, body)
   let mut fnNames : Array String := #[]
   let mut fnHeaders : Array String := #[]
   let mut fnBodies : Array String := #[]
@@ -267,7 +228,6 @@ private def auditHotBoxing (cPaths : Array System.FilePath) : IO (Nat × Array S
     fnHeaders := fnHeaders.push curHeader
     fnBodies := fnBodies.push (String.intercalate "\n" curBody.toList)
 
-  -- 2. BFS reachability from WASM entrypoints
   let n := fnNames.size
   let mut visited : Array Bool := Array.replicate n false
   let mut queue : Array Nat := #[]
@@ -288,7 +248,6 @@ private def auditHotBoxing (cPaths : Array System.FilePath) : IO (Nat × Array S
           visited := visited.set! v true
           queue := queue.push v
 
-  -- 3. Check every reachable function for scalar boxing
   let mut issues : Array String := #[]
   for idx in queue do
     let hdr := fnHeaders[idx]!
@@ -298,10 +257,6 @@ private def auditHotBoxing (cPaths : Array System.FilePath) : IO (Nat × Array S
         issues := issues.push s!"{hdr} calls {sym}"
   pure (queue.size, issues)
 
-/-! ### Process & Toolchain Helpers -/
-
-/-- Runs a command. With `quiet`, output is captured instead of streamed: it becomes the
-    error message on failure (so the dev server can show it) and is dropped on success. -/
 private def runCmd (cmd : String) (args : Array String) (quiet := false) : IO Unit := do
   let argStr := String.intercalate " " args.toList
   if quiet then
@@ -321,11 +276,6 @@ private def runCmd (cmd : String) (args : Array String) (quiet := false) : IO Un
   if code != 0 then
     throw <| IO.userError s!"Command failed with exit code {code}: {cmd} {argStr}"
 
-/-! ### Build cache
-
-Each compile and link step stores a key (a hash of its input contents and flags) next to its
-output, in `<output>.key`. A step whose key matches is skipped. -/
-
 private def stepKey (inputs : Array String) (flags : Array String) : UInt64 :=
   inputs.foldl (fun h s => mixHash h (hash s)) (hash (String.intercalate " " flags.toList))
 
@@ -336,7 +286,6 @@ private def upToDate (out : System.FilePath) (key : UInt64) : IO Bool := do
   unless (← out.pathExists) && (← (keyPath out).pathExists) do return false
   return (← IO.FS.readFile (keyPath out)).trimAscii.toString == toString key
 
-/-- Compiles `src` to `obj` unless its cached key matches. Returns the key and whether it ran. -/
 private def compileC (flags : Array String) (src obj : System.FilePath) (quiet : Bool)
     : IO (UInt64 × Bool) := do
   let key := stepKey #[← IO.FS.readFile src] flags
@@ -345,32 +294,15 @@ private def compileC (flags : Array String) (src obj : System.FilePath) (quiet :
   IO.FS.writeFile (keyPath obj) (toString key)
   return (key, true)
 
-/-! ### Core library code on demand
-
-The WASM build compiles only this package's modules. Code that calls a function compiled in
-the toolchain's `Init`, `Std` or `Lean` (such as `String.splitOn` or `Nat.repr`) fails to
-link. `linkResolving` then looks up which module defines each undefined symbol in the
-toolchain's native archives, compiles that module's C (generated with `lean -c` from the
-toolchain's sources) and links again, until nothing is undefined. A module's constants are
-initialized lazily on first use (`lean_once_cell_t`), so its initializer is not needed; its
-`initialize` / `builtin_initialize` state is not available.
-
-Generated C is cached per toolchain in `.lake/build/wasm_core/<toolchain>/`; the modules an
-app needed are listed in `<app>.wasm.core`, so the next link starts with them. -/
-
-/-- `initialize_<this>` is the initializer of module `m`. -/
 private def mangleModule (m : String) : String :=
   "_".intercalate ((m.splitOn ".").map (·.replace "_" "__"))
 
 private def coreCacheDir (sysroot : System.FilePath) : System.FilePath :=
   ".lake/build/wasm_core" / (sysroot.fileName.getD "toolchain")
 
-/-- Symbol → defining module, for every function in the toolchain's `Init`, `Std` and
-    `Lean` archives. Built with `nm` once per toolchain and cached. -/
 private def coreSymbolIndex (sysroot : System.FilePath) : IO (Std.HashMap String String) := do
   let cache := coreCacheDir sysroot / "symbols.txt"
   unless ← cache.pathExists do
-    -- Module of each object, from the `initialize_<module>` it defines
     let srcRoot := sysroot / "src" / "lean"
     let mut byInit : Std.HashMap String String := {}
     for top in #["Init", "Std", "Lean"] do
@@ -386,7 +318,6 @@ private def coreSymbolIndex (sysroot : System.FilePath) : IO (Std.HashMap String
       throw <| IO.userError s!"`nm` failed on the toolchain's archives: {out.stderr}"
     let strip (sym : String) : String :=
       if System.Platform.isOSX && sym.startsWith "_" then (sym.drop 1).toString else sym
-    -- `nm -A` prints `archive:member: addr type symbol`, one object after another
     let mut lines : Array String := #[]
     let mut member := ""
     let mut group : Array String := #[]
@@ -414,7 +345,7 @@ private def coreSymbolIndex (sysroot : System.FilePath) : IO (Std.HashMap String
     | _ => pure ()
   return idx
 
-/-- C for toolchain module `m`, generated with the toolchain's `lean -c` and cached. -/
+-- Linked on demand but never initialized: constants init lazily (`lean_once_cell_t`); `initialize` state is unavailable.
 private def coreModuleC (sysroot : System.FilePath) (m : String) : IO System.FilePath := do
   let dir := coreCacheDir sysroot / "c"
   let out := dir / (m ++ ".c")
@@ -433,7 +364,6 @@ private def coreModuleC (sysroot : System.FilePath) (m : String) : IO System.Fil
   IO.FS.rename tmp out
   return out
 
-/-- The undefined symbols in a `wasm-ld` error log. -/
 private def undefinedSymbols (log : String) : Array String := Id.run do
   let mut out : Array String := #[]
   for line in log.splitOn "\n" do
@@ -461,7 +391,6 @@ private def gzipSize (path : System.FilePath) : IO Nat := do
   IO.FS.removeFile gzPath
   pure gzBytes.size
 
-/-- Source modules of this package reachable from `m` through imports, with their imports. -/
 private partial def moduleClosure (m : String) (acc : Array (String × Array String) := #[])
     : IO (Array (String × Array String)) := do
   if acc.any (·.1 == m) then return acc
@@ -477,8 +406,7 @@ private partial def moduleClosure (m : String) (acc : Array (String × Array Str
     acc ← moduleClosure i acc
   return acc
 
-/-- `Shief.Compiler*` modules only run at elaboration time; the WASM build links stubs
-    for their initializers (which still initialize the runtime modules they import). -/
+-- Elaboration-time only: the WASM build links stub initializers (which still initialize their runtime imports).
 private def isCompileTimeOnly (m : String) : Bool :=
   m == "Shief.Compiler" || m.startsWith "Shief.Compiler."
 
@@ -489,13 +417,13 @@ private def stubSource (closure : Array (String × Array String)) : String := Id
   let mut out := "#include <lean/lean.h>\n\n"
   let known := closure.map (·.1)
   for (m, _) in closure do
-    unless isCompileTimeOnly m do
-      out := out ++ s!"extern lean_obj_res {initSym m}(uint8_t builtin);\n"
+    out := out ++ s!"extern lean_obj_res {initSym m}(uint8_t builtin);\n"
   for (m, imports) in closure do
     if isCompileTimeOnly m then
       out := out ++ s!"LEAN_EXPORT lean_obj_res {initSym m}(uint8_t builtin) \{\n"
+      out := out ++ "    static uint8_t _done = 0; if (_done) return lean_io_result_mk_ok(lean_box(0)); _done = 1;\n"
       for i in imports do
-        if known.contains i && !isCompileTimeOnly i then
+        if known.contains i then
           out := out ++ s!"    lean_dec_ref({initSym i}(builtin));\n"
       out := out ++ "    return lean_io_result_mk_ok(lean_box(0));\n}\n"
   return out
@@ -527,8 +455,6 @@ def findLeanIncludeDir : IO System.FilePath := do
     throw <| IO.userError s!"Upstream lean/lean.h not found at {incDir / "lean" / "lean.h"}"
   pure incDir
 
-/-- How to build. `dev` trades size and speed of the output for build time: no LTO, no
-    `wasm-opt`, no boxing audit or gzip report, and captured tool output. -/
 structure Options where
   optLevel : String := "-O3"
   dev      : Bool   := false
@@ -574,7 +500,19 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
   let initSym := appModToInitSym t.appMod
   let appSlug := t.appMod.replace "." "_"
 
-  -- Every non-compile-time module the app imports, plus generated initializer stubs
+  let mCacheDir : System.FilePath := ".lake/build/shief_manifests"
+  let mPathFile := mCacheDir / s!"{t.appMod}.path"
+  let mJsFile := mCacheDir / s!"{t.appMod}.js"
+  if (← mPathFile.pathExists) && (← mJsFile.pathExists) then
+    let targetPath : System.FilePath := (← IO.FS.readFile mPathFile).trimAscii.toString
+    let cachedJs ← IO.FS.readFile mJsFile
+    let needsWrite ← if ← targetPath.pathExists then
+        pure ((← IO.FS.readFile targetPath) != cachedJs)
+      else pure true
+    if needsWrite then
+      if let some p := targetPath.parent then IO.FS.createDirAll p
+      IO.FS.writeFile targetPath cachedJs
+
   let closure ← moduleClosure t.appMod
   let runtimeMods := (closure.map (·.1)).filter (!isCompileTimeOnly ·)
   let mut leanUnits : Array System.FilePath := runtimeMods.map appModToIr
@@ -629,7 +567,6 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
     "-Wl,--export=shief_route_ptr",
     "-o", t.outWasm.toString
   ]
-  -- Toolchain modules this app needed last time (see "Core library code on demand")
   let sysroot := leanInclude.parent.getD leanInclude
   let coreFile : System.FilePath := ⟨t.outWasm.toString ++ ".core"⟩
   let mut coreMods : Array String := #[]
@@ -648,13 +585,11 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
     coreObjs := coreObjs.push o
     coreKeys := coreKeys.push (toString k)
 
-  -- The link key covers the objects and flags (`wasm-opt` runs only in release builds, whose
-  -- flags differ from dev builds, so the key also identifies the post-processed output)
+  -- `wasm-opt` runs only in release builds, whose flags differ, so the link key also covers its output
   let mut linkKey := stepKey (objKeys ++ coreKeys) (ldflags ++ #[toString opts.dev])
   let relink := !(← upToDate t.outWasm linkKey)
   if relink then
     unless quiet do IO.println s!"+ zig {String.intercalate " " (ldflags ++ objs).toList}"
-    -- Link; while symbols are undefined, add the toolchain modules that define them
     let mut index : Option (Std.HashMap String String) := none
     let mut done := false
     while !done do
@@ -745,8 +680,6 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
     boxingIssues := boxingIssues
   }
 
-/-- Runs `lake build` on Shief and every library the targets live in. In dev mode the output
-    is captured: progress lines are echoed, and on failure the whole log becomes the error. -/
 def lakeBuild (targets : Array Target) (opts : Options) : IO Unit := do
   let mut libs : Array String := #["Shief"]
   for t in targets do
@@ -759,14 +692,12 @@ def lakeBuild (targets : Array Target) (opts : Options) : IO Unit := do
   let out ← IO.Process.output { cmd := "lake", args := #["build"] ++ libs }
   let log := out.stdout ++ out.stderr
   if out.exitCode != 0 then
-    -- Drop Lake's `trace:` lines (the full `lean` command line of each failed job)
     let lines := (log.splitOn "\n").filter (!·.startsWith "trace:")
     throw <| IO.userError ("\n".intercalate lines).trimAscii.toString
   for line in log.splitOn "\n" do
     if hasSubstr line "Built " || hasSubstr line "warning" then
       IO.println s!"  {line.trimAscii}"
 
-/-- Builds the Lean libraries (unless `skipLake`), then every target. -/
 def run (targets : Array Target) (opts : Options) (skipLake := false) : IO (Array BuildResult) := do
   if !skipLake then
     lakeBuild targets opts
@@ -780,7 +711,6 @@ def printSummary (results : Array BuildResult) : IO Unit := do
       let bstatus := if r.boxingIssues.isEmpty then "PASS (0)" else s!"WARN ({r.boxingIssues.size})"
       IO.println s!"  {padRight r.appMod 22} -> {padRight r.outWasm.toString 24} | raw {r.rawBytes} B ({fmtKB r.rawBytes}) | gzip {r.gzipBytes} B ({fmtKB r.gzipBytes}) | boxing: {bstatus}"
 
-/-- The target for `--app Mod [--out path]`, or the default targets. -/
 def selectTargets (apps : Array String) (out : Option String) : Array Target :=
   if apps.isEmpty then defaultTargets
   else apps.map fun appMod =>

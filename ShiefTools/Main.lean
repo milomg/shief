@@ -1,6 +1,3 @@
-/-
-  `lake exe shief-wasm`: builds the WASM apps (see `ShiefTools.Build`).
--/
 import ShiefTools.Build
 
 open Shief.Build

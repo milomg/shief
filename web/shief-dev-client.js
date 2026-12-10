@@ -1,9 +1,3 @@
-// shief-dev-client.js — injected into every page by `lake exe shief-dev`.
-//
-// Long-polls the dev server for build events. When a rebuild changes an app's wasm or
-// manifest, apps mounted with URLs are remounted in place (their state resets); others
-// reload the page. Build errors are shown in an overlay until the next successful build.
-
 const apps = (globalThis.__shiefApps ??= new Set()); // filled in by mountShief
 const pathOf = (url) => new URL(url, location.href).pathname;
 
@@ -69,8 +63,7 @@ const handlers = {
   reload: () => location.reload(),
 };
 
-// Long-polls the server for events. A new boot id means the server restarted, so whatever it
-// rebuilt meanwhile, start fresh.
+// A new boot id means the server restarted: reload, whatever it rebuilt meanwhile
 async function poll() {
   let seq = null;
   let retryMs = 500;
@@ -81,7 +74,6 @@ async function poll() {
       const res = await fetch("/__shief/poll" + query, { cache: "no-store" });
       reply = await res.json();
     } catch {
-      // Server down: retry, backing off to 5 s (each failed fetch logs a console error)
       await new Promise((resolve) => setTimeout(resolve, retryMs));
       retryMs = Math.min(retryMs * 2, 5000);
       continue;

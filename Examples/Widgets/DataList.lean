@@ -1,17 +1,9 @@
-/-
-  Examples.Widgets.DataList — generic components.
-
-  `DataList` lists any `shief_store` rows that have an `id`, and shows each with the content
-  its user gives for the `item` slot, which reads the row as `x`. `Each` does the same with
-  its children. `Chips` shows rows that have an `id` and a `name` as buttons, and says which
-  was chosen.
--/
 import Shief.Compiler
 
 namespace Examples.Widgets
 
-shief_component DataList (α : Type) where
-  prop items : (Array α)
+shief_template DataList (α : Type) where
+  prop items : Array α
   prop emptyText : String
   slot item (x : α)
   memo count : UInt32 := items.size.toUInt32
@@ -28,8 +20,8 @@ shief_component DataList (α : Type) where
     </div>
   }
 
-shief_component Each (α : Type) where
-  prop items : (Array α)
+shief_template Each (α : Type) where
+  prop items : Array α
   slot default (x : α)
 
   view {
@@ -40,8 +32,8 @@ shief_component Each (α : Type) where
     </div>
   }
 
-shief_component Chips (α : Type) where
-  prop items : (Array α)
+shief_template Chips (α : Type) where
+  prop items : Array α
   event chosen : UInt32
 
   action choose (id : UInt32) := chosen.emit id

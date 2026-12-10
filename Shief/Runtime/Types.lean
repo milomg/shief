@@ -1,8 +1,3 @@
-/-
-  Shief.Runtime.Types — unboxed handle types and packed scalar arrays (Shief ABI v1.1).
-  Single-field handle structures erase to raw scalars; `UInt32Array`/`UInt64Array` wrap
-  `lean_sarray_object` indexed by `UInt32`.
--/
 namespace Shief.Runtime
 def INVALID_ID : UInt32 := 0xFFFF_FFFF
 structure SlotId where
@@ -15,7 +10,6 @@ structure TemplateId where
   raw : UInt16
   deriving BEq, Inhabited, DecidableEq
 @[inline] def NodeId.none     : NodeId     := ⟨INVALID_ID⟩
--- Where a component type's binding functions and template landed in the manifest (set at init).
 structure Link where
   patchBase : UInt32 := 0
   tmplBase  : UInt32 := 0
@@ -57,7 +51,6 @@ opaque UInt64Array.uset (a : UInt64Array) (i : UInt32) (v : UInt64) : UInt64Arra
 opaque UInt64Array.push (a : UInt64Array) (v : UInt64) : UInt64Array
 @[extern "shief_u64arr_clear"]
 opaque UInt64Array.clear (a : UInt64Array) : UInt64Array
--- Single-allocation `a ++ " " ++ b ++ " " ++ c`.
 @[extern "shief_str_join3_space"]
 opaque join3WithSpace (a b c : @& String) : String
 

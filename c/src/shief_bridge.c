@@ -1,10 +1,3 @@
-/*
- * Shief Generic WASM↔JS Wire Transport Bridge (ABI v1.3)
- *
- * Framework-agnostic 4-stream linear-memory transport (op bytes, u32 args,
- * f64 args, UTF-8 string bytes), growable ingress buffer, and thin WASM export
- * trampolines. All DOM opcodes live in pure Lean 4 (`Shief/Runtime/OpBuf.lean`).
- */
 #include <lean/lean.h>
 
 extern void * shief_walloc(size_t sz);
@@ -102,12 +95,11 @@ static inline uint32_t append_str(b_lean_obj_arg s, uint32_t * out_ascii, uint32
     return off;
 }
 
-/* Global DOM handle allocator (index 0 is the host root element) */
+/* Handle 0 is the host root element */
 
 static uint32_t g_node_top = 1;
 
-/* Released blocks of `count < FREE_BUCKETS` handles are kept per size and reused by
- * `shief_nodes_alloc_reuse` (component instances); bulk row ranges always bump. */
+/* Freed blocks of `count < FREE_BUCKETS` handles are reused by size; bulk row ranges always bump */
 #define FREE_BUCKETS 64u
 static uint32_t * g_fl_data[FREE_BUCKETS];
 static uint32_t   g_fl_len[FREE_BUCKETS];
@@ -153,15 +145,8 @@ LEAN_EXPORT lean_obj_res shief_nodes_release(uint32_t base, uint32_t count) {
     return lean_box(0);
 }
 
-/* Dispatch input, written by the host right before `shief_dispatch_event`:
- *   - the payload, encoded by the manifest's generated encoder into the ingress buffer and
- *     read back with a cursor (`shief_in_*`; layout in `Shief/Runtime/Host.lean`);
- *   - the route: the `<For>` component instances enclosing the dispatching element,
- *     outermost first, as pairs (the list's tag in its owner's tag space, the slot):
- *     [0] pair count, [1 + 2k] tag, [2 + 2k] slot.
- * Handler tags are relative to the innermost list instance (or the root), so the tag an
- * instance sees at its level is the next pair's list tag, or the handler tag once the
- * route is used up (`shief_level_tag`). */
+/* Route, written by the host before dispatch: [0] pair count, then (list tag, slot) pairs of the
+ * enclosing <For> instances, outermost first. Handler tags are relative to the innermost instance. */
 #define ROUTE_MAX 128u
 static uint32_t g_route[1u + 2u * ROUTE_MAX];
 static uint32_t g_route_cursor = 0;
@@ -212,8 +197,6 @@ LEAN_EXPORT lean_obj_res shief_in_str(void) {
 static uint32_t g_fx_next_id = 0;
 LEAN_EXPORT uint32_t shief_fx_next_id(void) { if (++g_fx_next_id == 0) g_fx_next_id = 1; return g_fx_next_id; }
 
-/* Generic Wire Transport @[extern] Primitives */
-
 LEAN_EXPORT lean_obj_res shief_wire_flush(void) { wire_flush_raw(); return lean_box(0); }
 
 LEAN_EXPORT lean_obj_res shief_wire_reserve(uint32_t ops, uint32_t u32s, uint32_t f64s) {
@@ -255,8 +238,7 @@ LEAN_EXPORT lean_obj_res shief_wire_str_tagged(b_lean_obj_arg s) {
     return lean_box(0);
 }
 
-/* `Shief.Runtime.firstLine` / `afterFirstLine`: the text before / after the first '\n'
- * (the whole string / "" when there is none). Init's String functions aren't linked. */
+/* Init's String functions aren't linked */
 static size_t first_nl(b_lean_obj_arg s, size_t n) {
     const char * p = lean_string_cstr(s);
     for (size_t i = 0; i < n; i++) if (p[i] == '\n') return i;
@@ -273,8 +255,6 @@ LEAN_EXPORT lean_obj_res shief_str_after_first_line(b_lean_obj_arg s) {
 
 LEAN_EXPORT lean_obj_res shief_wire_batch_begin(void) { g_in_batch = 1; return lean_box(0); }
 LEAN_EXPORT lean_obj_res shief_wire_batch_end(void)   { g_in_batch = 0; return lean_box(0); }
-
-/* Ingress Buffer & Thin WASM Export Trampolines */
 
 __attribute__((export_name("shief_ingress_ptr")))
 uint32_t shief_ingress_ptr(void) { return (uint32_t)(uintptr_t)g_ingress_buf; }
@@ -294,8 +274,6 @@ uint32_t shief_ingress_ensure(uint32_t needed) {
     }
     return (uint32_t)(uintptr_t)g_ingress_buf;
 }
-
-/* Compile-time-only module stubs are generated per app by `lake exe shief-wasm`. */
 
 #ifndef SHIEF_APP_INIT
 #define SHIEF_APP_INIT initialize_shief_Bench_Main

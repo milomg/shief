@@ -1,5 +1,7 @@
-/- Shief — Lean 4 → WebAssembly UI framework (umbrella module). -/
 import Shief.Runtime.Types
 import Shief.Runtime.OpBuf
+import Shief.Runtime.Shared
+import Shief.Component
 import Shief.Collection
+import Shief.Json
 import Shief.Compiler

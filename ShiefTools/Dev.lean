@@ -1,39 +1,9 @@
-/-
-  `lake exe shief-dev`: a development server for Shief apps.
-
-  - Serves the repository root over HTTP on 127.0.0.1 (no caching), so `web/*.html` load their
-    `../dist/*` files as usual. `/` lists the pages in `web/`.
-  - Watches `Shief/`, `Examples/`, `Bench/` and `c/src/` and rebuilds the apps in dev mode
-    (`Shief.Build.Options.devDefault`: `-O1`, no LTO, no `wasm-opt`, cached objects).
-  - Injects `web/shief-dev-client.js` into every HTML page. The client long-polls
-    `/__shief/poll` for build events; it remounts apps whose `dist/` output changed, shows
-    build errors in an overlay, and reloads the page when a file in `web/` changes.
-
-  Long-polling rather than Server-Sent Events: in Std.Http before v4.37 a connection whose
-  client disconnected while a streamed response was open kept polling the half-closed socket
-  in a tight loop. v4.37 fixes that, but a handler still can't observe the disconnect, and a
-  pending long-poll handler holds nothing open after its 25 s timeout.
-
-  Usage:
-    lake exe shief-dev [--port 8000] [--app Examples.Dashboard ...]
-
-  Playground (`web/playground.html`): `POST /api/playground/compile` writes the request body
-  to `Playground/User.lean`, builds it with Lake and links `dist/playground/user.wasm`
-  (manifest `dist/Playground.User-manifest.js`). The reply is 200 if it built and 422 if
-  not; its first line is a summary and the rest is the build log. `GET /api/playground/source`
-  returns the last compiled source. Compiling runs arbitrary Lean code on this machine, so the server
-  listens on 127.0.0.1 only, and these routes check the `Host` header (against DNS
-  rebinding) and require `Content-Type: text/x-lean` (which other sites can't send without
-  a CORS preflight, and this server answers none).
--/
 import Std.Http
 import ShiefTools.Build
 
 open Std Async Http Server
 
 namespace Shief.Dev
-
-/-! ### Shared state between the watcher thread and pollers -/
 
 structure Message where
   seq   : Nat
@@ -42,9 +12,7 @@ structure Message where
 
 structure State where
   seq       : Nat := 0
-  /-- The last few messages, so a client that was between polls misses none. -/
   recent    : Array Message := #[]
-  /-- The failed build's message, sent to clients that connect while it is current. -/
   lastError : Option Message := none
 
 def publish (st : IO.Ref State) (event data : String) : IO Unit :=
@@ -55,12 +23,9 @@ def publish (st : IO.Ref State) (event data : String) : IO Unit :=
       else if event == "built" then none else s.lastError
     { seq := msg.seq, recent, lastError }
 
-/-! ### File watching (mtime polling) -/
-
 def sourceRoots : Array System.FilePath := #["Shief", "Examples", "Bench", "c/src"]
 def webRoot : System.FilePath := "web"
 
-/-- Path, mtime and size of every file under `roots` with one of `exts`. -/
 def snapshot (roots : Array System.FilePath) (exts : Array String) : IO (Array String) := do
   let mut out := #[]
   for root in roots do
@@ -74,7 +39,6 @@ def snapshot (roots : Array System.FilePath) (exts : Array String) : IO (Array S
 def sourceSnapshot : IO (Array String) := snapshot sourceRoots #["lean", "c", "h"]
 def webSnapshot : IO (Array String) := snapshot #[webRoot] #["html", "js", "mjs", "css"]
 
-/-- Content hashes of the build outputs in `dist/`, to report which ones a build changed. -/
 def distHashes : IO (Array (String × UInt64)) := do
   let dist : System.FilePath := "dist"
   unless ← dist.isDir do return #[]
@@ -85,16 +49,12 @@ def distHashes : IO (Array (String × UInt64)) := do
       out := out.push (s!"dist/{name}", hash (← IO.FS.readBinFile e.path))
   return out
 
-/-! ### Rebuild loop (runs on its own thread) -/
-
-/-- Prints and flushes, so the log stays live when stdout is a pipe or file. -/
 def say (msg : String) : IO Unit := do
   let out ← IO.getStdout
   out.putStrLn msg
   out.flush
 
-/-- Held by every build: the watcher's rebuilds and playground compiles share Lake's
-    workspace and the C object cache. -/
+-- Watcher rebuilds and playground compiles share Lake's workspace and the C object cache.
 initialize buildLock : Std.Mutex Unit ← Std.Mutex.new ()
 
 def rebuild (st : IO.Ref State) (targets : Array Shief.Build.Target) : IO Unit := do
@@ -115,7 +75,6 @@ def rebuild (st : IO.Ref State) (targets : Array Shief.Build.Target) : IO Unit :
     say s!"shief-dev: build failed\n{msg}"
     publish st "build-error" msg
 
-/-- Waits until a snapshot stops changing, so an editor's save burst triggers one build. -/
 partial def settle (snap : Array String) : IO (Array String) := do
   IO.sleep 120
   let next ← sourceSnapshot
@@ -124,9 +83,7 @@ partial def settle (snap : Array String) : IO (Array String) := do
 def readToolchain : IO String := do
   try return (← IO.FS.readFile "lean-toolchain").trimAscii.toString catch _ => return ""
 
-/-- This binary and the `lake` it runs belong to the toolchain it started with. Once
-    `lean-toolchain` names another one, rebuilding would write `.olean`s for the old
-    toolchain over the new one's, so the watcher stops and asks for a restart. -/
+-- After `lean-toolchain` changes, rebuilding would write old-toolchain `.olean`s over the new one's.
 def toolchainChanged (st : IO.Ref State) (started : String) : IO Bool := do
   let now ← readToolchain
   if now == started then return false
@@ -152,16 +109,11 @@ partial def watchLoop (st : IO.Ref State) (targets : Array Shief.Build.Target)
       publish st "reload" ""
     watchLoop st targets toolchain src web'
 
-/-! ### HTTP -/
-
-/-! ### Playground -/
-
 def playgroundFile : System.FilePath := "Playground/User.lean"
 
 def playgroundTarget : Shief.Build.Target :=
   { appMod := "Playground.User", outWasm := "dist/playground/user.wasm" }
 
-/-- Lake's output without progress and `trace:` lines, with file paths shortened. -/
 def cleanLog (log : String) : String :=
   let keep (l : String) : Bool :=
     !l.startsWith "trace:" && !l.startsWith "✔" && !l.startsWith "✖" && !l.startsWith "Build completed" &&
@@ -170,13 +122,10 @@ def cleanLog (log : String) : String :=
   let lines := (log.splitOn "\n").filter keep
   "\n".intercalate (lines.map fun l => l.replace "Playground/User.lean:" "")
 
-/-- `1.5 KB`. -/
 def fmtKB (bytes : Nat) : String :=
   let tenths := (bytes * 10 + 512) / 1024
   s!"{tenths / 10}.{tenths % 10} KB"
 
-/-- Builds `src` as module `Playground.User`: whether it built, then the reply body (a
-    summary line, then the build log). -/
 def compilePlayground (src : String) : IO (Bool × String) := buildLock.atomically (m := IO) do
   let t0 ← IO.monoMsNow
   IO.FS.createDirAll "Playground"
@@ -207,8 +156,7 @@ def contentType (p : System.FilePath) : String :=
 
 def clientTag : String := "<script type=\"module\" src=\"/web/shief-dev-client.js\"></script>"
 
-/-- Adds the dev client to a page, as the first script in `<head>` so it runs before the
-    page's own module scripts. -/
+-- First script in `<head>`, so it runs before the page's own module scripts.
 def injectClient (html : String) : String :=
   match html.splitOn "<head>" with
   | pre :: rest@(_ :: _) => pre ++ "<head>\n  " ++ clientTag ++ "<head>".intercalate rest
@@ -224,7 +172,6 @@ def respond (status : Status) (ct : String) (body : ByteArray) : ContextAsync (R
 def notFound (what : String) : ContextAsync (Response Body.Any) :=
   respond .notFound "text/plain; charset=utf-8" s!"not found: {what}\n".toUTF8
 
-/-- `/`: links to the pages in `web/`. -/
 def indexPage : IO String := do
   let mut pages : Array String := #[]
   for e in ← webRoot.readDir do
@@ -253,9 +200,7 @@ def pollReply (bootId : String) (seq : Nat) (msgs : Array Message) : ContextAsyn
   let body := s!"\{\"boot\":{jsonString bootId},\"seq\":{seq},\"events\":[{",".intercalate events}]}"
   respond .ok "application/json" body.toUTF8
 
-/-- `/__shief/poll?boot=B&since=N`: the events after `N`, waiting up to 25 s for one. Without
-    `since`, or after a server restart (another boot id), answers at once with the current
-    sequence number and the pending build error, if any. -/
+-- Long-poll rather than SSE: a Std.Http handler can't observe a client disconnect.
 def poll (st : IO.Ref State) (bootId : String) (query : List (String × String))
     : ContextAsync (Response Body.Any) := do
   let since := (query.lookup "since").bind String.toNat?
@@ -271,7 +216,7 @@ def poll (st : IO.Ref State) (bootId : String) (query : List (String × String))
   let cur ← st.get
   pollReply bootId cur.seq cur.lastError.toArray
 
-/-- Parses `a=1&b=2` (no percent-decoding: the client only sends digits). -/
+-- No percent-decoding: the client only sends digits.
 def parseQuery (target : String) : List (String × String) :=
   match target.splitOn "?" with
   | _ :: q :: _ => (q.splitOn "&").filterMap fun kv =>
@@ -280,14 +225,13 @@ def parseQuery (target : String) : List (String × String) :=
     | _ => none
   | _ => []
 
-/-- Rejects empty, hidden and `..` segments, so only files under the root are served. -/
 def safeSegments (segs : Array String) : Bool :=
   segs.all fun s => !s.isEmpty && !s.startsWith "."
 
 def header? (req : Request Body.Stream) (name : String) : Option String :=
   (req.line.headers.get? (Header.Name.ofString! name)).map (·.value)
 
-/-- `/api/playground/*`: only for this server's own pages (see the module doc). -/
+-- Runs arbitrary Lean: localhost only, `Host` checked (DNS rebinding), `text/x-lean` forces a CORS preflight.
 def playgroundApi (port : Nat) (req : Request Body.Stream) (route : String)
     : ContextAsync (Response Body.Any) := do
   let text := "text/plain; charset=utf-8"

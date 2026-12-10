@@ -1,6 +1,4 @@
-// bench.mjs — timing of the keyed-list benchmark and the whiteboard stress on the mock DOM.
-// Prints the median and minimum wall time (WASM + mock DOM) and op count of each operation.
-//   node web/bench.mjs [iterations=15] [--json out.json]
+// Usage: node web/bench.mjs [iterations=15] [--json out.json]
 
 import { readFile, writeFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
@@ -29,7 +27,6 @@ async function load(wasm, manifest) {
   return { app, ...dom };
 }
 
-// Times `act` after `setup`, `iters` times; returns median ms and the op count of the last run
 function measure(app, setup, act) {
   const times = [];
   let ops = 0;

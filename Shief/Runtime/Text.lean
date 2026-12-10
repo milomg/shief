@@ -1,9 +1,6 @@
-/-
-  Shief.Runtime.Text — string helpers implemented in C (`c/src/shief_bridge.c`);
-  WASM links only the C runtime, so most of `Init`'s `String`/`Nat` functions are unavailable.
--/
+-- WASM links only the C runtime, so most of `Init`'s `String`/`Nat` functions are unavailable.
 namespace Shief.Runtime
--- `s ++ toString v` with compact number formatting (≤ 3 decimals), in place when exclusive.
+-- Compact formatting (≤ 3 decimals).
 @[extern "shief_str_append_num"]
 opaque appendNum (s : String) (v : Float) : String
 @[extern "shief_str_first_line"]

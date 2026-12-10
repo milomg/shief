@@ -1,9 +1,3 @@
-/-
-  Shief.Runtime.Host — values crossing between Lean and the JS host.
-  Lean → JS: a host call (`host_fn`), args written to the op buffer streams.
-  JS → Lean: a dispatch; JS encodes into the ingress buffer, Lean reads with a cursor.
-  `HostRepr α` is how `α` takes either path (`deriving HostRepr` for structures).
--/
 import Shief.Runtime.OpBuf
 
 namespace Shief
@@ -17,7 +11,6 @@ class Instance (σ : Type) where
   hBase : σ → UInt32
 @[inline] def Owner.of {σ : Type} [Instance σ] (st : σ) : Owner :=
   ⟨(Instance.base st).raw, Instance.hBase st⟩
-/-- A component action as a value: JS gets `emit(value)`; `α` is what it receives. -/
 structure Callback (α : Type) where
   tag : UInt32
   deriving Inhabited
@@ -32,9 +25,8 @@ namespace Runtime.In
 @[extern "shief_in_f64"] opaque f64 : BaseIO Float
 @[extern "shief_in_str"] opaque str : BaseIO String
 @[extern "shief_in_reset"] opaque reset : BaseIO Unit
--- Next list slot on the dispatch path (outermost first); `INVALID_ID` past the end.
+-- Outermost first; `INVALID_ID` past the end.
 @[extern "shief_route_next"] opaque routeNext : BaseIO UInt32
--- Tag at the current instance level: next route pair's list tag, else the handler tag.
 @[extern "shief_level_tag"] opaque levelTag : BaseIO UInt32
 
 end Runtime.In
@@ -71,7 +63,7 @@ instance {α : Type} [HostRepr α] : HostRepr (Array α) where
     let mut a := Array.mkEmpty n.toNat
     for _ in [0:n.toNat] do a := a.push (← HostRepr.read)
     return a
--- JS gets a function dispatching `cb` on the owner; callbacks only go Lean → JS.
+-- Callbacks only go Lean → JS.
 instance {α : Type} : HostRepr (Callback α) where
   write o cb := do OpBuf.wireU32 o.node; OpBuf.wireU32 (o.hBase + cb.tag)
   read := pure default
@@ -82,7 +74,6 @@ end HostRepr
 namespace Runtime.Host
 -- `OP_CALL` mode: `QUERY` writes the result to ingress; else a handle id (0 = uncancellable).
 def QUERY : UInt32 := 0xFFFF_FFFF
--- 0x1A `OP_CALL`: host fn `fn` (hash of its name) for `owner`; args follow on the streams.
 @[inline] def callHead (fn mode : UInt32) (owner : Owner) : BaseIO Unit := do
   OpBuf.wireReserve 1 3 0
   OpBuf.wireOp 0x1A
@@ -95,16 +86,31 @@ def QUERY : UInt32 := 0xFFFF_FFFF
   HostRepr.read
 @[extern "shief_fx_next_id"]
 opaque nextId : BaseIO UInt32
-/-- 0x1E `OP_CANCEL` -/
 @[inline] def cancel (id : UInt32) : BaseIO Unit := do
   OpBuf.wireReserve 1 1 0
   OpBuf.wireOp 0x1E
   OpBuf.wireU32 id
 
 end Runtime.Host
-/-- Stops a resource: runs its cleanup; finished/default handles are ignored. -/
 @[inline] def cancel {σ : Type} (h : Handle) : StateT σ BaseIO Unit := fun st => do
   if h.id != 0 then Runtime.Host.cancel h.id
   pure ((), st)
+
+class EffectResult (α : Type) where
+  toHandle : α → Handle
+
+instance : EffectResult Unit := ⟨fun _ => {}⟩
+instance : EffectResult Handle := ⟨id⟩
+instance : EffectResult (Option Handle) := ⟨fun | some h => h | none => {}⟩
+
+-- Not a tuple, so `Handle.id : UInt32` stays unboxed on wasm32.
+structure EffectOut (σ : Type) where
+  handle : Handle
+  state  : σ
+
+@[inline] def runEffect {σ α : Type} [EffectResult α] (act : StateT σ BaseIO α) (st : σ)
+    : BaseIO (EffectOut σ) := do
+  let (r, st) ← act st
+  pure ⟨EffectResult.toHandle r, st⟩
 
 end Shief

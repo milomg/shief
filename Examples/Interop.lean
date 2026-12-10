@@ -1,12 +1,3 @@
-/-
-  Examples.Interop — an app's own host functions and events.
-
-  - `measure` is a query: it runs in JS right away and returns a `Size`.
-  - `enter` is an event whose decoder (in `Examples/Interop.js`) drops every key but Enter.
-  - Each `Ticker` row starts a timer when it mounts (`every`); removing the row stops it.
-  - A `Pinger` row starts a timer from an action; clearing the list stops it.
-  - `ref={…}` gives actions an element to pass to JS (`measure`, `focus`).
--/
 import Shief.Compiler
 
 namespace Examples.Interop
@@ -18,82 +9,100 @@ structure Size where
   h : Float
   deriving Inhabited, HostRepr
 
-/-- The size of an element's box. -/
 host_fn measure (el : NodeRef) : Size
 
-/-- Enter pressed in a text field; the payload is the field's value. -/
 shief_event enter : String := enterValue on "keydown"
 
-shief_store Timer where
+structure Timer where
   label : String
+  deriving BEq, Inhabited, Shief.Store
 
-shief_component Ticker where
-  prop  label  : String
-  event ticked
-  signal ticks : UInt32 := 0
+namespace Ticker
 
-  mount := do
-    discard <| every 1000 tick
+shief_model where
+  prop     label  : String
+  event    ticked
+  signal   ticks  : UInt32 := 0
+  callback onTick
 
-  action tick := do
-    ticks.modify (· + 1)
-    ticked.emit
+def tick : ActionM Unit := do
+  ticks.modify (· + 1)
+  ticked.emit
 
+shief_view where
+  on onTick := tick
+  on mount := every 1000 onTick
   view { <li class="ticker">{label}": "{ticks}</li> }
 
-shief_component Pinger where
-  event pinged
-  action start := discard <| every 500 ping
-  action ping := pinged.emit
+end Ticker
+
+namespace Pinger
+
+shief_model where
+  event    pinged
+  callback onPing
+
+def start : ActionM Unit := discard <| every 500 onPing
+def ping : ActionM Unit := pinged.emit
+
+shief_view where
+  on onPing := ping
   view { <li class="pinger"><button type="button" on:click={start}>"start"</button></li> }
 
-shief_app Interop manifest:="dist/interop-manifest.js" where
+end Pinger
+
+namespace Interop
+
+shief_model where
   signal width   : Float  := 0
   signal total   : UInt32 := 0
   signal focuses : UInt32 := 0
   table  timers  : Timer
   table  pings   : Timer
   signal pinged  : UInt32 := 0
+  ref    field
+  ref    box
 
-  action add (s : String) := do
-    timers.push { label := s }
-    focus (← field.get)
+def add (s : String) : ActionM Unit := do
+  timers.push { label := s }
+  focus (← field.get)
 
-  action measureBox := do
-    let s ← measure (← box.get)
-    width.set s.w
+def measureBox : ActionM Unit := do
+  let s ← measure (← box.get)
+  width.set s.w
 
-  action removeFirst := do
-    if (← timers.size) > 0 then timers.remove (← timers.slotAt 0)
+def removeFirst : ActionM Unit := do
+  if (← timers.size) > 0 then timers.remove (← timers.slotAt 0)
 
-  action addPinger := pings.push { label := "" }
-  action clearPings := pings.clear
-  action onPing := pinged.modify (· + 1)
+def addPinger : ActionM Unit := pings.push { label := "" }
+def clearPings : ActionM Unit := pings.clear
+def onPing : ActionM Unit := pinged.modify (· + 1)
+def onTick : ActionM Unit := total.modify (· + 1)
+def focused : ActionM Unit := focuses.modify (· + 1)
 
-  action onTick := total.modify (· + 1)
-  action focused := focuses.modify (· + 1)
+shief_app manifest:="dist/interop-manifest.js" {
+  <div class="interop">
+    <input class="name" type="text" ref={field} on:enter={add} on:focus={focused} />
+    <div class="box" ref={box}>"box"</div>
+    <button class="measure" type="button" on:click={measureBox}>"Measure"</button>
+    <button class="remove" type="button" on:click={removeFirst}>"Remove first"</button>
+    <p>"width "<span class="width">{width}</span>" · ticks "<span class="total">{total}</span>" · focus "<span class="focuses">{focuses}</span></p>
+    <ul class="timers">
+      <For each={timers} as=(t, slot)>
+        <Ticker label={t.label} on:ticked={onTick} />
+      </For>
+    </ul>
+    <button class="add-ping" type="button" on:click={addPinger}>"Add pinger"</button>
+    <button class="clear-pings" type="button" on:click={clearPings}>"Clear pingers"</button>
+    <span class="pinged">{pinged}</span>
+    <ul class="pings">
+      <For each={pings} as=(p, ps)>
+        <Pinger on:pinged={onPing} />
+      </For>
+    </ul>
+  </div>
+}
 
-  view {
-    <div class="interop">
-      <input class="name" type="text" ref={field} on:enter={add} on:focus={focused} />
-      <div class="box" ref={box}>"box"</div>
-      <button class="measure" type="button" on:click={measureBox}>"Measure"</button>
-      <button class="remove" type="button" on:click={removeFirst}>"Remove first"</button>
-      <p>"width "<span class="width">{width}</span>" · ticks "<span class="total">{total}</span>" · focus "<span class="focuses">{focuses}</span></p>
-      <ul class="timers">
-        <For each={timers} as=(t, slot)>
-          <Ticker label={t.label} on:ticked={onTick} />
-        </For>
-      </ul>
-      <button class="add-ping" type="button" on:click={addPinger}>"Add pinger"</button>
-      <button class="clear-pings" type="button" on:click={clearPings}>"Clear pingers"</button>
-      <span class="pinged">{pinged}</span>
-      <ul class="pings">
-        <For each={pings} as=(p, ps)>
-          <Pinger on:pinged={onPing} />
-        </For>
-      </ul>
-    </div>
-  }
+end Interop
 
 end Examples.Interop

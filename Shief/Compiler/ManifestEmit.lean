@@ -1,7 +1,3 @@
-/- Shief.Compiler.ManifestEmit: component registry, linker and JS manifest emitter.
-   `link` collects the component types reachable from a `shief_app`; `emitManifestJS` writes one
-   ES module with the relocated `TEMPLATES`, `MOUNT_BATCH`, `PATCH`, `EVENTS` and `CALLS` tables.
-   Handler tags are relocated at run time: each instance stamps `hBase + localTag`. -/
 import Shief.Compiler.ViewAst
 import Shief.Compiler.Host
 
@@ -23,6 +19,7 @@ structure JsFragment where
   shell           : CompiledTemplate
   frags           : Array CompiledTemplate := #[]
   bindings        : Array JsBinding := #[]
+  css             : Array String := #[]
   deriving Inhabited
 
 structure CompDesc where
@@ -84,7 +81,7 @@ private def jsString (s : String) : String :=
 private def repeatStr (s : String) (n : Nat) : String :=
   String.join (List.replicate n s)
 
-/-- Minimal `firstChild`/`nextSibling` walk that stores handles and stamps event expandos (`__h<event> = hb + tag`) -/
+/-- Stamps event expandos as `__h<event> = hb + tag`: tags are relative to the instance. -/
 private partial def emitWalk (indent : String) (ev : Array Nat) (w : WalkNode) : String := Id.run do
   let v := s!"n{w.nodeId}"
   let mut out := ""
@@ -95,8 +92,10 @@ private partial def emitWalk (indent : String) (ev : Array Nat) (w : WalkNode) :
       | some (pv, pp) => pv ++ repeatStr ".nextSibling" (ch.childPos - pp)
     out := out ++ s!"{indent}const n{ch.nodeId} = {step};\n" ++ emitWalk indent ev ch
     prev := some (s!"n{ch.nodeId}", ch.childPos)
-  for (i, tag) in w.events do
+  for (i, tag, mods) in w.events do
     out := out ++ s!"{indent}{v}.__h{ev[i]!} = hb + {tag};\n"
+    if mods != 0 then
+      out := out ++ s!"{indent}{v}.__m{ev[i]!} = {mods};\n"
   if let some off := w.slotOffset then
     out := out ++ s!"{indent}nodes[base + {off}] = {v};\n"
   return out
@@ -107,7 +106,7 @@ private partial def walkVars (w : WalkNode) (acc : Array (Nat × String) := #[])
     | none => acc
   w.children.foldl (fun acc c => walkVars c acc) acc
 
-/-! ### Value codecs: encoders write ingress in `HostRepr.read` order, decoders read `HostRepr.write` order -/
+-- Encoders write ingress in `HostRepr.read` order; decoders read `HostRepr.write` order.
 
 private structure Codecs where
   encs : Array (Shape × String) := #[]
@@ -165,7 +164,7 @@ private partial def decExpr : Shape → CodecM String
     let parts ← fs.mapM fun (k, t) => do return s!"{jsKey k}: {← decExpr t}"
     return "{ " ++ ", ".intercalate parts.toList ++ " }"
 
-/-! ### Bindings: `applyJs` applies values to an element; `fresh` skips writes a template clone already has -/
+-- `fresh` skips writes a template clone already has.
 
 private def jsOpt : Option String → String
   | some s => jsString s
@@ -196,13 +195,23 @@ private def applyJs (sink : Sink) (v el : String) (absent fresh : Bool) : String
     if !absent then s!"{el}.setAttribute({jsString n}, {v});"
     else if fresh then s!"\{ const v = {v}; if (v !== undefined) {el}.setAttribute({jsString n}, v); }"
     else s!"\{ const v = {v}; if (v === undefined) {el}.removeAttribute({jsString n}); else {el}.setAttribute({jsString n}, v); }"
+  | .boolAttr n =>
+    let syncProp := match n with
+      | "checked" | "disabled" | "selected" | "hidden" | "open" | "multiple" | "required" => s!" {el}.{n} = !!v;"
+      | "readonly" => s!" {el}.readOnly = !!v;"
+      | _ => ""
+    if fresh then s!"\{ const v = {v}; if (v) \{ {el}.setAttribute({jsString n}, \"\");{syncProp} } }"
+    else s!"\{ const v = {v}; if (v) {el}.setAttribute({jsString n}, \"\"); else {el}.removeAttribute({jsString n});{syncProp} }"
   | .className =>
     if fresh then s!"\{ const v = {v}; if (v) {el}.className = v; }"
     else if absent then s!"{el}.className = {v} ?? \"\";" else s!"{el}.className = {v};"
   | .prop n =>
     let f := jsField el n
-    if fresh then (if absent then s!"\{ const v = {v}; if (v !== undefined) {f} = v; }" else s!"{f} = {v};")
-    else s!"\{ const v = {v}; if ({f} !== v) {f} = v; }"
+    let trackVal := if n == "value" then s!" if ({el}.tagName === \"SELECT\") {el}.__val = v;" else ""
+    if fresh then
+      if absent then s!"\{ const v = {v}; if (v !== undefined) \{ {f} = v;{trackVal} } }"
+      else s!"\{ const v = {v}; {f} = v;{trackVal} }"
+    else s!"\{ const v = {v};{trackVal} if ({f} !== v) {f} = v; }"
   | .style n =>
     if fresh then s!"\{ const v = {v}; if (v !== undefined && v !== \"\") {el}.style.setProperty({jsString n}, v); }"
     else s!"\{ const v = {v}; if (v === undefined || v === \"\") {el}.style.removeProperty({jsString n}); else {el}.style.setProperty({jsString n}, v); }"
@@ -224,7 +233,6 @@ private def emitPatch (b : JsBinding) : String :=
   let (reads, apply) := bindingJs b "el" "x" false
   s!"function (ctx, el) \{ const \{ u32, f64, nodes, readTaggedStr } = ctx; let ap = ctx.ap, fp = ctx.fp; {reads}ctx.ap = ap; ctx.fp = fp; {apply} }"
 
-/-- `MOUNT_BATCH[id]` for one template of a component -/
 private def emitMount (l : Linked) (ev : Array Nat) (idx : Nat) (t : CompiledTemplate) : String := Id.run do
   let id := l.tmplBase + idx
   let vars := walkVars t.root
@@ -259,12 +267,12 @@ private def emitMount (l : Linked) (ev : Array Nat) (idx : Nat) (t : CompiledTem
     s!"        {root} = {root}.nextSibling;\n" ++
     "      }\n" ++
     "      if (anchor !== null) anchor.parentNode.insertBefore(ins, anchor); else if (parent != null) parent.appendChild(ins);\n" ++
+    "      const pEl = anchor !== null ? anchor.parentNode : parent;\n" ++
+    "      if (pEl != null && pEl.__val !== undefined) pEl.value = pEl.__val;\n" ++
     "      rem -= chunkSize;\n" ++
     "    }\n" ++
     "    ctx.ap = ap; ctx.fp = fp;\n" ++
     "  }"
-
-/-! ### Linking events, host functions and JS modules -/
 
 private def relSpecifier (dir target : String) : String := Id.run do
   let a := (dir.splitOn "/").filter (· != "")
@@ -333,10 +341,13 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
   let mut tmpls : Array String := #[]
   let mut batch : Array String := #[]
   let mut svgIds : Array String := #[]
+  let mut styles : Array String := #[]
   let tmplHtml (t : CompiledTemplate) : String :=
     jsString (if t.svg then "<svg>" ++ t.html ++ "</svg>" else t.html)
   for l in linked do
     let js := l.desc.js
+    for s in js.css do
+      unless styles.contains s do styles := styles.push s
     let ev := js.events.map fun e => (host.events.findIdx? (·.fullName == e)).getD 0
     for b in js.bindings do
       let f := emitPatch b
@@ -361,13 +372,21 @@ def emitManifestJS (linked : Array Linked) (host : LinkedHost) (manifestDir : St
     s!"export const CALLS = new Map([\n{"\n".intercalate callRows.toList}\n]);\n\n" ++
     s!"export const TEMPLATES = [\n{",\n".intercalate tmpls.toList},\n];\n\n" ++
     s!"export const SVG_TEMPLATES = [{", ".intercalate svgIds.toList}];\n\n" ++
+    s!"export const STYLES = [{", ".intercalate (styles.map jsString).toList}];\n\n" ++
     s!"export const MOUNT_BATCH = [\n{",\n".intercalate batch.toList},\n];\n"
 
-def writeManifestFile (path : System.FilePath) (linked : Array Linked) (host : LinkedHost) : IO Unit := do
+def writeManifestFile (path : System.FilePath) (linked : Array Linked) (host : LinkedHost)
+    (appMod : String := "") : IO Unit := do
   let dir : System.FilePath := match path.parent with
     | some d => if d.toString == "" then "." else d
     | none => "."
   IO.FS.createDirAll dir
-  IO.FS.writeFile path (emitManifestJS linked host (← IO.FS.realPath dir).toString)
+  let js := emitManifestJS linked host (← IO.FS.realPath dir).toString
+  IO.FS.writeFile path js
+  unless appMod.isEmpty do
+    let cacheDir : System.FilePath := ".lake/build/shief_manifests"
+    IO.FS.createDirAll cacheDir
+    IO.FS.writeFile (cacheDir / s!"{appMod}.path") path.toString
+    IO.FS.writeFile (cacheDir / s!"{appMod}.js") js
 
 end Shief.Compiler

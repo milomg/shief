@@ -1,11 +1,3 @@
-/-
-  Examples.Nested — slots and nested lists.
-
-  A board of columns, each a `Card` (a component that takes content) listing its tasks with
-  a `<For>` over the column's `tasks` array, keyed by `id`. Handlers inside the inner list
-  read the column's slot and the task's fields. A `Panel` passes the app's content on to a
-  `Card`, and a log (an array signal) is shown by a `<For>` without a key inside a `<Show>`.
--/
 import Examples.Widgets.Card
 
 namespace Examples.Nested
@@ -13,69 +5,71 @@ namespace Examples.Nested
 open Shief.Runtime
 open Examples.Widgets
 
-shief_store Task where
+structure Task where
   id    : UInt32
   title : String
   done  : Bool
+  deriving BEq, Inhabited, Shief.Store
 
-shief_store Column where
+structure Column where
   id    : UInt32
   name  : String
   tasks : Array Task
+  deriving BEq, Inhabited, Shief.Store
 
-shief_store Entry where
+structure Entry where
   msg : String
+  deriving BEq, Inhabited, Shief.Store
 
-shief_app NestedApp manifest:="dist/nested-manifest.js" where
+namespace NestedApp
+
+shief_model where
   table  columns : Column
   signal nextId  : UInt32 := 1
   signal clicks  : UInt32 := 0
   signal log     : Array Entry := #[]
   memo   hasLog  : Bool := !log.isEmpty
 
-  action note (m : String) := do
-    log.modify (·.push { msg := m })
+def note (m : String) : ActionM Unit :=
+  log.modify (·.push { msg := m })
 
-  action addColumn := do
-    let id ← nextId.get
-    nextId.set (id + 1)
-    columns.push { id, name := s!"Column {id}", tasks := #[] }
-    clicks.modify (· + 1)
-    note s!"added column {id}"
+def addColumn : ActionM Unit := do
+  let id ← nextId.get
+  nextId.set (id + 1)
+  columns.push { id, name := s!"Column {id}", tasks := #[] }
+  clicks.modify (· + 1)
+  note s!"added column {id}"
 
-  action addTask (cs : SlotId) := do
-    let id ← nextId.get
-    nextId.set (id + 1)
-    columns.modify_tasks cs (·.push { id, title := s!"Task {id}", done := false })
-    note s!"added task {id}"
+def addTask (cs : SlotId) : ActionM Unit := do
+  let id ← nextId.get
+  nextId.set (id + 1)
+  columns.modify_tasks cs (·.push { id, title := s!"Task {id}", done := false })
+  note s!"added task {id}"
 
-  action toggleTask (cs : SlotId) (tid : UInt32) := do
-    columns.modify_tasks cs (·.map fun t => if t.id == tid then { t with done := !t.done } else t)
-    note s!"toggled task {tid}"
+def toggleTask (cs : SlotId) (tid : UInt32) : ActionM Unit := do
+  columns.modify_tasks cs (·.map fun t => if t.id == tid then { t with done := !t.done } else t)
+  note s!"toggled task {tid}"
 
-  -- Reads the task's title (a field of the inner row) and its slot in the inner list
-  action removeTask (cs : SlotId) (tid : UInt32) (title : String) (ts : SlotId) := do
-    columns.modify_tasks cs (·.filter (·.id != tid))
-    note s!"removed {title} (slot {ts.raw})"
+def removeTask (cs : SlotId) (tid : UInt32) (title : String) (ts : SlotId) : ActionM Unit := do
+  columns.modify_tasks cs (·.filter (·.id != tid))
+  note s!"removed {title} (slot {ts.raw})"
 
-  -- Reads a field of the outer row
-  action renameColumn (cs : SlotId) (cid : UInt32) := do
-    columns.set_name cs s!"Column {cid}!"
+def renameColumn (cs : SlotId) (cid : UInt32) : ActionM Unit :=
+  columns.set_name cs s!"Column {cid}!"
 
-  -- Moves a column's tasks in reverse order (keyed: instances move, none is remounted)
-  action reverseTasks (cs : SlotId) := do
-    columns.modify_tasks cs (·.reverse)
+def reverseTasks (cs : SlotId) : ActionM Unit :=
+  columns.modify_tasks cs (·.reverse)
 
-  action clearLog := do
-    log.set #[]
+def clearLog : ActionM Unit :=
+  log.set #[]
 
-  mount := do
+shief_app manifest:="dist/nested-manifest.js" where
+  on mount := do
     nextId.set 4
     let (a, t1, t2) : UInt32 × UInt32 × UInt32 := (1, 2, 3)
     columns.push { id := a, name := "Todo", tasks := #[
       { id := t1, title := "Write docs", done := false },
       { id := t2, title := "Ship", done := true }] }
-
   view {
     <main id="nested">
       <Panel heading="Board">
@@ -114,5 +108,7 @@ shief_app NestedApp manifest:="dist/nested-manifest.js" where
       </Show>
     </main>
   }
+
+end NestedApp
 
 end Examples.Nested

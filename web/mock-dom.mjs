@@ -1,9 +1,3 @@
-// mock-dom.mjs — a small mock DOM with operation counters, shared by test_all.mjs and bench.mjs
-
-// ============================================================================
-// 1. Faithful, O(1)-linked Mock DOM with exact operation telemetry
-// ============================================================================
-
 const VOID_TAGS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input",
   "link", "meta", "param", "source", "track", "wbr",
@@ -448,8 +442,12 @@ export function createMockDOM() {
         keyCode: event.keyCode ?? 0,
         bubbles: event.bubbles ?? (event.type !== "focus" && event.type !== "blur"),
         defaultPrevented: false,
+        cancelBubble: false,
         preventDefault() {
           this.defaultPrevented = true;
+        },
+        stopPropagation() {
+          this.cancelBubble = true;
         },
       };
       const path = [];

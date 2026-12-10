@@ -1,18 +1,4 @@
-/*
- * Shief Web Runtime — Pure-C11 libleanrt_web.c for wasm32-freestanding
- * Lean v4.36.0-rc2 compatible:
- *   - Single-threaded non-atomic RC + iterative intrusive worklist lean_dec_ref_cold
- *   - Tier 1: 8-class small-object slab allocator (8..128B, 4KB slabs)
- *   - Tier 2: segregated sub-power-of-2 bins (192B..64KB) + coalescing large allocator (>64KB)
- *   - Closures (lean_apply_1..16, lean_apply_n, lean_apply_m)
- *   - Array / SArray / ByteArray / FloatArray / String / ST.Ref / Thunk / 64-bit MPZ Nat
- *   - Shief UInt32Array, UInt64Array, shief_str_join3_space
- */
 #include <lean/lean.h>
-
-/* =========================================================================
- * 0. Host Panic Import & Freestanding libc primitives
- * ========================================================================= */
 
 __attribute__((import_module("env"), import_name("shief_panic")))
 extern void host_shief_panic(const char * ptr, uint32_t len);
@@ -93,10 +79,6 @@ LEAN_EXPORT void lean_inc_heartbeat(void) {}
 LEAN_EXPORT void lean_io_mark_end_initialization(void) {}
 LEAN_EXPORT void lean_io_result_show_error(b_lean_obj_arg r) { (void)r; panic_cstr("io error"); }
 
-/* =========================================================================
- * 1. Two-Tier Linear-Memory Allocator over __builtin_wasm_memory_grow
- * ========================================================================= */
-
 extern unsigned char __heap_base;
 
 static uintptr_t g_heap_brk = 0;
@@ -127,22 +109,21 @@ static void * heap_sbrk(size_t bytes) {
     return res;
 }
 
-/* Tier 1: 8-class small-object slab allocator (8, 16, 24, 32, 48, 64, 96, 128 B) */
 #define NUM_SMALL_CLASSES 8u
 static const uint16_t g_small_class_sz[NUM_SMALL_CLASSES] = {
     8, 16, 24, 32, 48, 64, 96, 128
 };
 static const uint8_t g_sz_to_small_class[129] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, /* 0..8 -> 8 */
-    1, 1, 1, 1, 1, 1, 1, 1,    /* 9..16 -> 16 */
-    2, 2, 2, 2, 2, 2, 2, 2,    /* 17..24 -> 24 */
-    3, 3, 3, 3, 3, 3, 3, 3,    /* 25..32 -> 32 */
-    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, /* 33..48 -> 48 */
-    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, /* 49..64 -> 64 */
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, /* 65..96 -> 96 */
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7  /* 97..128 -> 128 */
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7
 };
 
 static void * g_slab_free[NUM_SMALL_CLASSES];
@@ -152,7 +133,6 @@ static void * slab_refill(unsigned cls) {
     uint32_t slab_bytes = 4096u;
     uint8_t * page = (uint8_t*)heap_sbrk(slab_bytes);
     uint32_t count = slab_bytes / stride;
-    /* Link sequentially for cache-linear loop allocation */
     for (uint32_t i = 0; i + 1 < count; i++) {
         *(void**)(page + i * stride) = (void*)(page + (i + 1) * stride);
     }
@@ -161,10 +141,9 @@ static void * slab_refill(unsigned cls) {
     return (void*)page;
 }
 
-/* Tier 2: Segregated sub-power-of-2 bins (192B..64KB) + coalescing huge list (>64KB) */
 typedef struct {
     uint32_t size; /* total block size including 8B header */
-    uint32_t cls;  /* 0..17 for segregated bins, 0xFF for huge coalescing blocks */
+    uint32_t cls;  /* 0..17: segregated bin; 0xFF: huge block */
 } BigHdr;
 
 #define NUM_MED_BINS 18u
@@ -191,7 +170,6 @@ void * shief_walloc(size_t sz) {
     if (sz < 8u) sz = 8u;
     sz = (sz + 7u) & ~(size_t)7u;
 
-    /* Medium segregated bins (<= 64 KB) */
     if (sz <= 65536u) {
         unsigned b = med_bin_for(sz);
         void * p = g_med_free[b];
@@ -206,7 +184,6 @@ void * shief_walloc(size_t sz) {
         return (void*)(h + 1);
     }
 
-    /* Huge blocks (> 64 KB): first-fit with splitting on address-ordered free list */
     size_t total = sizeof(BigHdr) + sz;
     BigHdr ** prev = &g_huge_free;
     BigHdr * cur = g_huge_free;
@@ -215,7 +192,6 @@ void * shief_walloc(size_t sz) {
         if (cur->size >= total) {
             size_t rem = cur->size - total;
             if (rem >= 65536u + sizeof(BigHdr)) {
-                /* Split tail */
                 BigHdr * tail = (BigHdr*)((uint8_t*)cur + total);
                 tail->size = (uint32_t)rem;
                 tail->cls = 0xFFu;
@@ -246,7 +222,7 @@ void shief_wfree(void * ptr) {
         g_med_free[h->cls] = ptr;
         return;
     }
-    /* Insert into address-ordered huge free list and coalesce neighbors */
+    /* Address-ordered so neighbors can coalesce */
     BigHdr ** prev = &g_huge_free;
     BigHdr * cur = g_huge_free;
     BigHdr * prev_blk = NULL;
@@ -257,12 +233,10 @@ void shief_wfree(void * ptr) {
     }
     ((HugeNode*)(h + 1))->next = (HugeNode*)cur;
     *prev = h;
-    /* Coalesce with next */
     if (cur && (uint8_t*)h + h->size == (uint8_t*)cur) {
         h->size += cur->size;
         ((HugeNode*)(h + 1))->next = ((HugeNode*)(cur + 1))->next;
     }
-    /* Coalesce with prev */
     if (prev_blk && (uint8_t*)prev_blk + prev_blk->size == (uint8_t*)h) {
         prev_blk->size += h->size;
         ((HugeNode*)(prev_blk + 1))->next = ((HugeNode*)(h + 1))->next;
@@ -340,10 +314,6 @@ LEAN_EXPORT size_t lean_object_data_byte_size(lean_object * o) {
         default:              return lean_object_byte_size(o);
     }
 }
-
-/* =========================================================================
- * 2. Iterative Worklist Reference Counting & Persistence
- * ========================================================================= */
 
 #define DEC_CHILD(child, wl) do { \
     lean_object * _c = (child); \
@@ -439,12 +409,8 @@ LEAN_EXPORT void lean_mark_persistent(lean_object * o) {
         lean_mark_persistent(lean_to_thunk(o)->m_value);
         lean_mark_persistent(lean_to_thunk(o)->m_closure);
     }
-    /* Note: LeanRef intentionally keeps its m_value mutable/RC-managed so ST.Ref stays FBIP & leak-free */
+    /* LeanRef's m_value stays RC-managed so ST.Ref remains mutable and leak-free */
 }
-
-/* =========================================================================
- * 3. Closures (lean_apply_1..16, lean_apply_n, lean_apply_m)
- * ========================================================================= */
 
 typedef lean_object* (*lean_cfun1)(lean_object*);
 typedef lean_object* (*lean_cfun2)(lean_object*, lean_object*);
@@ -493,7 +459,6 @@ LEAN_EXPORT lean_object * lean_apply_n(lean_object * f, unsigned n, lean_object 
         unsigned fixed = c->m_num_fixed;
         unsigned need  = arity - fixed;
         if (n < need) {
-            /* Under-application: build larger closure */
             lean_object * r = lean_alloc_closure(c->m_fun, arity, fixed + n);
             lean_object ** dst = lean_closure_arg_cptr(r);
             if (lean_is_exclusive(f)) {
@@ -510,7 +475,6 @@ LEAN_EXPORT lean_object * lean_apply_n(lean_object * f, unsigned n, lean_object 
             for (unsigned i = 0; i < n; i++) dst[fixed + i] = args[i];
             return r;
         }
-        /* Exact or over-application: collect `arity` arguments */
         lean_object * stack_buf[32];
         lean_object ** full = (arity <= 32u) ? stack_buf : (lean_object**)shief_walloc(arity * sizeof(lean_object*));
         void * fn = c->m_fun;
@@ -610,10 +574,6 @@ LEAN_EXPORT lean_object* lean_apply_16(lean_object* f, lean_object* a1, lean_obj
     return lean_apply_n(f, 16, args);
 }
 
-/* =========================================================================
- * 4. Arrays & Scalar Arrays
- * ========================================================================= */
-
 LEAN_EXPORT lean_obj_res lean_copy_expand_array(lean_obj_arg a, bool expand) {
     size_t sz  = lean_array_size(a);
     size_t cap = lean_array_capacity(a);
@@ -712,7 +672,6 @@ LEAN_EXPORT lean_obj_res lean_array_set_panic(lean_obj_arg a, lean_obj_arg v) {
     return a;
 }
 
-/* Scalar arrays */
 LEAN_EXPORT lean_obj_res lean_copy_sarray(lean_obj_arg a, size_t cap) {
     unsigned esz = lean_sarray_elem_size(a);
     size_t sz = lean_sarray_size(a);
@@ -747,6 +706,70 @@ LEAN_EXPORT lean_obj_res lean_byte_array_push(lean_obj_arg a, uint8_t b) {
     lean_sarray_cptr(r)[sz] = b;
     lean_to_sarray(r)->m_size = sz + 1;
     return r;
+}
+
+LEAN_EXPORT lean_obj_res lean_byte_array_copy_slice(
+    b_lean_obj_arg src, b_lean_obj_arg srcOff, lean_obj_arg dest,
+    b_lean_obj_arg destOff, b_lean_obj_arg len, uint8_t exact) {
+    size_t s_sz = lean_sarray_size(src);
+    size_t s_off = lean_is_scalar(srcOff) ? lean_unbox(srcOff) : s_sz;
+    size_t d_sz = lean_sarray_size(dest);
+    size_t d_off = lean_is_scalar(destOff) ? lean_unbox(destOff) : d_sz;
+    size_t n = lean_is_scalar(len) ? lean_unbox(len) : s_sz;
+    if (s_off >= s_sz || n == 0) return dest;
+    if (s_off + n > s_sz) n = s_sz - s_off;
+    if (d_off > d_sz) d_off = d_sz;
+    size_t new_sz = (d_off + n > d_sz) ? (d_off + n) : d_sz;
+    size_t cap = lean_sarray_capacity(dest);
+    lean_object * r;
+    if (lean_is_exclusive(dest) && new_sz <= cap) {
+        r = dest;
+    } else {
+        size_t new_cap = exact ? new_sz : (cap == 0 ? 16u : cap);
+        while (new_cap < new_sz) new_cap *= 2u;
+        r = lean_copy_sarray(dest, new_cap);
+    }
+    memcpy(lean_sarray_cptr(r) + d_off, lean_sarray_cptr(src) + s_off, n);
+    lean_to_sarray(r)->m_size = new_sz;
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res lean_string_to_utf8(lean_obj_arg s) {
+    size_t sz = lean_string_size(s) - 1u;
+    lean_object * r = lean_alloc_sarray(1, sz, sz);
+    if (sz > 0) memcpy(lean_sarray_cptr(r), lean_string_cstr(s), sz);
+    lean_dec_ref(s);
+    return r;
+}
+
+LEAN_EXPORT uint8_t lean_string_validate_utf8(b_lean_obj_arg a) {
+    const uint8_t * p = lean_sarray_cptr(a);
+    size_t sz = lean_sarray_size(a);
+    size_t i = 0;
+    while (i < sz) {
+        uint8_t c = p[i];
+        if (c < 0x80) { i++; }
+        else if ((c & 0xE0) == 0xC0) {
+            if (i + 1 >= sz || (p[i+1] & 0xC0) != 0x80 || c < 0xC2) return 0;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 >= sz || (p[i+1] & 0xC0) != 0x80 || (p[i+2] & 0xC0) != 0x80) return 0;
+            if ((c == 0xE0 && p[i+1] < 0xA0) || (c == 0xED && p[i+1] >= 0xA0)) return 0;
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (i + 3 >= sz || (p[i+1] & 0xC0) != 0x80 || (p[i+2] & 0xC0) != 0x80 || (p[i+3] & 0xC0) != 0x80) return 0;
+            if ((c == 0xF0 && p[i+1] < 0x90) || (c == 0xF4 && p[i+1] >= 0x90) || c > 0xF4) return 0;
+            i += 4;
+        } else return 0;
+    }
+    return 1;
+}
+
+LEAN_EXPORT lean_obj_res lean_string_from_utf8_unchecked(lean_obj_arg a) {
+    size_t sz = lean_sarray_size(a);
+    lean_object * s = lean_mk_string_from_bytes((const char *)lean_sarray_cptr(a), sz);
+    lean_dec_ref(a);
+    return s;
 }
 
 LEAN_EXPORT lean_obj_res lean_byte_array_mk(lean_obj_arg a) {
@@ -828,10 +851,6 @@ LEAN_EXPORT lean_obj_res lean_float_array_data(lean_obj_arg a) {
     return r;
 }
 
-/* =========================================================================
- * 5. Shief Unboxed Packed UInt32Array & UInt64Array Primitives
- * ========================================================================= */
-
 static inline uint32_t * u32arr_ptr(b_lean_obj_arg a) {
     return (uint32_t*)lean_sarray_cptr(a);
 }
@@ -901,7 +920,6 @@ LEAN_EXPORT lean_obj_res shief_u32arr_clear(lean_obj_arg a) {
     return lean_alloc_sarray(sizeof(uint32_t), 0, cap);
 }
 
-/* UInt64Array */
 LEAN_EXPORT lean_obj_res shief_u64arr_mk_empty(uint32_t cap) {
     return lean_alloc_sarray(sizeof(uint64_t), 0, (size_t)cap);
 }
@@ -944,10 +962,6 @@ LEAN_EXPORT lean_obj_res shief_u64arr_clear(lean_obj_arg a) {
     lean_dec_ref(a);
     return lean_alloc_sarray(sizeof(uint64_t), 0, cap);
 }
-
-/* =========================================================================
- * 6. Strings & Single-Allocation shief_str_join3_space
- * ========================================================================= */
 
 LEAN_EXPORT size_t lean_utf8_n_strlen(char const * str, size_t n) {
     size_t len = 0;
@@ -1028,7 +1042,7 @@ LEAN_EXPORT lean_obj_res lean_string_append(lean_obj_arg s1, b_lean_obj_arg s2) 
             o1->m_length += lean_string_len(s2);
             return s1;
         }
-        /* Geometric growth so repeated `oldLabel ++ " !!!"` amortizes to O(1) */
+        /* Geometric growth so repeated appends amortize to O(1) */
         size_t new_cap = o1->m_capacity * 2u;
         if (new_cap < new_sz) new_cap = new_sz;
         lean_object * r = lean_alloc_string(new_sz, new_cap, o1->m_length + lean_string_len(s2));
@@ -1046,7 +1060,6 @@ LEAN_EXPORT lean_obj_res lean_string_append(lean_obj_arg s1, b_lean_obj_arg s2) 
     return r;
 }
 
-/* Single-allocation `a ++ " " ++ b ++ " " ++ c` (zero intermediate strings, borrowed args) */
 LEAN_EXPORT lean_obj_res shief_str_join3_space(b_lean_obj_arg a, b_lean_obj_arg b, b_lean_obj_arg c) {
     size_t la = lean_string_size(a) - 1u;
     size_t lb = lean_string_size(b) - 1u;
@@ -1152,6 +1165,10 @@ LEAN_EXPORT lean_obj_res lean_string_utf8_extract(b_lean_obj_arg s, b_lean_obj_a
     return lean_mk_string_from_bytes(lean_string_cstr(s) + bi, ei - bi);
 }
 
+LEAN_EXPORT lean_obj_res lean_string_utf8_extract_fast(b_lean_obj_arg s, b_lean_obj_arg b, b_lean_obj_arg e) {
+    return lean_string_utf8_extract(s, b, e);
+}
+
 LEAN_EXPORT lean_obj_res lean_string_utf8_set(lean_obj_arg s, b_lean_obj_arg i, uint32_t c) {
     if (!lean_is_scalar(i)) return s;
     size_t idx = lean_unbox(i);
@@ -1205,10 +1222,6 @@ LEAN_EXPORT lean_obj_res lean_string_of_usize(size_t n) {
     size_t len = 16u - pos;
     return lean_mk_string_unchecked(buf + pos, len, len);
 }
-
-/* =========================================================================
- * 7. ST.Ref, Thunks, External, Once Cells
- * ========================================================================= */
 
 LEAN_EXPORT lean_obj_res lean_st_mk_ref(lean_obj_arg a) {
     lean_ref_object * o = (lean_ref_object*)lean_alloc_small_object(sizeof(lean_ref_object));
@@ -1298,10 +1311,6 @@ LEAN_EXPORT double lean_float_once_cold(double* loc, lean_once_cell_t* tok, doub
     if (tok->state == 0) { *loc = init(); tok->state = 1; }
     return *loc;
 }
-
-/* =========================================================================
- * 8. 64-Bit MPZ Fallback for Nat/Int > 2^31-1 on wasm32 (Zero GMP!)
- * ========================================================================= */
 
 typedef struct {
     lean_object m_header;
@@ -1431,7 +1440,6 @@ LEAN_EXPORT int32_t   lean_int32_of_big_int(b_lean_obj_arg a) { return (int32_t)
 LEAN_EXPORT int64_t   lean_int64_of_big_int(b_lean_obj_arg a) { return int_to_i64(a); }
 LEAN_EXPORT ptrdiff_t lean_isize_of_big_int(b_lean_obj_arg a) { return (ptrdiff_t)int_to_i64(a); }
 
-/* Float bitcasts / predicates */
 LEAN_EXPORT uint8_t  lean_float_isnan(double a) { return a != a; }
 LEAN_EXPORT uint8_t  lean_float_isinf(double a) { return a == __builtin_inf() || a == -__builtin_inf(); }
 LEAN_EXPORT uint8_t  lean_float_isfinite(double a) { return !lean_float_isnan(a) && !lean_float_isinf(a); }
@@ -1443,11 +1451,10 @@ LEAN_EXPORT uint8_t  lean_float32_isfinite(float a) { return !lean_float32_isnan
 LEAN_EXPORT float    lean_float32_of_bits(uint32_t u) { float d; __builtin_memcpy(&d, &u, 4); return d; }
 LEAN_EXPORT uint32_t lean_float32_to_bits(float d) { uint32_t u; __builtin_memcpy(&u, &d, 4); return u; }
 
-/* The few Init definitions (not externs) that generated code references. Init's own
-   object code is not linked, so they are provided here. */
+/* Init's object code isn't linked, so the Init definitions generated code references live here */
 LEAN_EXPORT lean_object * l_FloatArray_empty = NULL;
+__attribute__((weak)) LEAN_EXPORT lean_object * l_ByteArray_empty = NULL;
 
-/* `Float.ofScientific m sign e` = m * 10^(sign ? -e : e) (used by decimal literals) */
 LEAN_EXPORT double l_Float_ofScientific(lean_object * m, uint8_t sign, lean_object * e) {
     double v = lean_is_scalar(m) ? (double)lean_unbox(m) : (double)nat_to_u64(m);
     uint64_t k = lean_is_scalar(e) ? (uint64_t)lean_unbox(e) : nat_to_u64(e);
@@ -1464,13 +1471,12 @@ LEAN_EXPORT lean_object * initialize_Init(uint8_t builtin) {
         l_FloatArray_empty = lean_alloc_sarray(sizeof(double), 0, 0);
         lean_mark_persistent(l_FloatArray_empty);
     }
+    if (l_ByteArray_empty == NULL) {
+        l_ByteArray_empty = lean_alloc_sarray(1, 0, 0);
+        lean_mark_persistent(l_ByteArray_empty);
+    }
     return lean_io_result_mk_ok(lean_box(0));
 }
-
-/* =========================================================================
- * Float math (wasm has native f64 sqrt/floor/ceil/trunc/nearest/abs) and
- * compact number formatting (at most 3 decimals, trailing zeros dropped).
- * ========================================================================= */
 
 double sqrt(double x)  { return __builtin_sqrt(x); }
 double floor(double x) { return __builtin_floor(x); }
@@ -1508,7 +1514,6 @@ LEAN_EXPORT lean_obj_res lean_float_to_string(double v) {
     return lean_mk_string_unchecked(buf, n, n);
 }
 
-/* `s ++ toString v`, in place when `s` is exclusive. */
 LEAN_EXPORT lean_obj_res shief_str_append_num(lean_obj_arg s, double v) {
     char buf[48];
     size_t n = fmt_num(buf, v);
@@ -1518,8 +1523,6 @@ LEAN_EXPORT lean_obj_res shief_str_append_num(lean_obj_arg s, double v) {
     return r;
 }
 
-/* Nat → Float (`Float.ofNat`, used by `0`/`1` Float literals) and `Float.scaleB`
-   (used by `Float.ofScientific` for decimal literals). */
 LEAN_EXPORT double lean_float_of_nat(b_lean_obj_arg a) {
     return lean_is_scalar(a) ? (double)lean_unbox(a) : (double)nat_to_u64(a);
 }

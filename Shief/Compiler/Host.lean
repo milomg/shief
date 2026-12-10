@@ -1,14 +1,3 @@
-/-
-  Shief.Compiler.Host — declaring JS functions and DOM events from Lean.
-    host_fn focus (el : NodeRef) : Unit                       -- buffered call
-    host_fn fetch (req : Request) (done : Callback Response) : Handle   -- resource
-    host_fn measure (el : NodeRef) : Rect                     -- synchronous query
-    shief_event wheel : Wheel := wheel on "wheel" with passive := false, coalesce := sumWheel
-  JS lives next to the Lean file (`Foo/Bar.lean` binds `Foo/Bar.js`): host fn `f` is export
-  `f(rt, …args)`; event decoder `d(rt, event, element)` returns the payload or `rt.SKIP`.
-  Result `Unit`: queued until flush. `Handle`: as `Unit`, JS may return a cleanup run by
-  `cancel` or unmount. Anything else: a query, flushed and answered immediately.
--/
 import Lean
 import Shief.Runtime.Host
 import Shief.Compiler.Store
@@ -19,11 +8,11 @@ open Lean Elab Command Term Meta
 
 inductive Shape where
   | u32 | i32 | u64 | f64 | bool | str | unit
-  /-- An element handle: an `Element` in JS. Lean → JS only. -/
+  /-- Lean → JS only. -/
   | node
   | opt (s : Shape)
   | arr (s : Shape)
-  /-- A `Callback`: a function in JS. Lean → JS only. -/
+  /-- Lean → JS only. -/
   | cb (s : Shape)
   | struct (fields : Array (String × Shape))
   deriving Inhabited, BEq, Repr

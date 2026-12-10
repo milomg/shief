@@ -5,7 +5,6 @@ defaultTargets = ["Shief", "Bench", "Examples"]
 [[lean_lib]]
 name = "Shief"
 
-# Build driver and dev server (not part of the framework)
 [[lean_lib]]
 name = "ShiefTools"
 
@@ -25,7 +24,7 @@ root = "ShiefTools.Main"
 name = "shief-dev"
 root = "ShiefTools.Dev"
 
-# Scratch module written by the playground (`lake exe shief-dev`); not a default target
+# Scratch module written by the playground; not a default target
 [[lean_lib]]
 name = "Playground"
 globs = ["Playground.+"]
