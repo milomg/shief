@@ -4,3 +4,6 @@ __pycache__/
 .DS_Store
 dist/
 Playground/
+node_modules/
+
+web/vs-solid/*/*.js

@@ -1,4 +1,4 @@
-const apps = (globalThis.__shiefApps ??= new Set()); // filled in by mountShief
+const apps = (globalThis.__shiefApps ??= new Set()); // filled in by mount (shief-host.js)
 const pathOf = (url) => new URL(url, location.href).pathname;
 
 let bootId = null;
@@ -40,24 +40,8 @@ const handlers = {
     hideError();
     const [ms, ...changed] = data.split(" ").filter(Boolean);
     const changedPaths = new Set(changed.map((p) => pathOf("/" + p)));
-    const stale = [...apps].filter((app) =>
-      changedPaths.has(pathOf(app.wasmUrl)) ||
-      (app.manifestUrl !== null && changedPaths.has(pathOf(app.manifestUrl))));
-    if (stale.length === 0) {
-      console.info(`[shief] rebuilt in ${ms} ms, nothing on this page changed`);
-      return;
-    }
-    if (stale.some((app) => app.remount === null)) {
-      location.reload();
-      return;
-    }
-    try {
-      for (const app of stale) await app.remount();
-      console.info(`[shief] rebuilt in ${ms} ms, remounted ${stale.length} app(s)`);
-    } catch (err) {
-      console.error("[shief] remount failed, reloading", err);
-      location.reload();
-    }
+    if ([...apps].some((app) => changedPaths.has(pathOf(app.wasmUrl)))) location.reload();
+    else console.info(`[shief] rebuilt in ${ms} ms, nothing on this page changed`);
   },
 
   reload: () => location.reload(),

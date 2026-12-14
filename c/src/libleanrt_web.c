@@ -486,19 +486,22 @@ LEAN_EXPORT lean_object * lean_apply_n(lean_object * f, unsigned n, lean_object 
             for (unsigned i = 0; i < n; i++) dst[fixed + i] = args[i];
             return r;
         }
-        lean_object * stack_buf[32];
-        lean_object ** full = (arity <= 32u) ? stack_buf : (lean_object**)shief_walloc(arity * sizeof(lean_object*));
+        lean_object * stack_buf[16];
+        lean_object ** full = (arity <= 16u) ? stack_buf : (lean_object**)shief_walloc(arity * sizeof(lean_object*));
         void * fn = c->m_fun;
-        if (lean_is_exclusive(f)) {
+        int rc = f->m_rc;
+        if (rc == 1) {
             for (unsigned i = 0; i < fixed; i++) full[i] = c->m_objs[i];
             lean_free_object(f);
         } else {
+            // A closure held elsewhere, as nearly every one called is: its values are shared with the call and
+            // it stays, the counts changed here and not through a call each (0 is a persistent object)
             for (unsigned i = 0; i < fixed; i++) {
                 lean_object * v = c->m_objs[i];
-                lean_inc(v);
+                if (!lean_is_scalar(v) && v->m_rc != 0) v->m_rc++;
                 full[i] = v;
             }
-            lean_dec_ref(f);
+            if (rc != 0) f->m_rc = rc - 1;
         }
         for (unsigned i = 0; i < need; i++) full[fixed + i] = args[i];
         lean_object * res = dispatch_exact(fn, arity, full);
@@ -689,7 +692,7 @@ LEAN_EXPORT lean_obj_res lean_copy_sarray(lean_obj_arg a, size_t cap) {
     if (cap < sz) cap = sz;
     lean_object * r = lean_alloc_sarray(esz, sz, cap);
     if (sz > 0) {
-        __builtin_memcpy(lean_sarray_cptr(r), lean_sarray_cptr(a), sz * esz);
+        shief_copy(lean_sarray_cptr(r), lean_sarray_cptr(a), sz * esz);
     }
     lean_dec_ref(a);
     return r;
@@ -866,23 +869,8 @@ static inline uint32_t * u32arr_ptr(b_lean_obj_arg a) {
     return (uint32_t*)lean_sarray_cptr(a);
 }
 
-static inline uint64_t * u64arr_ptr(b_lean_obj_arg a) {
-    return (uint64_t*)lean_sarray_cptr(a);
-}
-
 LEAN_EXPORT lean_obj_res shief_u32arr_mk_empty(uint32_t cap) {
     return lean_alloc_sarray(sizeof(uint32_t), 0, (size_t)cap);
-}
-
-LEAN_EXPORT lean_obj_res shief_u32arr_mk_replicate(uint32_t n, uint32_t v) {
-    lean_object * r = lean_alloc_sarray(sizeof(uint32_t), (size_t)n, (size_t)n);
-    uint32_t * p = u32arr_ptr(r);
-    for (uint32_t i = 0; i < n; i++) p[i] = v;
-    return r;
-}
-
-LEAN_EXPORT lean_obj_res shief_u32arr_fill(uint32_t n, uint32_t v) {
-    return shief_u32arr_mk_replicate(n, v);
 }
 
 LEAN_EXPORT uint32_t shief_u32arr_size(b_lean_obj_arg a) {
@@ -914,65 +902,19 @@ LEAN_EXPORT lean_obj_res shief_u32arr_push(lean_obj_arg a, uint32_t v) {
     return r;
 }
 
-LEAN_EXPORT lean_obj_res shief_u32arr_pop(lean_obj_arg a) {
-    lean_object * r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
-    size_t sz = lean_sarray_size(r);
-    if (sz > 0) lean_to_sarray(r)->m_size = sz - 1;
-    return r;
+/* `a` without a[lo, hi): drops those elements and shifts the rest down. */
+LEAN_EXPORT lean_obj_res shief_array_erase_range(lean_obj_arg a, uint32_t lo, uint32_t hi) {
+    size_t sz = lean_array_size(a);
+    if (hi > sz) hi = (uint32_t)sz;
+    if (lo >= hi) return a;
+    if (!lean_is_exclusive(a)) a = lean_copy_expand_array(a, false);
+    lean_object ** p = lean_array_cptr(a);
+    for (uint32_t i = lo; i < hi; i++) lean_dec(p[i]);
+    __builtin_memmove(p + lo, p + hi, (sz - hi) * sizeof(lean_object *));
+    lean_to_array(a)->m_size = sz - (hi - lo);
+    return a;
 }
 
-LEAN_EXPORT lean_obj_res shief_u32arr_clear(lean_obj_arg a) {
-    if (LEAN_LIKELY(lean_is_exclusive(a))) {
-        lean_to_sarray(a)->m_size = 0;
-        return a;
-    }
-    size_t cap = lean_sarray_capacity(a);
-    lean_dec_ref(a);
-    return lean_alloc_sarray(sizeof(uint32_t), 0, cap);
-}
-
-LEAN_EXPORT lean_obj_res shief_u64arr_mk_empty(uint32_t cap) {
-    return lean_alloc_sarray(sizeof(uint64_t), 0, (size_t)cap);
-}
-
-LEAN_EXPORT uint32_t shief_u64arr_size(b_lean_obj_arg a) {
-    return (uint32_t)lean_sarray_size(a);
-}
-
-LEAN_EXPORT uint64_t shief_u64arr_uget(b_lean_obj_arg a, uint32_t i) {
-    return u64arr_ptr(a)[i];
-}
-
-LEAN_EXPORT lean_obj_res shief_u64arr_uset(lean_obj_arg a, uint32_t i, uint64_t v) {
-    lean_object * r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
-    u64arr_ptr(r)[i] = v;
-    return r;
-}
-
-LEAN_EXPORT lean_obj_res shief_u64arr_push(lean_obj_arg a, uint64_t v) {
-    size_t sz  = lean_sarray_size(a);
-    size_t cap = lean_sarray_capacity(a);
-    lean_object * r;
-    if (LEAN_LIKELY(lean_is_exclusive(a) && sz < cap)) {
-        r = a;
-    } else {
-        size_t new_cap = (sz >= cap) ? (cap == 0 ? 8u : cap * 2u) : cap;
-        r = lean_copy_sarray(a, new_cap);
-    }
-    u64arr_ptr(r)[sz] = v;
-    lean_to_sarray(r)->m_size = sz + 1;
-    return r;
-}
-
-LEAN_EXPORT lean_obj_res shief_u64arr_clear(lean_obj_arg a) {
-    if (LEAN_LIKELY(lean_is_exclusive(a))) {
-        lean_to_sarray(a)->m_size = 0;
-        return a;
-    }
-    size_t cap = lean_sarray_capacity(a);
-    lean_dec_ref(a);
-    return lean_alloc_sarray(sizeof(uint64_t), 0, cap);
-}
 
 LEAN_EXPORT size_t lean_utf8_n_strlen(char const * str, size_t n) {
     size_t len = 0;
@@ -993,7 +935,7 @@ LEAN_EXPORT size_t lean_utf8_strlen(char const * str) {
 LEAN_EXPORT lean_obj_res lean_mk_string_unchecked(char const * s, size_t sz, size_t len) {
     lean_object * r = lean_alloc_string(sz + 1u, sz + 1u, len);
     char * dst = lean_to_string(r)->m_data;
-    if (sz > 0) __builtin_memcpy(dst, s, sz);
+    if (sz > 0) shief_copy(dst, s, sz);
     dst[sz] = '\0';
     return r;
 }
@@ -1021,7 +963,7 @@ LEAN_EXPORT lean_obj_res lean_copy_string(lean_obj_arg s, size_t cap) {
     size_t len = lean_string_len(s);
     if (cap < sz) cap = sz;
     lean_object * r = lean_alloc_string(sz, cap, len);
-    __builtin_memcpy(lean_to_string(r)->m_data, lean_string_cstr(s), sz);
+    shief_copy(lean_to_string(r)->m_data, lean_string_cstr(s), sz);
     lean_dec_ref(s);
     return r;
 }
@@ -1048,7 +990,7 @@ LEAN_EXPORT lean_obj_res lean_string_append(lean_obj_arg s1, b_lean_obj_arg s2) 
     if (LEAN_LIKELY(lean_is_exclusive(s1))) {
         lean_string_object * o1 = lean_to_string(s1);
         if (new_sz <= o1->m_capacity) {
-            __builtin_memcpy(o1->m_data + sz1 - 1u, lean_string_cstr(s2), sz2);
+            shief_copy(o1->m_data + sz1 - 1u, lean_string_cstr(s2), sz2);
             o1->m_size = new_sz;
             o1->m_length += lean_string_len(s2);
             return s1;
@@ -1058,33 +1000,16 @@ LEAN_EXPORT lean_obj_res lean_string_append(lean_obj_arg s1, b_lean_obj_arg s2) 
         if (new_cap < new_sz) new_cap = new_sz;
         lean_object * r = lean_alloc_string(new_sz, new_cap, o1->m_length + lean_string_len(s2));
         char * dst = lean_to_string(r)->m_data;
-        __builtin_memcpy(dst, o1->m_data, sz1 - 1u);
-        __builtin_memcpy(dst + sz1 - 1u, lean_string_cstr(s2), sz2);
+        shief_copy(dst, o1->m_data, sz1 - 1u);
+        shief_copy(dst + sz1 - 1u, lean_string_cstr(s2), sz2);
         lean_free_object(s1);
         return r;
     }
     lean_object * r = lean_alloc_string(new_sz, new_sz, lean_string_len(s1) + lean_string_len(s2));
     char * dst = lean_to_string(r)->m_data;
-    __builtin_memcpy(dst, lean_string_cstr(s1), sz1 - 1u);
-    __builtin_memcpy(dst + sz1 - 1u, lean_string_cstr(s2), sz2);
+    shief_copy(dst, lean_string_cstr(s1), sz1 - 1u);
+    shief_copy(dst + sz1 - 1u, lean_string_cstr(s2), sz2);
     lean_dec_ref(s1);
-    return r;
-}
-
-LEAN_EXPORT lean_obj_res shief_str_join3_space(b_lean_obj_arg a, b_lean_obj_arg b, b_lean_obj_arg c) {
-    size_t la = lean_string_size(a) - 1u;
-    size_t lb = lean_string_size(b) - 1u;
-    size_t lc = lean_string_size(c) - 1u;
-    size_t total = la + 1u + lb + 1u + lc + 1u; /* includes NUL */
-    size_t ulen = lean_string_len(a) + 1u + lean_string_len(b) + 1u + lean_string_len(c);
-    lean_object * r = lean_alloc_string(total, total, ulen);
-    char * dst = lean_to_string(r)->m_data;
-    __builtin_memcpy(dst, lean_string_cstr(a), la);
-    dst[la] = ' ';
-    __builtin_memcpy(dst + la + 1u, lean_string_cstr(b), lb);
-    dst[la + 1u + lb] = ' ';
-    __builtin_memcpy(dst + la + 1u + lb + 1u, lean_string_cstr(c), lc);
-    dst[total - 1u] = '\0';
     return r;
 }
 
@@ -1500,8 +1425,18 @@ static size_t fmt_num(char * buf, double v) {
     size_t n = 0;
     if (v != v) { buf[0] = 'N'; buf[1] = 'a'; buf[2] = 'N'; return 3; }
     if (v < 0) { buf[n++] = '-'; v = -v; }
-    if (v > 9.0e15) { /* out of fixed-point range */
+    if (v > 1.7976931348623157e308) {
         const char * s = "Infinity"; while (*s) buf[n++] = *s++; return n;
+    }
+    if (v > 9.0e15) { /* out of fixed-point range: a mantissa below 10 and an exponent */
+        uint32_t e = 0;
+        while (v >= 10.0) { v /= 10.0; e++; }
+        n += fmt_num(buf + n, v);
+        buf[n++] = 'e';
+        if (e >= 100) buf[n++] = (char)('0' + e / 100u);
+        buf[n++] = (char)('0' + (e / 10u) % 10u);
+        buf[n++] = (char)('0' + e % 10u);
+        return n;
     }
     uint64_t scaled = (uint64_t)(v * 1000.0 + 0.5);
     uint64_t ip = scaled / 1000u;
@@ -1523,15 +1458,6 @@ LEAN_EXPORT lean_obj_res lean_float_to_string(double v) {
     char buf[48];
     size_t n = fmt_num(buf, v);
     return lean_mk_string_unchecked(buf, n, n);
-}
-
-LEAN_EXPORT lean_obj_res shief_str_append_num(lean_obj_arg s, double v) {
-    char buf[48];
-    size_t n = fmt_num(buf, v);
-    lean_object * t = lean_mk_string_unchecked(buf, n, n);
-    lean_object * r = lean_string_append(s, t);
-    lean_dec(t);
-    return r;
 }
 
 LEAN_EXPORT double lean_float_of_nat(b_lean_obj_arg a) {

@@ -13,9 +13,8 @@
 <body>
   <div id="main"></div>
   <script type="module">
-    import { mountShief } from "./shief-host.js";
-    window.__shiefPlayground = await mountShief("../dist/shief_playground.wasm", document.getElementById("main"),
-      "../dist/Examples.Playground-manifest.js", { onPanic: (msg) => console.error("Shief panic:", msg) });
+    import { mount } from "./shief-host.js";
+    window.__shiefPlayground = await mount("../dist/shief_playground.wasm", document.getElementById("main"));
   </script>
 </body>
 </html>

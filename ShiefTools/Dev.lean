@@ -1,4 +1,5 @@
 import Std.Http
+import Shief.Json
 import ShiefTools.Build
 
 open Std Async Http Server
@@ -45,7 +46,7 @@ def distHashes : IO (Array (String × UInt64)) := do
   let mut out := #[]
   for e in ← dist.readDir do
     let name := e.fileName
-    if name.endsWith ".wasm" || name.endsWith "-manifest.js" then
+    if name.endsWith ".wasm" then
       out := out.push (s!"dist/{name}", hash (← IO.FS.readBinFile e.path))
   return out
 
@@ -181,24 +182,10 @@ def indexPage : IO String := do
   return s!"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>shief-dev</title></head>\
     <body style=\"font:15px system-ui;margin:2rem\"><h1>shief-dev</h1><ul>{String.join items}</ul></body></html>"
 
-def jsonString (s : String) : String := Id.run do
-  let mut out := "\""
-  for c in s.toList do
-    out := match c with
-      | '"' => out ++ "\\\""
-      | '\\' => out ++ "\\\\"
-      | '\n' => out ++ "\\n"
-      | '\r' => out ++ "\\r"
-      | '\t' => out ++ "\\t"
-      | c => if c.toNat < 0x20 then out ++ "\\u00" ++ String.ofList [Nat.digitChar (c.toNat / 16), Nat.digitChar (c.toNat % 16)]
-        else out.push c
-  return out.push '"'
-
 def pollReply (bootId : String) (seq : Nat) (msgs : Array Message) : ContextAsync (Response Body.Any) :=
-  let events := msgs.toList.map fun m =>
-    s!"\{\"event\":{jsonString m.event},\"data\":{jsonString m.data}}"
-  let body := s!"\{\"boot\":{jsonString bootId},\"seq\":{seq},\"events\":[{",".intercalate events}]}"
-  respond .ok "application/json" body.toUTF8
+  let events := msgs.map fun m => Shief.Json.obj #[("event", .str m.event), ("data", .str m.data)]
+  let body := Shief.Json.obj #[("boot", .str bootId), ("seq", .num seq.toFloat), ("events", .arr events)]
+  respond .ok "application/json" body.render.toUTF8
 
 -- Long-poll rather than SSE: a Std.Http handler can't observe a client disconnect.
 def poll (st : IO.Ref State) (bootId : String) (query : List (String × String))
@@ -291,7 +278,7 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"Error: {msg}"
       IO.eprintln "Usage: lake exe shief-dev [--port <n>] [--app <Mod>]..."
       return 1
-  let targets := Shief.Build.selectTargets apps none
+  let targets ← Shief.Build.selectTargets apps none
   let st ← IO.mkRef ({} : State)
   let bootId := toString (← IO.monoNanosNow)
 

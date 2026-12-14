@@ -1,62 +1,13 @@
-import Shief.Compiler
+import Shief.Html
+import Shief.Std
+
+/-! Routes with `<Match>`, components, host calls, event modifiers and app CSS. The app's
+model holds what the whole app is about (the route, who is signed in); the item page is a component that
+keeps what only it needs (its request and what came back), reads the session from a context, and says
+with `on!` what its coming, changing and going set off. -/
 
 namespace Examples.FullApp
-
-open Shief Shief.Runtime
-
-namespace Session
-
-shief_shared where
-  signal user     : String := "Ada"
-  signal token    : String := "tok-init"
-  memo   greeting : String := "Hi, " ++ user
-
-def signIn (u t : String) : BaseIO Unit := do
-  user.set u
-  token.set t
-
-end Session
-
-def rowColor : Shief.Context String := ⟨"gray"⟩
-
-namespace ColorBadge
-
-shief_model where
-  context rowColor
-
-shief_view where
-  style ".badge { font-weight: bold; }"
-  view {
-    <span class="badge" data-color={rowColor}>{rowColor}</span>
-  }
-
-end ColorBadge
-
--- Intermediate wrapper that never mentions `rowColor` — context threads transparently.
-namespace ColorCard
-
-shief_model where
-  prop title : String
-
-shief_view {
-  <article class="card">
-    <strong class="card-title">{title}</strong>
-    <ColorBadge />
-  </article>
-}
-
-end ColorCard
-
-namespace UserBanner
-
-shief_model where
-  use Session (user, greeting)
-
-shief_view {
-  <div id="user-banner" data-user={user}>{greeting}</div>
-}
-
-end UserBanner
+open Shief
 
 inductive Route where
   | home
@@ -66,190 +17,177 @@ inductive Route where
 
 def parseRoute (loc : Location) : Route :=
   match loc.segments.toList with
-  | ["items", idStr] =>
-    let id := (idStr.toNat?.getD 0).toUInt32
-    let title := (loc.queryParam? "t").getD "Untitled"
-    .item id title
+  | ["items", idStr] => .item (idStr.toNat?.getD 0).toUInt32 ((loc.queryParam? "t").getD "Untitled")
   | ["settings"] => .settings
   | _ => .home
 
-namespace ItemDetail
-
-shief_model where
-  prop     itemId   : UInt32
-  prop     title    : String
-  signal   status   : String := "loading"
-  signal   reqId    : String := ""
-  signal   body     : String := ""
-  event    back
-  callback onLoaded : Response
-
-def loaded (r : Response) : ActionM Unit := do
-  reqId.set ((r.header? "x-req-id").getD "")
-  if r.ok then
-    match r.json with
-    | .ok j =>
-      let summary := match j.fieldAs? (α := String) "summary" with
-        | .ok s => s
-        | .error _ => r.body
-      body.set summary
-      status.set "ready"
-    | .error e =>
-      body.set e
-      status.set "parse-err"
-  else
-    body.set r.body
-    status.set "error"
-
-def goBack : ActionM Unit := back.emit
-
-shief_view where
-  on onLoaded := loaded
-  on mount, itemId := do
-    let id ← itemId.get
-    status.set "loading"
-    let tok ← Session.token.get
-    let req := (Request.get s!"/api/items/{id}").withBearer tok
-    fetch req onLoaded
-  on unmount := do
-    storageSet "lastClosedItem" (toString (← itemId.get))
-  view {
-    <section id="item-detail">
-      <h2 id="item-title">{title}</h2>
-      <span id="item-id">{itemId}</span>
-      <span id="item-status">{status}</span>
-      <span id="item-req">{reqId}</span>
-      <p id="item-body">{body}</p>
-      <button id="back-btn" type="button" on:click={goBack}>"Back"</button>
-    </section>
-  }
-
-end ItemDetail
-
-structure ColorRow where
+structure Card where
   title : String
   color : String
-  deriving BEq, Inhabited, Shief.Store
+  deriving BEq, Inhabited
 
-namespace FullApp
+/-- Who is signed in. -/
+structure Session where
+  user  : String := "Ada"
+  token : String := "tok-init"
+  deriving BEq, Inhabited
 
-shief_model where
-  signal   route       : Route := .home
-  signal   locked      : Bool := false
-  signal   lockEdges   : UInt32 := 0
-  signal   unlockEdges : UInt32 := 0
-  signal   role        : String := "viewer"
-  signal   outerHits  : UInt32 := 0
-  signal   innerHits  : UInt32 := 0
-  signal   linkHits   : UInt32 := 0
-  signal   docUrl     : String := "https://lean-lang.org"
-  signal   savedPref  : String := ""
-  signal   cards      : Array ColorRow := #[{ title := "Alpha", color := "red" }, { title := "Beta", color := "blue" }]
-  callback onPopCb    : Location
+/-- The session, for whatever needs it: the app provides it and the item page reads it, with nothing in
+between passing it on. -/
+initialize session : Context Session ← Context.new {}
 
-def onPop (loc : Location) : ActionM Unit := route.set (parseRoute loc)
+structure Model where
+  session     : Session := {}
+  route       : Route := .home
+  locked      : Bool := false
+  lockEdges   : UInt32 := 0
+  unlockEdges : UInt32 := 0
+  role        : String := "viewer"
+  savedPref   : String := ""
+  outerHits   : UInt32 := 0
+  innerHits   : UInt32 := 0
+  linkHits    : UInt32 := 0
+  docUrl      : String := "https://lean-lang.org"
+  cards       : Array Card := #[{ title := "Alpha", color := "red" }, { title := "Beta", color := "blue" }]
+  deriving Inhabited
 
-def goHome : ActionM Unit := do
-  pushState "/"
-  route.set .home
+inductive Msg where
+  | located (loc : Location) | go (r : Route) (url : String) | signInBob | toggleLock
+  | setRole (r : String) | storedRole (r : Option String) | hitOuter | hitInner | hitLink | recolor
 
-def goItem1 : ActionM Unit := do
-  pushState "/items/1?t=One"
-  route.set (.item 1 "One")
+def update : Msg → Model → Model
+  | .located loc, s => { s with route := parseRoute loc }
+  | .go r _, s => { s with route := r }
+  | .signInBob, s => { s with session := { user := "Bob", token := "tok-bob" } }
+  | .toggleLock, s =>
+    if s.locked then { s with locked := false, unlockEdges := s.unlockEdges + 1 }
+    else { s with locked := true, lockEdges := s.lockEdges + 1 }
+  | .setRole r, s | .storedRole (some r), s => { s with role := r, savedPref := r }
+  | .storedRole none, s => s
+  | .hitOuter, s => { s with outerHits := s.outerHits + 1 }
+  | .hitInner, s => { s with innerHits := s.innerHits + 1 }
+  | .hitLink, s => { s with linkHits := s.linkHits + 1, docUrl := "https://example.com/docs" }
+  | .recolor, s => { s with cards := s.cards.modify 0 ({ · with color := "gold" }) }
 
-def goItem2 : ActionM Unit := do
-  pushState "/items/2?t=Two"
-  route.set (.item 2 "Two")
+namespace Item
 
-def goSettings : ActionM Unit := do
-  pushState "/settings"
-  route.set .settings
+/-- What only the item page needs: the session's token, and what its request brought. -/
+structure Model where
+  token  : String := ""
+  status : String := "loading"
+  reqId  : String := ""
+  body   : String := ""
+  deriving Inhabited
 
-def toggleLock : ActionM Unit := locked.modify (!·)
-def setRole (v : String) : ActionM Unit := role.set v
-def hitOuter : ActionM Unit := outerHits.modify (· + 1)
-def hitInner : ActionM Unit := innerHits.modify (· + 1)
+inductive Msg where
+  | loaded (r : Response) | reset | back
 
-def hitLink : ActionM Unit := do
-  linkHits.modify (· + 1)
-  docUrl.set "https://example.com/docs"
+def loaded (s : Model) (r : Response) : Model :=
+  let s := { s with reqId := (r.header? "x-req-id").getD "" }
+  if !r.ok then { s with body := r.body, status := "error" } else
+  match r.json with
+  | .ok j => { s with body := (j.fieldAs? (α := String) "summary").toOption.getD r.body, status := "ready" }
+  | .error e => { s with body := e, status := "parse-err" }
 
-def signInBob : ActionM Unit := Session.signIn "Bob" "tok-bob"
+/-- An item's page, given the item's id and title. Its fetch runs while it shows that item, so another id
+or leaving aborts it. Which item was opened is saved as the page comes and with each new id; a new id
+also starts the page over; leaving saves which item it was. -/
+def page : Component (UInt32 × String) Model Msg FullApp.Msg where
+  init _ := {}
+  update
+    | .loaded r, _, s => loaded s r
+    | .reset, _, s => { s with status := "loading", reqId := "", body := "" }
+    | .back, _, s => s
+  emit
+    | .back, _, _ => some (.go .home "/")
+    | _, _, _ => none
+  on := session.read (fun se s => { s with token := se.token }) ++ on! ((id, _), s) =>
+    | mount, id  => storageSet "lastOpenedItem" (toString id)
+    | id         => send .reset
+    | while true => (fetch ((Request.get s!"/api/items/{id}").withBearer s.token) .loaded).as s!"item/{id}"
+    | unmount    => storageSet "lastClosedItem" (toString id)
+  view := html! ((id, title), s) =>
+    <section id="item-detail">
+      <h2 id="item-title">{title}</h2>
+      <span id="item-id">{id}</span>
+      <span id="item-status">{s.status}</span>
+      <span id="item-req">{s.reqId}</span>
+      <p id="item-body">{s.body}</p>
+      <button id="back-btn" type="button" on:click={.back}>"Back"</button>
+    </section>
 
-def recolorFirst : ActionM Unit := do
-  cards.modify fun cs =>
-    if h : 0 < cs.size then cs.set 0 { cs[0] with color := "gold" } else cs
+end Item
 
-shief_app manifest:="dist/fullapp-manifest.js" where
-  style ".full-app { display: grid; }"
-  on onPopCb := onPop
-  on mount := do
-    let loc ← getLocation
-    route.set (parseRoute loc)
-    discard <| onPopState onPopCb
-    let pref ← storageGet "role"
-    if let some p := pref then
-      role.set p
-      savedPref.set p
-  on role := do
-    let r ← role.get
-    storageSet "role" r
-    savedPref.set r
-  on posedge locked := lockEdges.modify (· + 1)
-  on negedge locked := unlockEdges.modify (· + 1)
-  view {
-    <main class="full-app">
-      <UserBanner />
-      <nav id="nav">
-        <button id="nav-home" type="button" on:click={goHome}>"Home"</button>
-        <button id="nav-item1" type="button" on:click={goItem1}>"Item 1"</button>
-        <button id="nav-item2" type="button" on:click={goItem2}>"Item 2"</button>
-        <button id="nav-settings" type="button" on:click={goSettings}>"Settings"</button>
-        <button id="signin-bob" type="button" on:click={signInBob}>"Sign in Bob"</button>
-      </nav>
+def colorBadge : View String Msg := html! c =>
+  <span class="badge" data-color={c}>{c}</span>
 
-      <Match on={route}>
-        <Case pat={Route.home}>
-          <section id="page-home">
-            <div id="bubble-box" on:click={hitOuter}>
-              <button id="stop-btn" type="button" on:click.stop={hitInner}>"Stop"</button>
-              <button id="bubble-btn" type="button" on:click={hitInner}>"Bubble"</button>
-            </div>
-            <span id="outer-hits">{outerHits}</span>
-            <span id="inner-hits">{innerHits}</span>
-            <a id="doc-link" href={docUrl} on:click.prevent={hitLink}>"Docs"</a>
-            <span id="link-hits">{linkHits}</span>
-            <button id="lock-toggle" type="button" on:click={toggleLock}>"Toggle lock"</button>
-            <button id="locked-btn" type="button" disabled={locked}>"Submit"</button>
-            <span id="lock-edges">{lockEdges}</span>
-            <span id="unlock-edges">{unlockEdges}</span>
-            <button id="recolor-btn" type="button" on:click={recolorFirst}>"Recolor"</button>
-            <div id="cards">
-              <For each={cards} key={c.title} as=(c, cs)>
-                <Provide rowColor={c.color}>
-                  <ColorCard title={c.title} />
-                </Provide>
-              </For>
-            </div>
-          </section>
-        </Case>
-        <Case pat={Route.item id title}>
-          <ItemDetail itemId={id} title={title} on:back={goHome} />
-        </Case>
-        <Case pat={Route.settings}>
-          <section id="page-settings">
-            <select id="role-select" prop:value={role} on:change={setRole}>
-              <option value="viewer">"Viewer"</option>
-              <option value="editor">"Editor"</option>
-              <option value="admin">"Admin"</option>
-            </select>
-            <span id="saved-pref">{savedPref}</span>
-          </section>
-        </Case>
-      </Match>
-    </main>
-  }
+/-- Passes the color on to the badge without using it. -/
+def colorCard : View Card Msg := html! c =>
+  <article class="card">
+    <strong class="card-title">{c.title}</strong>
+    <Mount view={colorBadge} state={c.color}/>
+  </article>
 
-end FullApp
+def view : View Model Msg := html! s =>
+  <main class="full-app">
+    <div id="user-banner" data-user={s.session.user}>{"Hi, " ++ s.session.user}</div>
+    <nav id="nav">
+      <button id="nav-home" type="button" on:click={.go .home "/"}>"Home"</button>
+      <button id="nav-item1" type="button" on:click={.go (.item 1 "One") "/items/1?t=One"}>"Item 1"</button>
+      <button id="nav-item2" type="button" on:click={.go (.item 2 "Two") "/items/2?t=Two"}>"Item 2"</button>
+      <button id="nav-settings" type="button" on:click={.go .settings "/settings"}>"Settings"</button>
+      <button id="signin-bob" type="button" on:click={.signInBob}>"Sign in Bob"</button>
+    </nav>
+    <Match on={s.route}>
+      <Case pat={Route.home}>
+        <section id="page-home">
+          <div id="bubble-box" on:click={.hitOuter}>
+            <button id="stop-btn" type="button" on:click.stop={.hitInner}>"Stop"</button>
+            <button id="bubble-btn" type="button" on:click={.hitInner}>"Bubble"</button>
+          </div>
+          <span id="outer-hits">{s.outerHits}</span>
+          <span id="inner-hits">{s.innerHits}</span>
+          <a id="doc-link" href={s.docUrl} on:click.prevent={.hitLink}>"Docs"</a>
+          <span id="link-hits">{s.linkHits}</span>
+          <button id="lock-toggle" type="button" on:click={.toggleLock}>"Toggle lock"</button>
+          <button id="locked-btn" type="button" disabled={s.locked}>"Submit"</button>
+          <span id="lock-edges">{s.lockEdges}</span>
+          <span id="unlock-edges">{s.unlockEdges}</span>
+          <button id="recolor-btn" type="button" on:click={.recolor}>"Recolor"</button>
+          <div id="cards">
+            <For each={s.cards} key={c.title} as=c>
+              <Mount view={colorCard} state={c}/>
+            </For>
+          </div>
+        </section>
+      </Case>
+      <Case pat={Route.item id title}>
+        <Mount component={Item.page} props={(id, title)}/>
+      </Case>
+      <Case pat={Route.settings}>
+        <section id="page-settings">
+          <select id="role-select" prop:value={s.role} on:change={.setRole ev.value}>
+            <option value="viewer">"Viewer"</option>
+            <option value="editor">"Editor"</option>
+            <option value="admin">"Admin"</option>
+          </select>
+          <span id="saved-pref">{s.savedPref}</span>
+        </section>
+      </Case>
+    </Match>
+  </main>
+
+initialize App.run {
+  init := fun _ => {}, update, view
+  -- The session for every page; where it starts, history as it navigates and is followed back and forward, the
+  -- role saved, and the lock remembered as it turns on and off
+  on := session.provide (·.session) ++ on! s =>
+    | mount            => #[getLocation .located, storageGet "role" .storedRole]
+    | msg (.go _ url)  => pushState url
+    | msg (.setRole r) => storageSet "role" r
+    | while true       => onPopState .located
+    | posedge s.locked => storageSet "locked" "yes"
+    | negedge s.locked => storageSet "locked" "no"
+  : App Model Msg } (css := ".full-app { display: grid; }\n.badge { font-weight: bold; }")
 
 end Examples.FullApp

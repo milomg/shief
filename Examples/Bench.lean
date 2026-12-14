@@ -1,21 +1,17 @@
-import Shief.Runtime.Types
-import Shief.Runtime.OpBuf
-import Shief.Collection
-import Shief.Compiler
+import Shief.Html
+
+/-! The js-framework-benchmark app. -/
 
 namespace Examples.Bench
-
-open Shief.Runtime
+open Shief Shief.Runtime
 
 def adjectives : Array String :=
   #["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain",
     "quaint", "clean", "elegant", "easy", "angry", "crazy", "helpful", "mushy", "odd",
     "unsightly", "adorable", "important", "inexpensive", "cheap", "expensive", "fancy"]
-
 def colours : Array String :=
   #["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white",
     "black", "orange"]
-
 def nouns : Array String :=
   #["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich",
     "burger", "pizza", "mouse", "keyboard"]
@@ -25,107 +21,77 @@ def nouns : Array String :=
   let x := x ^^^ (x >>> 17)
   x ^^^ (x <<< 5)
 
-@[inline] private def getWord (arr : @& Array String) (idx : UInt32) : String :=
-  let i := idx.toNat
-  if h : i < arr.size then arr[i] else ""
-
-structure BenchRow where
+structure Row where
   id    : UInt32
   label : String
-  deriving BEq, Inhabited, Shief.Store
-
-structure RngSeed where
-  nextId : UInt32
-  rng    : UInt32
   deriving Inhabited
 
-@[inline] def mkBenchRow (seed : RngSeed) (_idx : UInt32) : RngSeed × BenchRow :=
-  let s1 := nextRand seed.rng
-  let s2 := nextRand s1
-  let s3 := nextRand s2
-  let adj := getWord adjectives (s1 % 25)
-  let col := getWord colours (s2 % 11)
-  let nn  := getWord nouns (s3 % 13)
-  let label := join3WithSpace adj col nn
-  ({ nextId := seed.nextId + 1, rng := s3 }, { id := seed.nextId, label })
+structure Model where
+  rows     : Array Row := #[]
+  selected : UInt32 := 0
+  nextId   : UInt32 := 1
+  rng      : UInt32 := 0x1234_5678
+  deriving Inhabited
 
-namespace BenchmarkApp
+inductive Msg where
+  | run (n : Nat) | add | update | clear | swap | select (id : UInt32) | remove (id : UInt32)
 
-shief_model where
-  signal nextId   : UInt32 := 1
-  signal rng      : UInt32 := 0x1234_5678
-  signal selected : SlotId := SlotId.none
-  table  rows     : BenchRow
+def append (m : Model) (n : Nat) : Model := Id.run do
+  let mut rows := m.rows
+  let mut id := m.nextId
+  let mut r := m.rng
+  for _ in [:n] do
+    let s1 := nextRand r
+    let s2 := nextRand s1
+    let s3 := nextRand s2
+    let label := s!"{adjectives[(s1 % 25).toNat]!} {colours[(s2 % 11).toNat]!} {nouns[(s3 % 13).toNat]!}"
+    rows := rows.push { id, label }
+    id := id + 1
+    r := s3
+  return { m with rows, nextId := id, rng := r }
 
-def run1k : ActionM Unit := do
-  let nid ← nextId.get
-  let r ← rng.get
-  rows.clear
-  let s' ← rows.append 1000 ⟨nid, r⟩ mkBenchRow
-  nextId.set s'.nextId
-  rng.set s'.rng
+def update : Msg → Model → Model
+  | .run n, m => append { m with rows := #[] } n
+  | .add, m => append m 1000
+  | .update, m => Id.run do
+    let mut rows := m.rows
+    for i in [0:rows.size:10] do
+      rows := rows.modify i fun r => { r with label := r.label ++ " !!!" }
+    return { m with rows }
+  | .clear, m => { m with rows := #[] }
+  | .swap, m =>
+    if m.rows.size > 998 then
+      let a := m.rows[1]!
+      let b := m.rows[998]!
+      { m with rows := (m.rows.set! 1 b).set! 998 a }
+    else m
+  | .select id, m => { m with selected := id }
+  | .remove id, m => { m with rows := m.rows.filter (·.id != id) }
 
-def run10k : ActionM Unit := do
-  let nid ← nextId.get
-  let r ← rng.get
-  rows.clear
-  let s' ← rows.append 10000 ⟨nid, r⟩ mkBenchRow
-  nextId.set s'.nextId
-  rng.set s'.rng
-
-def add1k : ActionM Unit := do
-  let nid ← nextId.get
-  let r ← rng.get
-  let s' ← rows.append 1000 ⟨nid, r⟩ mkBenchRow
-  nextId.set s'.nextId
-  rng.set s'.rng
-
-def updateEvery10th : ActionM Unit := do
-  for p in [0:(← rows.size).toNat:10] do
-    rows.modify_label (← rows.slotAt p.toUInt32) (· ++ " !!!")
-
-def clearRows : ActionM Unit :=
-  rows.clear
-
-def swapRows : ActionM Unit := do
-  if (← rows.size) > 998 then
-    let a ← rows.slotAt 1
-    let b ← rows.slotAt 998
-    rows.move b 1
-    rows.move a 998
-
-def selectRow (slot : SlotId) : ActionM Unit :=
-  selected.set slot
-
-def removeRow (slot : SlotId) : ActionM Unit :=
-  rows.remove slot
-
-shief_app manifest:="dist/bench-manifest.js" {
+def view : View Model Msg := html! s =>
   <div class="container">
     <div class="jumbotron">
       <div class="row">
-        <div class="col-md-6">
-          <h1>"Shief (Lean 4 → WASM)"</h1>
-        </div>
+        <div class="col-md-6"><h1>"Shief (Lean 4 → WASM)"</h1></div>
         <div class="col-md-6">
           <div class="row">
             <div class="col-sm-6 smallpad">
-              <button id="run" class="btn btn-primary btn-block" type="button" on:click={run1k}>"Create 1,000 rows"</button>
+              <button id="run" class="btn btn-primary btn-block" type="button" on:click={.run 1000}>"Create 1,000 rows"</button>
             </div>
             <div class="col-sm-6 smallpad">
-              <button id="runlots" class="btn btn-primary btn-block" type="button" on:click={run10k}>"Create 10,000 rows"</button>
+              <button id="runlots" class="btn btn-primary btn-block" type="button" on:click={.run 10000}>"Create 10,000 rows"</button>
             </div>
             <div class="col-sm-6 smallpad">
-              <button id="add" class="btn btn-primary btn-block" type="button" on:click={add1k}>"Append 1,000 rows"</button>
+              <button id="add" class="btn btn-primary btn-block" type="button" on:click={.add}>"Append 1,000 rows"</button>
             </div>
             <div class="col-sm-6 smallpad">
-              <button id="update" class="btn btn-primary btn-block" type="button" on:click={updateEvery10th}>"Update every 10th row"</button>
+              <button id="update" class="btn btn-primary btn-block" type="button" on:click={.update}>"Update every 10th row"</button>
             </div>
             <div class="col-sm-6 smallpad">
-              <button id="clear" class="btn btn-primary btn-block" type="button" on:click={clearRows}>"Clear"</button>
+              <button id="clear" class="btn btn-primary btn-block" type="button" on:click={.clear}>"Clear"</button>
             </div>
             <div class="col-sm-6 smallpad">
-              <button id="swaprows" class="btn btn-primary btn-block" type="button" on:click={swapRows}>"Swap Rows"</button>
+              <button id="swaprows" class="btn btn-primary btn-block" type="button" on:click={.swap}>"Swap Rows"</button>
             </div>
           </div>
         </div>
@@ -133,19 +99,18 @@ shief_app manifest:="dist/bench-manifest.js" {
     </div>
     <table class="table table-hover table-striped test-data">
       <tbody id="tbody">
-        <For each={rows} as=(row, slot)>
-          <tr class={if slot == selected then "danger" else ""}>
-            <td class="col-md-1">{row.id}</td>
-            <td class="col-md-4"><a on:click={selectRow slot}>{row.label}</a></td>
-            <td class="col-md-1"><a on:click={removeRow slot}><span class="glyphicon glyphicon-remove" aria-hidden="true"></span></a></td>
+        <For each={s.rows} key={r.id} as=r>
+          <tr class={if r.id == s.selected then "danger" else ""}>
+            <td class="col-md-1">{r.id}</td>
+            <td class="col-md-4"><a on:click={.select r.id}>{r.label}</a></td>
+            <td class="col-md-1"><a on:click={.remove r.id}><span class="glyphicon glyphicon-remove" aria-hidden="true"></span></a></td>
             <td class="col-md-6"></td>
           </tr>
         </For>
       </tbody>
     </table>
   </div>
-}
 
-end BenchmarkApp
+initialize App.run { init := fun _ => {}, update, view : App Model Msg }
 
 end Examples.Bench

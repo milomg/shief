@@ -15,13 +15,13 @@
   <pre id="panic"></pre>
   <script type="module">
     // Loaded in the playground's frame; `?v=` is the build number, used to bypass caches
-    import { mountShief } from "./shief-host.js";
+    import { mount } from "./shief-host.js";
     const v = new URLSearchParams(location.search).get("v") ?? "0";
     const show = (msg) => { document.getElementById("panic").textContent += msg + "\n"; };
     if (v !== "0") {
       try {
-        await mountShief(`../dist/playground/user.wasm?v=${v}`, document.getElementById("main"),
-          `../dist/Playground.User-manifest.js?v=${v}`, { onPanic: (msg) => show("panic: " + msg) });
+        await mount(`../dist/playground/user.wasm?v=${v}`, document.getElementById("main"),
+          { onPanic: (msg) => show("panic: " + msg) });
       } catch (err) {
         show(String(err?.stack ?? err));
       }

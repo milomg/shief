@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Shief: tests on a real DOM</title>
+</head>
+<body>
+  <!-- The cases of test_all.mjs (test-cases.mjs) on this page's DOM, each suite in a fresh 800px-wide <div>,
+       removed after it. In the console: `await testAll()` (optionally a suite name filter) gives
+       { passed, total, failed: [{ suite, name, message }], skipped: [{ suite, name, why }], notes };
+       `testText()` the last run as one line per failure or skip, then the summary. -->
+  <script type="module">
+    import { browserEnv } from "./harness.mjs";
+    import { runSuites } from "./test-cases.mjs";
+    let last = null;
+    window.testAll = async (filter = null) => {
+      const env = browserEnv({ width: 800 });
+      let results;
+      try { results = await runSuites(env, { filter }); } finally { env.close(); }
+      const failed = results.filter((r) => !r.pass && !r.skip).map((r) => ({ suite: r.suite, name: r.name, message: r.detail }));
+      const skipped = results.filter((r) => r.skip).map((r) => ({ suite: r.suite, name: r.name, why: r.detail }));
+      last = { passed: results.filter((r) => r.pass).length, total: results.length, failed, skipped,
+        notes: Object.fromEntries(env.notes), windowHadFocus: document.hasFocus(), userAgent: navigator.userAgent };
+      document.title = `tests: ${last.passed}/${last.total} passed`;
+      return last;
+    };
+    window.testText = (r = last) => r === null ? "run `await testAll()` first" : [
+      ...r.failed.map((f) => `FAIL ${f.suite} | ${f.name} | ${f.message}`),
+      ...r.skipped.map((s) => `SKIP ${s.suite} | ${s.name} | ${s.why}`),
+      ...Object.entries(r.notes).map(([n, k]) => `NOTE ${n} (x${k})`),
+      `Summary: ${r.passed}/${r.total} passed, ${r.failed.length} failed, ${r.skipped.length} skipped (window focus: ${r.windowHadFocus})`,
+    ].join("\n");
+    document.title = "tests: ready";
+  </script>
+</body>
+</html>

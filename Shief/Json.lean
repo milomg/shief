@@ -1,5 +1,4 @@
 -- Not `Lean.Data.Json`: keeps `Std.Internal.Parsec` and other toolchain modules out of WASM bundles.
-import Shief.Runtime.Types
 
 namespace Shief
 
@@ -10,30 +9,8 @@ inductive Json where
   | str  (s : String)
   | arr  (xs : Array Json)
   | obj  (fs : Array (String × Json))
-  deriving Inhabited
+  deriving Inhabited, BEq
 
-partial def Json.beq : Json → Json → Bool
-  | .null, .null => true
-  | .bool a, .bool b => a == b
-  | .num a, .num b => a == b
-  | .str a, .str b => a == b
-  | .arr a, .arr b =>
-    if a.size != b.size then false
-    else Id.run do
-      for i in [:a.size] do
-        if !Json.beq a[i]! b[i]! then return false
-      return true
-  | .obj a, .obj b =>
-    if a.size != b.size then false
-    else Id.run do
-      for i in [:a.size] do
-        let (k1, v1) := a[i]!
-        let (k2, v2) := b[i]!
-        if k1 != k2 || !Json.beq v1 v2 then return false
-      return true
-  | _, _ => false
-
-instance : BEq Json := ⟨Json.beq⟩
 
 namespace Json
 

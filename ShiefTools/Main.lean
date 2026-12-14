@@ -23,7 +23,8 @@ def main (args : List String) : IO UInt32 := do
     return 1
   | .ok (appOpt, outOpt, skipLake, optArg) =>
     let envOpt ← IO.getEnv "SHIEF_OPT"
-    let opts : Options := { optLevel := optArg.getD (envOpt.getD "-Os") }
-    let targets := selectTargets appOpt.toArray outOpt
+    let names := (← IO.getEnv "SHIEF_NAMES").isSome
+    let opts : Options := { optLevel := optArg.getD (envOpt.getD "-Os"), names }
+    let targets ← selectTargets appOpt.toArray outOpt
     printSummary (← run targets opts skipLake)
     return 0

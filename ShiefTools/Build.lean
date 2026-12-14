@@ -12,36 +12,6 @@ structure BuildResult where
   outWasm       : System.FilePath
   rawBytes      : Nat
   gzipBytes     : Nat
-  boxingIssues  : Array String
-
-def defaultTargets : Array Target := #[
-  { appMod := "Examples.Bench",       outWasm := "dist/shief_bench.wasm" },
-  { appMod := "Examples.CounterTodo", outWasm := "dist/shief_todo.wasm" },
-  { appMod := "Examples.Dashboard",   outWasm := "dist/shief_dashboard.wasm" },
-  { appMod := "Examples.Whiteboard",  outWasm := "dist/shief_whiteboard.wasm" },
-  { appMod := "Examples.Playground",  outWasm := "dist/shief_playground.wasm" },
-  { appMod := "Examples.Interop",     outWasm := "dist/shief_interop.wasm" },
-  { appMod := "Examples.Nested",      outWasm := "dist/shief_nested.wasm" },
-  { appMod := "Examples.Tree",        outWasm := "dist/shief_tree.wasm" },
-  { appMod := "Examples.Wide",        outWasm := "dist/shief_wide.wasm" },
-  { appMod := "Examples.Catalog",     outWasm := "dist/shief_catalog.wasm" },
-  { appMod := "Examples.FullApp",     outWasm := "dist/shief_fullapp.wasm" }
-]
-
-def expectedImports : Array (String × String) := #[
-  ("env", "shief_flush"),
-  ("env", "shief_panic")
-]
-
-def expectedExports : Array String := #[
-  "memory",
-  "shief_init",
-  "shief_dispatch_event",
-  "shief_ingress_ptr",
-  "shief_ingress_cap",
-  "shief_ingress_ensure",
-  "shief_route_ptr"
-]
 
 private def hasSubstr (haystack needle : String) : Bool :=
   (haystack.splitOn needle).length > 1
@@ -55,201 +25,6 @@ private def fmtKB (bytes : Nat) : String :=
   let frac := hundredths % 100
   let fracStr := if frac < 10 then s!"0{frac}" else s!"{frac}"
   s!"{whole}.{fracStr} KB"
-
-private def readUleb128 (data : ByteArray) (pos : Nat) : Except String (Nat × Nat) :=
-  go pos 0 0
-where
-  go (p shift acc : Nat) : Except String (Nat × Nat) :=
-    if h : p < data.size then
-      let b := data[p].toNat
-      let acc' := acc ||| ((b &&& 0x7F) <<< shift)
-      if (b &&& 0x80) == 0 then
-        .ok (acc', p + 1)
-      else if shift >= 35 then
-        .error "WASM ULEB128 overflow"
-      else
-        go (p + 1) (shift + 7) acc'
-    else
-      .error "Unexpected EOF reading ULEB128"
-
-private def readUtf8Name (data : ByteArray) (pos : Nat) : Except String (String × Nat) := do
-  let (len, p) ← readUleb128 data pos
-  if p + len > data.size then
-    throw "Unexpected EOF reading WASM string"
-  let slice := data.extract p (p + len)
-  match String.fromUTF8? slice with
-  | some s => pure (s, p + len)
-  | none   => throw "Invalid UTF-8 in WASM section"
-
-private def skipLimits (data : ByteArray) (pos : Nat) : Except String Nat := do
-  if h : pos < data.size then
-    let flags := data[pos].toNat
-    let (_, p1) ← readUleb128 data (pos + 1)
-    if (flags &&& 1) != 0 then
-      let (_, p2) ← readUleb128 data p1
-      pure p2
-    else
-      pure p1
-  else
-    throw "Unexpected EOF reading WASM limits"
-
-private def parseImportSection (data : ByteArray) (pos : Nat) : Except String (Array (String × String)) := do
-  let (cnt, p0) ← readUleb128 data pos
-  let mut p := p0
-  let mut out : Array (String × String) := #[]
-  for _ in [:cnt] do
-    let (modName, p1) ← readUtf8Name data p
-    let (itemName, p2) ← readUtf8Name data p1
-    if h : p2 < data.size then
-      let kind := data[p2].toNat
-      out := out.push (modName, itemName)
-      match kind with
-      | 0 => -- func
-        let (_, p3) ← readUleb128 data (p2 + 1)
-        p := p3
-      | 1 => -- table
-        p ← skipLimits data (p2 + 2)
-      | 2 => -- memory
-        p ← skipLimits data (p2 + 1)
-      | 3 => -- global
-        p := p2 + 3
-      | _ => throw s!"Unknown WASM import kind {kind}"
-    else
-      throw "Unexpected EOF in WASM import entry"
-  pure out
-
-private def parseExportSection (data : ByteArray) (pos : Nat) : Except String (Array String) := do
-  let (cnt, p0) ← readUleb128 data pos
-  let mut p := p0
-  let mut out : Array String := #[]
-  for _ in [:cnt] do
-    let (name, p1) ← readUtf8Name data p
-    if p1 >= data.size then
-      throw "Unexpected EOF in WASM export entry"
-    let (_, p2) ← readUleb128 data (p1 + 1)
-    out := out.push name
-    p := p2
-  pure out
-
-private def inspectWasm (wasmPath : System.FilePath) : IO (Array (String × String) × Array String) := do
-  let data ← IO.FS.readBinFile wasmPath
-  if data.size < 8 ||
-     data[0]! != 0x00 || data[1]! != 0x61 || data[2]! != 0x73 || data[3]! != 0x6D then
-    throw <| IO.userError s!"Invalid WASM magic in {wasmPath}"
-  let mut pos := 8
-  let mut imports : Array (String × String) := #[]
-  let mut exports : Array String := #[]
-  while pos < data.size do
-    let secId := data[pos]!.toNat
-    match readUleb128 data (pos + 1) with
-    | .error err => throw <| IO.userError err
-    | .ok (secLen, secStart) =>
-      let secEnd := secStart + secLen
-      if secId == 2 then
-        match parseImportSection data secStart with
-        | .error err => throw <| IO.userError err
-        | .ok imps   => imports := imps
-      else if secId == 7 then
-        match parseExportSection data secStart with
-        | .error err => throw <| IO.userError err
-        | .ok exps   => exports := exps
-      pos := secEnd
-  pure (imports, exports)
-
-private def boxingSyms : Array String := #[
-  "lean_box_uint32",
-  "lean_box_uint64",
-  "lean_box_usize",
-  "lean_box_float"
-]
-
-private def extractFnName (header : String) : Option String :=
-  match header.splitOn "(" with
-  | beforeParen :: _ =>
-    let tokens := (beforeParen.trimAscii.toString.splitOn " ").filter (!·.isEmpty)
-    tokens.getLast?
-  | [] => none
-
-private def isIdentChar (c : Char) : Bool :=
-  c.isAlphanum || c == '_'
-
-private def entryPointFns : Array String := #[
-  "shief_lean_init",
-  "shief_lean_dispatch_event"
-]
-
-/-- The C identifiers in `text`, in order (with repeats). -/
-private def identifiers (text : String) : Array String := Id.run do
-  let mut out : Array String := #[]
-  let mut cur : String := ""
-  for c in text.toList do
-    if isIdentChar c then cur := cur.push c
-    else if !cur.isEmpty then
-      out := out.push cur
-      cur := ""
-  if !cur.isEmpty then out := out.push cur
-  return out
-
-private def auditHotBoxing (cPaths : Array System.FilePath) : IO (Nat × Array String) := do
-  let mut text := ""
-  for cPath in cPaths do
-    text := text ++ (← IO.FS.readFile cPath) ++ "\n"
-  let lines := text.splitOn "\n"
-  let mut fnNames : Array String := #[]
-  let mut fnHeaders : Array String := #[]
-  let mut fnBodies : Array String := #[]
-  let mut curName : Option String := none
-  let mut curHeader : String := ""
-  let mut curBody : Array String := #[]
-
-  for line in lines do
-    let trimmed := line.trimAscii.toString
-    if (line.startsWith "LEAN_EXPORT " || line.startsWith "static ") &&
-       hasSubstr line "(" && line.endsWith "{" then
-      if let some nm := curName then
-        fnNames := fnNames.push nm
-        fnHeaders := fnHeaders.push curHeader
-        fnBodies := fnBodies.push (String.intercalate "\n" curBody.toList)
-      curName := extractFnName trimmed
-      curHeader := trimmed
-      curBody := #[]
-    else if curName.isSome then
-      curBody := curBody.push line
-
-  if let some nm := curName then
-    fnNames := fnNames.push nm
-    fnHeaders := fnHeaders.push curHeader
-    fnBodies := fnBodies.push (String.intercalate "\n" curBody.toList)
-
-  let n := fnNames.size
-  let mut visited : Array Bool := Array.replicate n false
-  let mut queue : Array Nat := #[]
-  for i in [:n] do
-    if entryPointFns.contains fnNames[i]! then
-      visited := visited.set! i true
-      queue := queue.push i
-
-  let mut index : Std.HashMap String Nat := {}
-  for i in [:n] do
-    index := index.insert fnNames[i]! i
-  let mut head : Nat := 0
-  while head < queue.size do
-    let u := queue[head]!
-    head := head + 1
-    for w in identifiers fnBodies[u]! do
-      if let some v := index[w]? then
-        if !visited[v]! then
-          visited := visited.set! v true
-          queue := queue.push v
-
-  let mut issues : Array String := #[]
-  for idx in queue do
-    let hdr := fnHeaders[idx]!
-    let body := fnBodies[idx]!
-    for sym in boxingSyms do
-      if hasSubstr body sym then
-        issues := issues.push s!"{hdr} calls {sym}"
-  pure (queue.size, issues)
 
 private def runCmd (cmd : String) (args : Array String) (quiet := false) : IO Unit := do
   let argStr := String.intercalate " " args.toList
@@ -403,20 +178,27 @@ private partial def moduleClosure (m : String) (acc : Array (String × Array Str
     acc ← moduleClosure i acc
   return acc
 
--- Elaboration-time only: the WASM build links stub initializers (which still initialize their runtime imports).
-private def isCompileTimeOnly (m : String) : Bool :=
-  m == "Shief.Compiler" || m.startsWith "Shief.Compiler."
+private def appModToIr (appMod : String) : System.FilePath :=
+  let parts := appMod.splitOn "."
+  let rel := String.intercalate "/" parts ++ ".c"
+  System.FilePath.mk (".lake/build/ir/" ++ rel)
+
+-- Elaboration-time only (syntax and macros, whose C refers to `Lean.*`): the WASM build links a stub
+-- initializer instead, which still initializes its runtime imports.
+private def isCompileTimeOnly (m : String) : IO Bool := do
+  let ir := appModToIr m
+  return (← ir.pathExists) && hasSubstr (← IO.FS.readFile ir) "l_Lean_"
 
 private def initSym (m : String) : String :=
   "initialize_shief_" ++ m.replace "." "_"
 
-private def stubSource (closure : Array (String × Array String)) : String := Id.run do
+private def stubSource (closure : Array (String × Array String)) (compileTime : Array String) : String := Id.run do
   let mut out := "#include <lean/lean.h>\n\n"
   let known := closure.map (·.1)
   for (m, _) in closure do
     out := out ++ s!"extern lean_obj_res {initSym m}(uint8_t builtin);\n"
   for (m, imports) in closure do
-    if isCompileTimeOnly m then
+    if compileTime.contains m then
       out := out ++ s!"LEAN_EXPORT lean_obj_res {initSym m}(uint8_t builtin) \{\n"
       out := out ++ "    static uint8_t _done = 0; if (_done) return lean_io_result_mk_ok(lean_box(0)); _done = 1;\n"
       for i in imports do
@@ -424,14 +206,6 @@ private def stubSource (closure : Array (String × Array String)) : String := Id
           out := out ++ s!"    lean_dec_ref({initSym i}(builtin));\n"
       out := out ++ "    return lean_io_result_mk_ok(lean_box(0));\n}\n"
   return out
-
-private def appModToIr (appMod : String) : System.FilePath :=
-  let parts := appMod.splitOn "."
-  let rel := String.intercalate "/" parts ++ ".c"
-  System.FilePath.mk (".lake/build/ir/" ++ rel)
-
-private def appModToInitSym (appMod : String) : String :=
-  "initialize_shief_" ++ appMod.replace "." "_"
 
 private def appModTopLib (appMod : String) : String :=
   match appMod.splitOn "." with
@@ -455,6 +229,8 @@ def findLeanIncludeDir : IO System.FilePath := do
 structure Options where
   optLevel : String := "-Os"
   dev      : Bool   := false
+  /-- Keep the function-name section, for profiling and reading the disassembly. -/
+  names    : Bool   := false
 
 def Options.devDefault : Options := { optLevel := "-O1", dev := true }
 
@@ -495,29 +271,16 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
   if let some parent := t.outWasm.parent then
     IO.FS.createDirAll parent
 
-  let initSym := appModToInitSym t.appMod
+  let initSym := initSym t.appMod
   let appSlug := t.appMod.replace "." "_"
 
-  let mCacheDir : System.FilePath := ".lake/build/shief_manifests"
-  let mPathFile := mCacheDir / s!"{t.appMod}.path"
-  let mJsFile := mCacheDir / s!"{t.appMod}.js"
-  if (← mPathFile.pathExists) && (← mJsFile.pathExists) then
-    let targetPath : System.FilePath := (← IO.FS.readFile mPathFile).trimAscii.toString
-    let cachedJs ← IO.FS.readFile mJsFile
-    let needsWrite ← if ← targetPath.pathExists then
-        pure ((← IO.FS.readFile targetPath) != cachedJs)
-      else pure true
-    if needsWrite then
-      if let some p := targetPath.parent then IO.FS.createDirAll p
-      IO.FS.writeFile targetPath cachedJs
-
   let closure ← moduleClosure t.appMod
-  let runtimeMods := (closure.map (·.1)).filter (!isCompileTimeOnly ·)
+  let compileTime ← (closure.map (·.1)).filterM isCompileTimeOnly
+  let runtimeMods := (closure.map (·.1)).filter (!compileTime.contains ·)
   let mut leanUnits : Array System.FilePath := runtimeMods.map appModToIr
   let stubC : System.FilePath := objDir / s!"stubs_{appSlug}.c"
-  IO.FS.writeFile stubC (stubSource closure)
+  IO.FS.writeFile stubC (stubSource closure compileTime)
   leanUnits := leanUnits.push stubC
-  let userUnits := (runtimeMods.filter (!·.startsWith "Shief")).map appModToIr
 
   let libleanrt : System.FilePath := "c/src/libleanrt_web.c"
   let bridgeC : System.FilePath := "c/src/shief_bridge.c"
@@ -551,18 +314,11 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
     opts.optLevel] ++ ltoFlags opts ++ #[
     "-nostdlib",
     "-Wl,--no-entry",
-    "-Wl,--gc-sections",
-    "-Wl,--strip-all",
+    "-Wl,--gc-sections"] ++ (if opts.names then #["-g"] else #["-Wl,--strip-all"]) ++ #[
     "-Wl,-z,stack-size=65536",
     "-Wl,--initial-memory=524288",
     "-Wl,--max-memory=67108864",
     "-Wl,--export-memory",
-    "-Wl,--export=shief_init",
-    "-Wl,--export=shief_dispatch_event",
-    "-Wl,--export=shief_ingress_ptr",
-    "-Wl,--export=shief_ingress_cap",
-    "-Wl,--export=shief_ingress_ensure",
-    "-Wl,--export=shief_route_ptr",
     "-o", t.outWasm.toString
   ]
   let sysroot := leanInclude.parent.getD leanInclude
@@ -622,7 +378,7 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
     if !opts.dev then
       if let some wasmOpt ← findExecutable "wasm-opt" then
         let tmpOpt : System.FilePath := s!"{t.outWasm}.opt.wasm"
-        runCmd wasmOpt #[
+        runCmd wasmOpt <| (if opts.names then #["-g"] else #[]) ++ #[
           "-Oz",
           "--enable-bulk-memory",
           "--enable-sign-ext",
@@ -633,50 +389,24 @@ def buildTarget (t : Target) (opts : Options) (leanInclude : System.FilePath) : 
         IO.FS.rename tmpOpt t.outWasm
     IO.FS.writeFile (keyPath t.outWasm) (toString linkKey)
 
-  let (imports, exports) ← inspectWasm t.outWasm
-
-  let unexpectedImports := imports.filter (fun imp => !expectedImports.contains imp)
-  if !unexpectedImports.isEmpty then
-    throw <| IO.userError s!"Unexpected WASM imports in {t.outWasm}: {unexpectedImports.toList}"
-
-  let missingExports := expectedExports.filter (fun exp => !exports.contains exp)
-  if !missingExports.isEmpty then
-    throw <| IO.userError s!"Missing WASM exports in {t.outWasm}: {missingExports.toList}"
-
   let rawBytes := (← IO.FS.readBinFile t.outWasm).size
 
   if opts.dev then
     let ms := (← IO.monoMsNow) - t0
     let what := if relink then s!"{compiled} C unit(s) compiled, relinked" else "up to date"
     IO.println s!"  {padRight t.appMod 22} {what} -> {t.outWasm} ({fmtKB rawBytes}, {ms} ms)"
-    return { appMod := t.appMod, outWasm := t.outWasm, rawBytes, gzipBytes := 0, boxingIssues := #[] }
+    return { appMod := t.appMod, outWasm := t.outWasm, rawBytes, gzipBytes := 0 }
 
   IO.println s!"\n=== WASM Verification: {t.appMod} ({t.outWasm}) ==="
   IO.println s!"App init: {initSym}"
-  IO.println s!"Imports : {imports.toList}"
-  IO.println s!"Exports : {exports.toList}"
   IO.println s!"Objects : {compiled} of {objs.size} compiled, {if relink then "relinked" else "link up to date"}"
-
-  let (reachableCount, boxingIssues) ← auditHotBoxing (userUnits.push ".lake/build/ir/Shief/Collection.c")
-  if boxingIssues.isEmpty then
-    IO.println s!"Boxing audit ({t.appMod}): PASS (0 lean_box_uint32/uint64/usize/float across {reachableCount} reachable functions)"
-  else
-    IO.println s!"Boxing audit ({t.appMod}): WARN ({boxingIssues.size} issue(s) across {reachableCount} reachable functions):"
-    for issue in boxingIssues do
-      IO.println s!"  - {issue}"
 
   let gzBytes ← gzipSize t.outWasm
   IO.println s!"Output  : {t.outWasm}"
   IO.println s!"Raw size: {rawBytes} bytes ({fmtKB rawBytes})"
   IO.println s!"Gzip(-9): {gzBytes} bytes ({fmtKB gzBytes})"
 
-  pure {
-    appMod := t.appMod
-    outWasm := t.outWasm
-    rawBytes := rawBytes
-    gzipBytes := gzBytes
-    boxingIssues := boxingIssues
-  }
+  pure { appMod := t.appMod, outWasm := t.outWasm, rawBytes, gzipBytes := gzBytes }
 
 def lakeBuild (targets : Array Target) (opts : Options) : IO Unit := do
   let mut libs : Array String := #["Shief"]
@@ -706,19 +436,20 @@ def printSummary (results : Array BuildResult) : IO Unit := do
   if results.size > 1 then
     IO.println "\n=== Shief Multi-App Build Summary ==="
     for r in results do
-      let bstatus := if r.boxingIssues.isEmpty then "PASS (0)" else s!"WARN ({r.boxingIssues.size})"
-      IO.println s!"  {padRight r.appMod 22} -> {padRight r.outWasm.toString 24} | raw {r.rawBytes} B ({fmtKB r.rawBytes}) | gzip {r.gzipBytes} B ({fmtKB r.gzipBytes}) | boxing: {bstatus}"
+      IO.println s!"  {padRight r.appMod 22} -> {padRight r.outWasm.toString 24} | raw {fmtKB r.rawBytes} | gzip {fmtKB r.gzipBytes}"
 
-def selectTargets (apps : Array String) (out : Option String) : Array Target :=
-  if apps.isEmpty then defaultTargets
-  else apps.map fun appMod =>
-    let outWasm := match out, apps.size with
-      | some p, 1 => System.FilePath.mk p
-      | _, _ =>
-        let last := (appMod.splitOn ".").getLastD "app"
-        match defaultTargets.find? (·.appMod == appMod) with
-        | some t => t.outWasm
-        | none => System.FilePath.mk s!"dist/shief_{last.toLower}.wasm"
-    { appMod, outWasm }
+/-- `appMod`'s target: `dist/shief_<last component, lower case>.wasm`, or `out`. -/
+def target (appMod : String) (out : Option String := none) : Target :=
+  { appMod, outWasm := out.getD s!"dist/shief_{((appMod.splitOn ".").getLastD "app").toLower}.wasm" }
+
+/-- The given apps, or else every module in `Examples/` that runs one. -/
+def selectTargets (apps : Array String) (out : Option String) : IO (Array Target) := do
+  if apps.size == 1 then return #[target apps[0]! out]
+  if !apps.isEmpty then return apps.map (target ·)
+  let mut mods := #[]
+  for e in ← System.FilePath.readDir "Examples" do
+    if e.path.extension == some "lean" && hasSubstr (← IO.FS.readFile e.path) "App.run" then
+      mods := mods.push s!"Examples.{e.path.fileStem.getD ""}"
+  return (mods.qsort (· < ·)).map (target ·)
 
 end Shief.Build

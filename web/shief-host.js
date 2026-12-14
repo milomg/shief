@@ -1,603 +1,452 @@
-const SVG_NS = "http://www.w3.org/2000/svg";
-const EMPTY_PATH = [];
-// `OP_CALL` mode of a query (its result goes back through ingress)
-const QUERY = 0xFFFFFFFF;
-const SKIP = Symbol("shief.skip");
+// Host for Shief apps (Shief/App.lean): a fixed set of DOM ops.
+// Templates arrive in the op stream; events are delegated from the root. Host functions (`fns`, with
+// `shief-std.js` built in) are called as fn(args, done, ctx); ctx has the options, root, document, stats
+// and emit. done(value, event) reports back as an event on the instance that made the call: `value` (one
+// value or an array) is its `ev.detail`, and a DOM event, if given, is what the other readers read. Directives (`uses`, for `use:name={v}`) are called as use(el, v, ctx) once the element is in
+// the page and return nothing, a stop function or { update(v), destroy() }; without update, a new value
+// restarts them. ctx.emit(el, type, detail) sends the element an event that the app's `on:type` gets,
+// `detail` as `ev.detail`. Nothing about an event is sent to Lean until a handler asks: `ev.read "name"` (and
+// every accessor, `ev.value`, `ev.x`, `ev.detail`, …) calls reader `name` of `reads` (`shief-std.js`'s and
+// the app's own) as read(event, el, ctx, detail) while the event is being handled: the DOM event (an empty
+// object for a reply without one), the element with the handler (a reply's: its instance's root), and the
+// pushed detail. It returns a string, number, boolean, or an array of them.
 
-export async function mountShief(wasmSource, rootEl, manifest, options = {}) {
-  const base = (options.document ?? globalThis.document)?.baseURI ?? import.meta.url;
-  const isUrl = (x) => typeof x === "string" || x instanceof URL;
-  const manifestUrl = isUrl(manifest) ? new URL(manifest, base).href : null;
-  const handle = await mountModule(
-    wasmSource, rootEl, manifestUrl === null ? manifest : await import(manifestUrl), options);
+import * as std from "./shief-std.js";
 
-  const registry = globalThis.__shiefApps;
-  if (registry !== undefined && isUrl(wasmSource)) {
-    const wasmUrl = new URL(wasmSource, base).href;
-    const bust = (url) => {
-      const u = new URL(url);
-      u.searchParams.set("v", String(Date.now()));
-      return u.href;
-    };
-    registry.add({
-      wasmUrl,
-      manifestUrl,
-      // A manifest module can't be re-imported, so the client reloads the page instead
-      remount: manifestUrl === null ? null : async () => {
-        const mod = await import(bust(manifestUrl));
-        handle.destroy();
-        rootEl.replaceChildren();
-        Object.assign(handle, await mountModule(bust(wasmUrl), rootEl, mod, options));
-      },
-    });
-  }
-  return handle;
-}
+// A reply's tag: the call's id with this bit
+const REPLY = 0x80000000;
 
-async function mountModule(wasmSource, rootEl, manifest, options) {
+export async function mount(wasmSource, rootEl, options = {}) {
   const doc = options.document ?? globalThis.document;
-  const { TEMPLATES, MOUNT_BATCH, PATCH, EVENTS, CALLS } = manifest;
-  const styles = manifest.STYLES ?? [];
-  const svgTemplates = new Set(manifest.SVG_TEMPLATES ?? []);
-  let styleEl = null;
-  if (styles.length > 0 && typeof doc.createElement === "function") {
-    const host = doc.head ?? doc.body ?? rootEl.parentNode ?? rootEl;
-    if (host && typeof host.appendChild === "function") {
-      styleEl = doc.createElement("style");
-      if (typeof styleEl.setAttribute === "function") styleEl.setAttribute("data-shief", "true");
-      styleEl.textContent = styles.join("\n");
-      host.appendChild(styleEl);
-    }
-  }
-  const raf = options.requestAnimationFrame ??
-    (typeof requestAnimationFrame === "function" ? requestAnimationFrame : null);
-  const decoder = new TextDecoder("utf-8", { fatal: false });
-  const encoder = new TextEncoder();
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
   const nodes = [rootEl];
-
-  // Re-entrancy guard: while Lean runs, dispatches wait in `pendingEvents`
-  let busy = false;
-  const pendingEvents = [];
-
-  const stats = {
-    flushes: 0,
-    opCount: 0,
-    lastFlushOps: 0,
-    batchTextDecodes: 0,
-    singleTextDecodes: 0,
-    shortAsciiDecodes: 0,
-  };
-
-  const tmplCache = new Array(TEMPLATES.length);
-  const getTmpl = (id) => {
-    let t = tmplCache[id];
-    if (t === undefined) {
-      const el = doc.createElement("template");
-      el.innerHTML = TEMPLATES[id];
-      t = el.content.firstChild;
-      // SVG-rooted templates are parsed inside an <svg> wrapper so the parser creates SVG elements
-      if (svgTemplates.has(id)) t = t.firstChild;
-      tmplCache[id] = t;
-    }
-    return t;
-  };
-
-  const chunkCache = new Array(TEMPLATES.length);
-  const getChunkTmpl = (id, size) => {
-    let map = chunkCache[id];
-    if (map === undefined) {
-      map = chunkCache[id] = Object.create(null);
-    }
-    let frag = map[size];
-    if (frag !== undefined) return frag;
-
-    frag = doc.createDocumentFragment();
-    if (size === 64) {
-      const c16 = getChunkTmpl(id, 16);
-      for (let i = 0; i < 4; i++) frag.appendChild(c16.cloneNode(true));
-    } else if (size === 16) {
-      const c8 = getChunkTmpl(id, 8);
-      frag.appendChild(c8.cloneNode(true));
-      frag.appendChild(c8.cloneNode(true));
-    } else if (size === 8) {
-      const base = getTmpl(id);
-      for (let i = 0; i < 8; i++) frag.appendChild(base.cloneNode(true));
-    } else if (size === 1) {
-      frag.appendChild(getTmpl(id).cloneNode(true));
-    } else {
-      const base = getTmpl(id);
-      for (let i = 0; i < size; i++) frag.appendChild(base.cloneNode(true));
-    }
-    map[size] = frag;
-    return frag;
-  };
-
-  let memory, wasm, cachedBuf, u32, f64, u8, dv;
-  let routeOff = 0; // u32 index of the route buffer
-  const syncViews = () => {
-    if (memory.buffer !== cachedBuf) {
-      cachedBuf = memory.buffer;
-      u32 = new Uint32Array(cachedBuf);
-      f64 = new Float64Array(cachedBuf);
-      u8 = new Uint8Array(cachedBuf);
-      dv = new DataView(cachedBuf);
+  const tpls = [];
+  const listening = new Map();
+  const { uses: stdUses, reads: stdReads, ...stdFns } = std;
+  const fns = { ...stdFns, ...options.fns };
+  const uses = { ...stdUses, ...options.uses };
+  const reads = { ...stdReads, ...options.reads };
+  // Calls that wait to report back or run until cancelled, by id: each one's cancel function, or null
+  const calls = new Map();
+  // Elements with running directives, for destroy
+  const using = new Set();
+  let dead = false;
+  let style = null;
+  const stats = { flushes: 0, opCount: 0 };
+  // What host functions get: the options, and the app's root, document and stats
+  const ctx = Object.assign(Object.create(options), { root: rootEl, document: doc, stats });
+  let wasm, memory, buf, u32, u8, f64, dv;
+  const sync = () => {
+    if (memory.buffer !== buf) {
+      buf = memory.buffer;
+      u32 = new Uint32Array(buf);
+      u8 = new Uint8Array(buf);
+      f64 = new Float64Array(buf);
+      dv = new DataView(buf);
     }
   };
 
-  // Lean reads ingress values back in the same order (Shief/Runtime/Host.lean)
-  let inPtr = 0, inCap = 0, wp = 0;
-  const grow = (n) => {
-    inPtr = wasm.shief_ingress_ensure(wp + n) >>> 0;
-    inCap = wasm.shief_ingress_cap() >>> 0;
-    syncViews();
+  // Op arguments: u32 words, and strings as (offset, length | ascii << 31) into the string buffer
+  let ap = 0, fp = 0, sPtr = 0;
+  const rd = () => u32[ap++];
+  const rs = () => {
+    const off = u32[ap++], tagged = u32[ap++], len = tagged & 0x7FFFFFFF, p = sPtr + off;
+    if ((tagged & 0x80000000) !== 0 && len <= 24) {
+      let s = "";
+      for (let i = 0; i < len; i++) s += String.fromCharCode(u8[p + i]);
+      return s;
+    }
+    return dec.decode(u8.subarray(p, p + len));
   };
-  const w = {
-    u32(v) { if (wp + 4 > inCap) grow(4); dv.setUint32(inPtr + wp, v >>> 0, true); wp += 4; },
-    f64(v) { if (wp + 8 > inCap) grow(8); dv.setFloat64(inPtr + wp, v, true); wp += 8; },
-    str(s) {
-      const max = s.length * 3;
-      if (wp + 4 + max > inCap) grow(4 + max);
-      const at = inPtr + wp;
-      const n = encoder.encodeInto(s, u8.subarray(at + 4, at + 4 + max)).written;
-      dv.setUint32(at, n, true);
-      wp += 4 + n;
-    },
+  // Value: 0 string, 1 u32, 2 false, 3 true, 4 none, 5 f64, 6 array (a count, then each value)
+  const val = () => {
+    switch (rd()) {
+      case 0: return rs();
+      case 1: return rd();
+      case 2: return false;
+      case 3: return true;
+      case 5: return f64[fp++];
+      case 6: { const a = new Array(rd()); for (let i = 0; i < a.length; i++) a[i] = val(); return a; }
+      default: return null;
+    }
   };
 
-  // Slot content belongs to the parent, so its route continues at the child's placeholder
-  const up = (cur) => {
-    const u = cur.__up;
-    return u !== undefined ? u : cur.parentNode;
+  // Directives: each element keeps its running ones by name
+  const stop = (h) => { if (typeof h === "function") h(); else h?.destroy?.(); };
+  const use = (n, name, v) => {
+    const hs = n.__uses ??= new Map(), h = hs.get(name);
+    if (h !== undefined && typeof h?.update === "function") { h.update(v); return; }
+    if (h !== undefined) stop(h);
+    const f = uses[name];
+    if (f === undefined) throw new Error(`shief: no directive ${name}`);
+    hs.set(name, f(n, v, ctx) ?? null);
+    using.add(n);
+  };
+  const unuse = (n) => {
+    if (n.__uses === undefined) return;
+    for (const h of n.__uses.values()) stop(h);
+    n.__uses = undefined;
+    using.delete(n);
   };
 
-  // Enclosing <For> instances, outermost first, as (list tag __l, slot __i); handler tags inside an instance are relative to it
-  const instancePath = (el) => {
-    let path = EMPTY_PATH;
-    for (let cur = el; cur != null && cur !== rootEl; cur = up(cur)) {
-      const i = cur.__i;
-      if (i !== undefined) {
-        if (path === EMPTY_PATH) path = [];
-        path.push(i, cur.__l);
+  // A bound value: 0 a text node's text, 1 attribute, 2 property, 3 style property, 4 class toggle, 5 directive,
+  // 6 all the text of an element (which has no text node until it has text). All but text come with a name.
+  const nameOf = (kind) => (kind === 0 || kind === 6 ? "" : rs());
+  const apply = (n, kind, name, v) => {
+    switch (kind) {
+      case 0: n.data = String(v); break;
+      case 1:
+        if (v === null || v === false) n.removeAttribute(name);
+        else n.setAttribute(name, v === true ? "" : String(v));
+        if (typeof v === "boolean" && typeof n[name] === "boolean") n[name] = v;
+        break;
+      case 2: n[name] = v; break;
+      case 3: if (v === null || v === "") n.style.removeProperty(name); else n.style.setProperty(name, String(v)); break;
+      case 5: use(n, name, v); break;
+      case 6: if (n.firstChild === null) n.textContent = String(v); else n.firstChild.data = String(v); break;
+      default: n.classList.toggle(name, v === true);
+    }
+  };
+
+  // A place: before an anchor node, or (top bit) at the end of an element. In MOUNT, LINK says the anchor is at
+  // the top level of a fragment, so the instance is the fragment's sibling: its route links up to the anchor
+  // (`__up`), which carries the fragment's (slot, tag). SIB says the node is a sibling instance in such a
+  // region: the new one links where that one does. Other ops ignore both.
+  const PARENT = 0x80000000, LINK = 0x40000000, SIB = 0x20000000, LINKS = LINK | SIB;
+  const place = (n, at) => {
+    if (at & PARENT) nodes[at & ~PARENT].appendChild(n);
+    else { const a = nodes[at]; a.parentNode.insertBefore(n, a); }
+  };
+  // An instance of a template of several nodes ("fragment") is the run of siblings from its first node to the
+  // one its `__e` names; anything else is one node. Moved or removed by its first node.
+  const move = (n, at) => {
+    const e = n.__e;
+    if (e === undefined) { place(n, at); return; }
+    for (let x = n; ; ) { const nx = x.nextSibling; place(x, at); if (x === e) break; x = nx; }
+  };
+  const detach = (n) => {
+    const e = n.__e;
+    if (e === undefined) { n.remove(); return; }
+    for (let x = n; ; ) { const nx = x.nextSibling; x.remove(); if (x === e) break; x = nx; }
+  };
+
+  // The way from a template's first node through the nodes it needs (`need`: their places in document order), worked
+  // out once: each step goes down to a first child (2) or up some levels (the count, from bit 2) and across to
+  // the next sibling, and keeps the node it reaches if it is needed (1). Parts with nothing needed are passed over.
+  const plan = (root, need) => {
+    const size = (n) => { let s = 1; for (let c = n.firstChild; c !== null; c = c.nextSibling) s += size(c); return s; };
+    const steps = [];
+    for (let n = root, i = 0, k = need[0] === 0 ? 1 : 0; k < need.length; ) {
+      let move = 2;
+      if (n.firstChild !== null && need[k] < i + size(n)) { n = n.firstChild; i++; }
+      else {
+        i += size(n);
+        for (move = 0; n.nextSibling === null; move += 4) n = n.parentNode;
+        n = n.nextSibling;
+      }
+      if (i === need[k]) { k++; move |= 1; }
+      steps.push(move);
+    }
+    return steps;
+  };
+  // The nodes a mounted template needs, numbered from `base`
+  const collect = (root, t, base) => {
+    let n = root;
+    if (t.root) nodes[base++] = n;
+    for (const step of t.steps) {
+      if (step & 2) n = n.firstChild;
+      else {
+        for (let up = step >> 2; up > 0; up--) n = n.parentNode;
+        n = n.nextSibling;
+      }
+      if (step & 1) nodes[base++] = n;
+    }
+  };
+
+  // After the ops' arguments come the node ids the flush frees, (base, count) pairs: the host drops them
+  const flush = (opPtr, opWords, u32Ptr, u32Len, f64Ptr, strPtr) => {
+    sync();
+    sPtr = strPtr >>> 0;
+    ap = u32Ptr >>> 2;
+    fp = f64Ptr >>> 3;
+    let oi = opPtr >>> 2;
+    const end = oi + (opWords >>> 0);
+    let count = 0;
+    while (oi < end) {
+      const word = u32[oi++];
+      for (let sh = 0; sh < 32; sh += 8) {
+        const op = (word >>> sh) & 0xFF;
+        if (op === 0) continue;
+        count++;
+        switch (op) {
+          case 1: { // DEFINE id html needs events binds
+            const id = rd(), t = doc.createElement("template"), html = rs(), svg = rd() !== 0;
+            t.innerHTML = svg ? `<svg>${html}</svg>` : html;
+            const need = new Array(rd());
+            for (let i = 0; i < need.length; i++) need[i] = rd();
+            // (slot, key, handler)*: an element's handlers for one type together, an array if several
+            const evs = [];
+            for (let n = rd(); n > 0; n--) {
+              // `keydown.enter.prevent`: the type, then modifiers: stop, prevent, or the one key that fires it
+              const slot = rd(), [type, ...mods] = rs().split("."), h = rd();
+              const keyName = mods.find((m) => m !== "stop" && m !== "prevent");
+              const hf = h | (mods.includes("stop") ? 1 << 30 : 0) | (mods.includes("prevent") ? 1 << 29 : 0);
+              const entry = keyName === undefined ? hf : { h: hf, key: keyName.toLowerCase() };
+              const key = "$" + type;
+              let at = 0;
+              while (at < evs.length && (evs[at] !== slot || evs[at + 1] !== key)) at += 3;
+              if (at === evs.length) evs.push(slot, key, entry);
+              else evs[at + 2] = [evs[at + 2], entry].flat();
+              listen(type);
+            }
+            // (slot, kind, name)*
+            const binds = [];
+            for (let n = rd(); n > 0; n--) { const slot = rd(), kind = rd(); binds.push(slot, kind, nameOf(kind)); }
+            // One node is cloned as it is; several are a fragment, cloned whole
+            const top = svg ? t.content.firstChild : t.content, multi = top.firstChild.nextSibling !== null;
+            let proto = top.firstChild;
+            if (multi) {
+              proto = top;
+              if (svg) { proto = doc.createDocumentFragment(); while (top.firstChild !== null) proto.appendChild(top.firstChild); }
+            }
+            tpls[id] = { proto, multi, root: need[0] === 0, steps: plan(multi ? proto.firstChild : proto, need), evs, binds };
+            break;
+          }
+          case 2: { // MOUNT tpl base place slot tag, then the template's bound values
+            const t = tpls[rd()], base = rd();
+            let at = rd(), up;
+            const slot = rd(), tag = rd();
+            if ((at & LINKS) !== 0) { const a = nodes[at & ~LINKS]; up = (at & LINK) !== 0 ? a : a.__up; at &= ~LINKS; }
+            const el = t.proto.cloneNode(true), { evs, binds } = t, first = t.multi ? el.firstChild : el;
+            collect(first, t, base);
+            for (let i = 0; i < evs.length; i += 3) nodes[base + evs[i]][evs[i + 1]] = evs[i + 2];
+            // Directives start once the element is in the page
+            let later = null;
+            for (let i = 0; i < binds.length; i += 3) {
+              const n = nodes[base + binds[i]], kind = binds[i + 1];
+              if (kind === 5) (later ??= []).push(n, binds[i + 2], val());
+              else apply(n, kind, binds[i + 2], val());
+            }
+            // Each top-level node names the instance, for routing events (and a reply to its first node)
+            if (t.multi) {
+              for (let c = first; c !== null; c = c.nextSibling) { c.__i = slot; c.__l = tag; if (up !== undefined) c.__up = up; }
+              first.__e = el.lastChild;
+            } else { el.__i = slot; el.__l = tag; if (up !== undefined) el.__up = up; }
+            place(el, at);
+            if (later !== null) for (let i = 0; i < later.length; i += 3) use(later[i], later[i + 1], later[i + 2]);
+            break;
+          }
+          case 3: detach(nodes[rd()]); break; // DETACH instance (by its first node)
+          case 8: { // CLEAR from node up to a place (an anchor stays)
+            const first = nodes[rd()], at = rd() & ~LINKS;
+            if (at & PARENT) {
+              const p = nodes[at & ~PARENT];
+              if (p.firstChild === first) p.textContent = "";
+              else for (let x = first; x !== null; ) { const nx = x.nextSibling; x.remove(); x = nx; }
+            } else {
+              const anchor = nodes[at], p = anchor.parentNode;
+              if (p.firstChild === first && p.lastChild === anchor) { p.textContent = ""; p.appendChild(anchor); }
+              else for (let x = first; x !== anchor; ) { const nx = x.nextSibling; x.remove(); x = nx; }
+            }
+            break;
+          }
+          case 4: move(nodes[rd()], rd() & ~LINKS); break; // INSERT instance (by its first node) at a place
+          case 5: { const n = nodes[rd()], kind = rd(); apply(n, kind, nameOf(kind), val()); break; } // SET
+          case 9: { // CALL id node flags fn args: a host function, called for the instance rooted at node
+            // flags: 1 it reports back at most once, 2 the app reads what it reports. A call that reports
+            // back or runs until cancelled is kept (with its cancel function, once it has one) while it waits.
+            const id = rd(), node = nodes[rd()], flags = rd(), name = rs(), fn = fns[name], args = val();
+            if (fn === undefined) throw new Error(`shief: no host function ${name}`);
+            if (flags !== 1) calls.set(id, null);
+            const done = (v, e) => {
+              if (!calls.has(id)) return;
+              if (flags & 1) calls.delete(id);
+              if (flags & 2) dispatch((id | REPLY) >>> 0, node, e, v);
+            };
+            const callCtx = Object.assign(Object.create(ctx), { node });
+            const r = fn(args, done, callCtx);
+            if (typeof r === "function") { if (calls.has(id)) calls.set(id, r); }
+            else if (r !== undefined) done(r);
+            break;
+          }
+          case 10: { const id = rd(); calls.get(id)?.(); calls.delete(id); break; } // CANCEL id
+          case 13: unuse(nodes[rd()]); break; // UNUSE node: stops its directives
+          case 12: { // STYLE css: the app's stylesheet
+            style = doc.createElement("style");
+            style.textContent = rs();
+            (doc.head ?? doc.body ?? rootEl.parentNode ?? rootEl).appendChild(style);
+            break;
+          }
+          default: throw new Error(`shief host: unknown op ${op}`);
+        }
       }
     }
-    if (path !== EMPTY_PATH) path.reverse();
-    return path;
+    for (const end = (u32Ptr >>> 2) + (u32Len >>> 0); ap < end; ) {
+      for (let i = rd(), last = i + rd(); i < last; i++) nodes[i] = null;
+    }
+    stats.flushes++;
+    stats.opCount += count;
   };
 
-  let crashed = false;
-  const failApp = (err) => {
-    crashed = true;
-    pending = null;
-    pendingEvents.length = 0;
-    if (options.onError) options.onError(err);
-    else if (options.onPanic) options.onPanic(String(err?.message ?? err));
-    else console.error("Shief runtime error:", err);
+  // Events: the nearest element with a handler for the type; route = (list tag, slot) of each
+  // enclosing list row, outermost first
+  let busy = false;
+  const queue = [];
+  let routeOff = 0, inPtr = 0, inCap = 0, wp = 0;
+  const ensure = (n) => {
+    if (wp + n > inCap) {
+      inPtr = wasm.shief_ingress_ensure(wp + n) >>> 0;
+      inCap = wasm.shief_ingress_cap() >>> 0;
+      sync();
+    }
   };
-  const fire = (tag, path, enc, v) => {
-    if (crashed || destroyed) return;
-    syncViews();
-    const n = path.length < 256 ? path.length : 256;
-    u32[routeOff] = n >>> 1;
-    for (let i = 0; i < n; i++) u32[routeOff + 1 + i] = path[i];
-    wp = 0;
-    if (enc !== null) enc(w, v);
+  const wStr = (s) => {
+    const max = s.length * 3;
+    ensure(4 + max);
+    const at = inPtr + wp, n = enc.encodeInto(s, u8.subarray(at + 4, at + 4 + max)).written;
+    dv.setUint32(at, n, true);
+    wp += 4 + n;
+  };
+  const wU32 = (v) => { ensure(4); dv.setUint32(inPtr + wp, v >>> 0, true); wp += 4; };
+  const wF64 = (v) => { ensure(8); dv.setFloat64(inPtr + wp, v, true); wp += 8; };
+  // Tagged as `val` reads: a string (0), a number or boolean (5, as f64) or anything else (4)
+  const wVal = (x) => {
+    if (typeof x === "string") { wU32(0); wStr(x); }
+    else if (typeof x === "number" || typeof x === "boolean") { wU32(5); wF64(Number(x)); }
+    else wU32(4);
+  };
+  // The route to the instance holding `el`: (list tag, slot) of each instance from the app's down to it, read off
+  // their top-level nodes; an instance linked up (`__up`) goes on from there. Null if `el` has left the page.
+  const routeTo = (el) => {
+    const path = [];
+    for (let c = el; c !== rootEl; ) {
+      if (c == null) return null;
+      const p = c.parentNode;
+      if (c.__i !== undefined) {
+        path.push(c.__i, c.__l);
+        if (c.__up !== undefined && p !== null) { c = c.__up; continue; }
+      }
+      c = p;
+    }
+    return path.reverse();
+  };
+  const setRoute = (path) => {
+    sync();
+    u32[routeOff] = path.length >>> 1;
+    for (let i = 0; i < path.length; i++) u32[routeOff + 1 + i] = path[i];
+  };
+  // The event being dispatched, for the readers: the DOM event, the element with the handler, the detail
+  const NONE = Object.freeze({});
+  let curE = NONE, curEl = null, curDetail;
+  // Handler h (or a reply, h with REPLY) on the instance holding `el`; `more` replies follow at once, so Lean
+  // holds the flush. An event is dropped if `el` has left the page; a reply goes to the app, which made no
+  // such call.
+  const fire = (h, el, e, detail, more) => {
+    const path = routeTo(el) ?? ((h & REPLY) !== 0 ? [] : null);
+    if (path === null) return;
+    setRoute(path);
+    curE = e ?? NONE; curEl = el; curDetail = detail;
     busy = true;
-    try {
-      wasm.shief_dispatch_event(tag);
-    } catch (err) {
-      failApp(err);
-    } finally {
-      busy = false;
-    }
+    try { wasm.shief_dispatch_event(h, more ? 1 : 0); } finally { busy = false; curE = NONE; curEl = null; curDetail = undefined; }
   };
+  // Reader `name` (ASCII, from Lean) on the event being dispatched: its values written for Lean, and their count
+  const read = (ptr, len) => {
+    sync();
+    let name = "";
+    for (let p = ptr >>> 0, end = p + (len >>> 0); p < end; p++) name += String.fromCharCode(u8[p]);
+    const f = reads[name];
+    if (f === undefined) throw new Error(`shief: no reader ${name}`);
+    const v = f(curE, curEl, ctx, curDetail);
+    wp = 0;
+    if (v === undefined || v === null) return 0;
+    if (!Array.isArray(v)) { wVal(v); return 1; }
+    for (let i = 0; i < v.length; i++) wVal(v[i]);
+    return v.length;
+  };
+  // Replies one after another are heard with one flush
   const drain = () => {
-    while (pendingEvents.length > 0 && !busy && !destroyed && !crashed) {
-      const [t, p, e, v] = pendingEvents.shift();
-      fire(t, p, e, v);
+    while (queue.length > 0 && !busy) {
+      const [h, el, e, detail] = queue.shift();
+      fire(h, el, e, detail, (h & REPLY) !== 0 && queue.length > 0 && (queue[0][0] & REPLY) !== 0);
     }
   };
-  const dispatch = (tag, path, enc, v) => {
-    if (crashed || destroyed) return;
-    if (busy) { pendingEvents.push([tag, path, enc, v]); return; }
-    fire(tag, path, enc, v);
+  // An event or a reply, queued while Lean runs
+  const dispatch = (h, el, e, detail) => {
+    if (dead) return;
+    if (busy) { queue.push([h, el, e, detail]); return; }
+    fire(h, el, e, detail, false);
     drain();
   };
-
-  let destroyed = false;
-  const resources = new Map();
-  const owned = new Map();
-  let curRes = null;
-  const endResource = (res) => {
-    res.alive = false;
-    resources.delete(res.id);
-    const set = owned.get(res.owner);
-    if (set !== undefined) {
-      set.delete(res);
-      if (set.size === 0) owned.delete(res.owner);
+  // Handler `h` of `el` hears `e` (a key handler, only its key): true if it stops the event there
+  const hear = (h, el, e) => {
+    if (typeof h === "object") {
+      if (String(e.key ?? "").toLowerCase() !== h.key) return false;
+      h = h.h;
+    }
+    if (h & (1 << 29)) e.preventDefault?.();
+    dispatch(h & 0x1FFFFFFF, el, e, e.detail);
+    if ((h & (1 << 30)) === 0) return false;
+    e.stopPropagation?.();
+    return true;
+  };
+  // Each element from the target up with a handler for the type gets the event, until one stops it. One
+  // listener per type, so the handler lookup sees one property name. An element that has left the page has no
+  // route (`fire`), so its events go nowhere.
+  const deliver = (key) => (e) => {
+    for (let el = e.target; el != null && el !== rootEl; el = el.parentNode) {
+      const entry = el[key];
+      if (entry === undefined) continue;
+      let stopped = false;
+      if (Array.isArray(entry)) for (let i = 0; i < entry.length; i++) stopped = hear(entry[i], el, e) || stopped;
+      else stopped = hear(entry, el, e);
+      if (stopped) return;
     }
   };
-  const stopResource = (res) => {
-    endResource(res);
-    if (res.cleanup !== null) {
-      try { res.cleanup(); } catch (err) { reportError(err); }
-    }
+  const listen = (type) => {
+    if (listening.has(type)) return;
+    const fn = deliver("$" + type);
+    listening.set(type, fn);
+    rootEl.addEventListener(type, fn, true);
   };
-  const reportError = (err) => {
-    if (options.onError) options.onError(err); else console.error("Shief host function:", err);
-  };
-
-  const deliverCallback = (owner, el, tag, enc, v) => {
-    if (destroyed || nodes[owner] !== el || el === undefined || !el.isConnected) return;
-    dispatch(tag, instancePath(el), enc, v);
-  };
-
-  const rt = {
-    doc,
-    nodes,
-    options,
-    stats,
-    SKIP,
-    cb(owner, tag, enc) {
-      const el = nodes[owner], res = curRes;
-      const emit = (v) => {
-        if (res === null || res.alive) deliverCallback(owner, el, tag, enc, v);
-      };
-      emit.end = (v) => {
-        if (res !== null) {
-          if (!res.alive) return;
-          endResource(res);
-        }
-        deliverCallback(owner, el, tag, enc, v);
-      };
-      return emit;
-    },
-    // Slot of the outermost <For> instance between `el` and `target`
-    instanceAt(target, el) {
-      let hit;
-      for (let cur = target; cur != null && cur !== el && cur !== rootEl; cur = up(cur)) {
-        if (cur.__i !== undefined) hit = cur.__i;
-      }
-      return hit;
-    },
-  };
-
-  const call = (ctx, fn, mode, owner) => {
-    const c = CALLS.get(fn);
-    if (c === undefined) throw new Error(`Shief host: unknown host function #${fn}`);
-    const res = mode !== 0 && mode !== QUERY ? { id: mode, owner, cleanup: null, alive: true } : null;
-    let r;
-    curRes = res;
-    try {
-      r = c.call(ctx, rt);
-    } catch (err) {
-      reportError(err);
-    } finally {
-      curRes = null;
-    }
-    if (mode === QUERY) {
-      wp = 0;
-      if (c.enc !== null && r !== undefined) c.enc(w, r);
-    } else if (res !== null && res.alive) {
-      if (typeof r === "function") res.cleanup = r;
-      resources.set(res.id, res);
-      let set = owned.get(owner);
-      if (set === undefined) owned.set(owner, (set = new Set()));
-      set.add(res);
-    }
-  };
-
-  const decodeShortAscii = (base, len) => {
-    let s = "";
-    for (let i = 0; i < len; i++) s += String.fromCharCode(u8[base + i]);
-    return s;
-  };
-
-
-
-  const shief_flush = (
-    opPtr, opWordLen, u32Ptr, u32Len, f64Ptr, f64Len, strPtr, strByteLen, strFlags
-  ) => {
-    let flushOps = 0;
-    const sPtr = strPtr >>> 0;
-    const sLen = strByteLen >>> 0;
-    const allAscii = (strFlags & 1) !== 0;
-
-    {
-      syncViews();
-      let opIdx = opPtr >>> 2;
-      const opEnd = opIdx + (opWordLen >>> 0);
-      let ap = u32Ptr >>> 2;
-      let fp = f64Ptr >>> 3;
-
-      let batchStr = null;
-      if (allAscii && sLen >= 128) {
-        batchStr = decoder.decode(u8.subarray(sPtr, sPtr + sLen));
-        stats.batchTextDecodes++;
-      }
-
-      const readAscii = (off, len) => {
-        if (batchStr !== null) return batchStr.slice(off, off + len);
-        if (len <= 24) {
-          stats.shortAsciiDecodes++;
-          return decodeShortAscii(sPtr + off, len);
-        }
-        stats.singleTextDecodes++;
-        return decoder.decode(u8.subarray(sPtr + off, sPtr + off + len));
-      };
-
-      const readUtf8 = (off, len) => {
-        stats.singleTextDecodes++;
-        return decoder.decode(u8.subarray(sPtr + off, sPtr + off + len));
-      };
-
-      // Bit 31 flags ASCII: test the mask, never `< 0` (Uint32Array is unsigned)
-      const readTaggedStr = (off, lenAndAscii) => {
-        const len = lenAndAscii & 0x7FFFFFFF;
-        return (lenAndAscii & 0x80000000) !== 0 ? readAscii(off, len) : readUtf8(off, len);
-      };
-
-      const ctx = {
-        doc,
-        nodes,
-        getTmpl,
-        getChunkTmpl,
-        readTaggedStr,
-        u32,
-        f64,
-        ap,
-        fp,
-      };
-
-      // 4 u8 opcodes per u32 word
-      while (opIdx < opEnd) {
-        const word = u32[opIdx++];
-        for (let shift = 0; shift < 32; shift += 8) {
-          const op = (word >>> shift) & 0xFF;
-          if (op === 0x00) continue; // OP_NOP
-          flushOps++;
-          switch (op) {
-            case 0x03: { // OP_MOUNT
-              const t = u32[ap++], p = u32[ap++], anc = u32[ap++];
-              const count = u32[ap++], flagsStride = u32[ap++], base = u32[ap++], hBase = u32[ap++];
-              ctx.ap = ap;
-              ctx.fp = fp;
-              MOUNT_BATCH[t](
-                ctx,
-                nodes[p],
-                anc === 0xFFFFFFFF ? null : nodes[anc],
-                count,
-                flagsStride,
-                base,
-                hBase
-              );
-              ap = ctx.ap;
-              fp = ctx.fp;
-              break;
-            }
-            case 0x19: { // OP_PATCH
-              const id = u32[ap++], el = nodes[u32[ap++]];
-              ctx.ap = ap;
-              ctx.fp = fp;
-              PATCH[id](ctx, el);
-              ap = ctx.ap;
-              fp = ctx.fp;
-              break;
-            }
-            case 0x14: { // OP_INSERT_BEFORE
-              const p = u32[ap++], n = u32[ap++], anc = u32[ap++];
-              nodes[p].insertBefore(nodes[n], anc === 0xFFFFFFFF ? null : nodes[anc]);
-              break;
-            }
-            case 0x15: nodes[u32[ap++]].remove(); break;
-            case 0x16: { // OP_FREE_NODES (base is the instance root, which owns its resources)
-              const base = u32[ap++], k = u32[ap++];
-              if (owned.size !== 0) {
-                const set = owned.get(base);
-                if (set !== undefined) for (const res of [...set]) stopResource(res);
-              }
-              for (let i = 0; i < k; i++) nodes[base + i] = null;
-              break;
-            }
-            case 0x17: { // OP_CLEAR_CHILDREN
-              const p = u32[ap++], base = u32[ap++], k = u32[ap++];
-              if (owned.size !== 0 && k !== 0) {
-                for (const [o, set] of [...owned]) {
-                  if (o >= base && o < base + k) for (const res of [...set]) stopResource(res);
-                }
-              }
-              nodes[p].textContent = "";
-              for (let i = 0; i < k; i++) nodes[base + i] = null;
-              break;
-            }
-            case 0x1A: { // OP_CALL
-              const fn = u32[ap++], mode = u32[ap++], owner = u32[ap++];
-              ctx.ap = ap;
-              ctx.fp = fp;
-              call(ctx, fn, mode, owner);
-              ap = ctx.ap;
-              fp = ctx.fp;
-              break;
-            }
-            case 0x1E: { // OP_CANCEL
-              const res = resources.get(u32[ap++]);
-              if (res !== undefined) stopResource(res);
-              break;
-            }
-            default:
-              throw new Error(`Shief host: unknown opcode 0x${op.toString(16)}`);
-          }
-        }
-      }
-
-      stats.flushes++;
-      stats.opCount += flushOps;
-      stats.lastFlushOps = flushOps;
-    }
-
-    if (options.onFlush) {
-      options.onFlush({
-        opCount: flushOps,
-        u32Len: u32Len >>> 0,
-        f64Len: f64Len >>> 0,
-        strByteLen: sLen,
-        allAscii,
-      });
-    }
-  };
+  // No listener for the type means no handler for it
+  ctx.emit = (el, type, detail) => listening.get(type)?.({ type, target: el, detail });
 
   const imports = {
     env: {
-      shief_flush,
+      shief_flush: flush,
+      shief_read: read,
       shief_panic: (ptr, len) => {
-        syncViews();
-        const p = ptr >>> 0;
-        const msg = decoder.decode(u8.subarray(p, p + (len >>> 0)));
-        if (options.onPanic) {
-          options.onPanic(msg);
-        } else {
-          console.error("Shief panic:", msg);
-        }
+        sync();
+        const msg = dec.decode(u8.subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0)));
+        if (options.onPanic) options.onPanic(msg); else console.error("Shief panic:", msg);
       },
-      ...(options.extraImports || {}),
     },
   };
-
-  let instance;
-  if (wasmSource instanceof WebAssembly.Module) {
-    instance = await WebAssembly.instantiate(wasmSource, imports);
-  } else if (wasmSource instanceof ArrayBuffer || ArrayBuffer.isView(wasmSource)) {
-    const res = await WebAssembly.instantiate(wasmSource, imports);
-    instance = res.instance;
-  } else if (typeof wasmSource === "string" || wasmSource instanceof URL) {
-    if (typeof WebAssembly.instantiateStreaming === "function") {
-      try {
-        const res = await WebAssembly.instantiateStreaming(fetch(wasmSource), imports);
-        instance = res.instance;
-      } catch {
-        const resp = await fetch(wasmSource);
-        if (!resp.ok) {
-          throw new Error(`Failed to fetch WASM (${resp.status}): ${wasmSource}`);
-        }
-        const bytes = await resp.arrayBuffer();
-        const res = await WebAssembly.instantiate(bytes, imports);
-        instance = res.instance;
-      }
-    } else {
-      const resp = await fetch(wasmSource);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch WASM (${resp.status}): ${wasmSource}`);
-      }
-      const bytes = await resp.arrayBuffer();
-      const res = await WebAssembly.instantiate(bytes, imports);
-      instance = res.instance;
-    }
-  } else {
-    throw new TypeError("mountShief: unsupported wasmSource");
-  }
-
-  wasm = instance.exports;
+  const src = typeof wasmSource === "string" || wasmSource instanceof URL
+    ? await (await fetch(wasmSource)).arrayBuffer() : wasmSource;
+  ({ instance: { exports: wasm } } = await WebAssembly.instantiate(src, imports));
   memory = wasm.memory;
-  syncViews();
-
+  sync();
   routeOff = (wasm.shief_route_ptr() >>> 0) >>> 2;
   inPtr = wasm.shief_ingress_ptr() >>> 0;
   inCap = wasm.shief_ingress_cap() >>> 0;
-
-  let pending = null;
-  let rafQueued = false;
-  const flushPending = () => {
-    if (pending === null) return;
-    const p = pending;
-    pending = null;
-    dispatch(p.tag, p.path, p.spec.enc, p.v);
-  };
-  const onFrame = () => { rafQueued = false; flushPending(); };
-
-  const deliver = (spec, el, tag, e) => {
-    let v;
-    if (spec.decode !== null) {
-      v = spec.decode(rt, e, el);
-      if (v === SKIP) return;
-    }
-    if (spec.coalesce !== null && raf !== null) {
-      if (pending !== null) {
-        if (pending.tag === tag && pending.el === el) v = spec.coalesce(pending.v, v);
-        else flushPending();
-      }
-      if (pending === null) pending = { tag, el, path: instancePath(el), spec, v };
-      else pending.v = v;
-      if (!rafQueued) { rafQueued = true; raf(onFrame); }
-      return;
-    }
-    flushPending(); // keep order: a pending move lands before the down/up/click that follows it
-    dispatch(tag, instancePath(el), spec.enc, v);
-  };
-
-  const listeners = [];
-  for (let i = 0; i < EVENTS.length; i++) {
-    const spec = EVENTS[i];
-    const hKey = "__h" + i;
-    const mKey = "__m" + i;
-    const applyMods = (el, e) => {
-      const m = el[mKey] ?? 0;
-      if ((m & 1) !== 0 && typeof e.preventDefault === "function") e.preventDefault();
-      if ((m & 2) !== 0 && typeof e.stopPropagation === "function") e.stopPropagation();
-      return m;
-    };
-    const handler = spec.bubbles
-      ? (e) => {
-          for (let el = e.target; el != null && el !== rootEl; el = el.parentNode) {
-            const tag = el[hKey];
-            if (tag !== undefined) {
-              const m = applyMods(el, e);
-              if (el.isConnected) deliver(spec, el, tag, e);
-              if ((m & 2) !== 0 || e.cancelBubble) return;
-            }
-          }
-        }
-      : (e) => {
-          const el = e.target;
-          const tag = el != null ? el[hKey] : undefined;
-          if (tag !== undefined && el.isConnected) {
-            applyMods(el, e);
-            deliver(spec, el, tag, e);
-          }
-        };
-    // Events that don't bubble still pass the root in the capture phase
-    const opts = { capture: !spec.bubbles, passive: spec.passive };
-    for (const type of spec.dom) {
-      rootEl.addEventListener(type, handler, opts);
-      listeners.push([rootEl, type, handler, opts]);
-    }
-  }
-
-  const destroy = () => {
-    destroyed = true;
-    pending = null;
-    pendingEvents.length = 0;
-    for (const res of [...resources.values()]) stopResource(res);
-    for (const [target, evtName, handler, opts] of listeners) {
-      if (typeof target.removeEventListener === "function") {
-        target.removeEventListener(evtName, handler, opts);
-      }
-    }
-    listeners.length = 0;
-    if (styleEl !== null && typeof styleEl.remove === "function") {
-      styleEl.remove();
-      styleEl = null;
-    }
-  };
-
   busy = true;
-  try {
-    wasm.shief_init(0);
-  } catch (err) {
-    failApp(err);
-  } finally {
-    busy = false;
-  }
+  try { wasm.shief_init(0); } finally { busy = false; }
   drain();
-  const flushInput = () => flushPending();
-  const isCrashed = () => crashed;
-  return { wasm, memory, nodes, stats, getTmpl, getChunkTmpl, destroy, flushInput, isCrashed };
+  // The dev server's client reloads the page when this app's wasm is rebuilt
+  const entry = typeof wasmSource === "string" ? { wasmUrl: wasmSource } : null;
+  if (entry !== null) (globalThis.__shiefApps ??= new Set()).add(entry);
+  const destroy = () => {
+    dead = true;
+    globalThis.__shiefApps?.delete(entry);
+    for (const c of calls.values()) c?.();
+    calls.clear();
+    for (const n of [...using]) unuse(n);
+    for (const [type, fn] of listening) rootEl.removeEventListener(type, fn, true);
+    listening.clear();
+    style?.remove();
+    rootEl.textContent = "";
+  };
+  return { wasm, memory, nodes, stats, destroy };
 }

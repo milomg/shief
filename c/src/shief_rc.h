@@ -26,3 +26,14 @@ LEAN_EXPORT __attribute__((noinline)) void lean_inc_n(lean_object * o, size_t n)
 LEAN_EXPORT __attribute__((noinline)) void lean_inc_ref(lean_object * o);
 LEAN_EXPORT __attribute__((noinline)) void lean_dec_ref(lean_object * o);
 LEAN_EXPORT __attribute__((noinline)) void lean_inc_ref_n(lean_object * o, size_t n);
+
+// V8 lowers `memory.copy` to a runtime call costing ~5 ns however short the copy; the strings
+// that labels and the wire move are mostly under 32 bytes, which 8-byte moves copy in ~1.5 ns.
+static inline __attribute__((always_inline)) void shief_copy(void * dst, const void * src, size_t n) {
+    if (n > 64u) { __builtin_memcpy(dst, src, n); return; }
+    unsigned char * d = (unsigned char *)dst;
+    const unsigned char * s = (const unsigned char *)src;
+    while (n >= 8u) { uint64_t x; __builtin_memcpy(&x, s, 8); __builtin_memcpy(d, &x, 8); d += 8; s += 8; n -= 8u; }
+    while (n > 0u) { *d++ = *s++; n--; }
+}
+

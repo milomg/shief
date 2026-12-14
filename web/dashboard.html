@@ -11,13 +11,11 @@
   </style>
 </head>
 <body>
-  <p><a href="./index.html">Benchmark</a> · <a href="./todo.html">Counter &amp; Todo</a> · <strong>Dashboard</strong> · <a href="./whiteboard.html">Whiteboard</a></p>
+  <p><a href="./index.html">Benchmark</a> · <strong>Dashboard</strong> · <a href="./whiteboard.html">Whiteboard</a></p>
   <div id="main"></div>
   <script type="module">
-    import { mountShief } from "./shief-host.js";
-    window.__shiefDash = await mountShief("../dist/shief_dashboard.wasm", document.getElementById("main"), "../dist/dashboard-manifest.js", {
-      onPanic: (msg) => console.error("Shief panic:", msg),
-    });
+    import { mount } from "./shief-host.js";
+    window.__shiefDash = await mount("../dist/shief_dashboard.wasm", document.getElementById("main"));
   </script>
 </body>
 </html>

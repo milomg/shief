@@ -1,148 +1,140 @@
-import Shief.Compiler.Host
-import Shief.Json
+import Shief.App
+import Shief.Http
+
+/-! Host calls for apps: HTTP, storage, history, timers, frames, keys and elements; and what the standard
+directives, readers and calls report. The host side is `web/shief-std.js`. What a call reports arrives
+as an event on the instance that made it, its values in `Ev.detail`, so the same accessors serve events and
+calls (`Ev.size` for `use:measure` and `measure`); the rest read the host's `reads` by name (`ev.files`). A call names an element by a CSS selector scoped to the calling component
+(or the app); a directive (`use:focus`, `use:measure`) acts on its own element. -/
 
 namespace Shief
 
-def Mods.shift : UInt32 := 1
-def Mods.ctrl  : UInt32 := 2
-def Mods.alt   : UInt32 := 4
-def Mods.meta  : UInt32 := 8
+structure Size where
+  w : Float
+  h : Float
+  deriving Inhabited, BEq
 
-def Buttons.primary   : UInt32 := 1
-def Buttons.secondary : UInt32 := 2
-def Buttons.middle    : UInt32 := 4
+/-- What `use:measure` sends with its `size` event, and what `measure` reports. -/
+def Ev.size (e : Ev) : Size := let d := e.detail; ⟨Arg.numAt d 0, Arg.numAt d 1⟩
 
-structure Pointer where
-  -- x, y: relative to the element declaring the handler
-  x       : Float
-  y       : Float
-  clientX : Float
-  clientY : Float
-  buttons : UInt32
-  mods    : UInt32
-  id      : UInt32
-  deriving Inhabited, HostRepr
+/-- A file from a drop or a file input (`ev.files`), kept by the host until `readText` reads it. -/
+structure FileInfo where
+  handle : UInt32
+  name   : String
+  type   : String
+  size   : Float
+  deriving Inhabited, BEq
 
-structure Wheel where
-  x    : Float
-  y    : Float
-  dx   : Float
-  dy   : Float
-  mods : UInt32
-  deriving Inhabited, HostRepr
+/-- A drop's or a file input's files (reader `files`). -/
+def Ev.files (e : Ev) : Array FileInfo := Id.run do
+  let d := e.read "files"
+  let mut out := #[]
+  for i in [0:d.size / 4] do
+    out := out.push { handle := (Arg.numAt d (4 * i)).toUInt32, name := Arg.strAt d (4 * i + 1),
+                      type := Arg.strAt d (4 * i + 2), size := Arg.numAt d (4 * i + 3) }
+  return out
 
-structure Key where
-  key  : String
-  mods : UInt32
-  deriving Inhabited, HostRepr
+/-- The element's scroll offsets, content size and visible size (reader `scroll`). -/
+structure Scroll where
+  top        : Float
+  left       : Float
+  width      : Float
+  height     : Float
+  viewWidth  : Float
+  viewHeight : Float
+  deriving Inhabited, BEq
 
-@[inline] def Pointer.shift (p : Pointer) : Bool := p.mods &&& Mods.shift != 0
-@[inline] def Pointer.ctrlOrMeta (p : Pointer) : Bool := p.mods &&& (Mods.ctrl ||| Mods.meta) != 0
-@[inline] def Wheel.ctrlOrMeta (w : Wheel) : Bool := w.mods &&& (Mods.ctrl ||| Mods.meta) != 0
-@[inline] def Key.shift (k : Key) : Bool := k.mods &&& Mods.shift != 0
-@[inline] def Key.ctrlOrMeta (k : Key) : Bool := k.mods &&& (Mods.ctrl ||| Mods.meta) != 0
+def Ev.scroll (e : Ev) : Scroll :=
+  let d := e.read "scroll"
+  ⟨Arg.numAt d 0, Arg.numAt d 1, Arg.numAt d 2, Arg.numAt d 3, Arg.numAt d 4, Arg.numAt d 5⟩
 
-structure Header where
-  name  : String
-  value : String
-  deriving Inhabited, BEq, HostRepr
+/-- A paste's or a drop's plain text (reader `text`). -/
+def Ev.text (e : Ev) : String := e.readStr "text"
 
-structure Request where
-  url         : String
-  method      : String := "GET"
-  body        : String := ""
-  contentType : String := ""
-  headers     : Array Header := #[]
-  deriving Inhabited, HostRepr
+/-- The target field's selection, start and end (reader `selection`). -/
+def Ev.selection (e : Ev) : UInt32 × UInt32 :=
+  let d := e.read "selection"
+  ((Arg.numAt d 0).toUInt32, (Arg.numAt d 1).toUInt32)
 
-def Request.get (url : String) : Request := { url }
+/-- One click, input or change: when the app's listeners started and finished with it, and what it cost. -/
+structure Interaction where
+  type    : String
+  target  : String
+  start   : Float
+  done    : Float
+  flushes : UInt32
+  ops     : UInt32
+  deriving Inhabited
 
-def Request.post (url body : String) (contentType := "text/plain; charset=utf-8") : Request :=
-  { url, method := "POST", body, contentType }
+def Ev.interaction (e : Ev) : Interaction :=
+  let d := e.detail
+  ⟨Arg.strAt d 0, Arg.strAt d 1, Arg.numAt d 2, Arg.numAt d 3, (Arg.numAt d 4).toUInt32, (Arg.numAt d 5).toUInt32⟩
 
-def Request.jsonPost (url : String) (payload : Json) : Request :=
-  { url, method := "POST", body := payload.render, contentType := "application/json" }
+/-- A request as arguments: url, method, body, content type, then each header's name and value. -/
+def Request.args (r : Request) : Array Arg :=
+  r.headers.foldl (fun a h => a.push h.name |>.push h.value) #[r.url, r.method, r.body, r.contentType]
 
-def Request.withHeader (req : Request) (name value : String) : Request :=
-  { req with headers := req.headers.push { name, value } }
+/-- What `fetch` reports: status, body, header count, then each header's name and value. -/
+def Ev.response (e : Ev) : Response := Id.run do
+  let d := e.detail
+  let mut headers := #[]
+  for i in [0:(Arg.numAt d 2).toUInt32.toNat] do
+    headers := headers.push { name := Arg.strAt d (3 + 2 * i), value := Arg.strAt d (4 + 2 * i) }
+  return { status := (Arg.numAt d 0).toUInt32, body := Arg.strAt d 1, headers }
 
-def Request.withBearer (req : Request) (token : String) : Request :=
-  req.withHeader "Authorization" ("Bearer " ++ token)
+def Ev.location (e : Ev) : Location := let d := e.detail; { pathname := Arg.strAt d 0, search := Arg.strAt d 1, hash := Arg.strAt d 2 }
 
-structure Response where
-  -- status 0: request failed (`body` is the error message)
-  status  : UInt32
-  body    : String
-  headers : Array Header := #[]
-  deriving Inhabited, HostRepr
+/-- What `storageGet` reports: the stored string, if there is one. -/
+def Ev.stored (e : Ev) : Option String := match e.detail[0]? with | some (Arg.str s) => some s | _ => none
 
-def Response.ok (r : Response) : Bool := r.status >= 200 && r.status < 300
+/-- What `onFrame` and `nextFrame` report: the frame's time. -/
+def Ev.time (e : Ev) : Float := e.num 0
 
-def Response.header? (r : Response) (name : String) : Option String :=
-  let target := name.toLower
-  (r.headers.find? (fun h => h.name.toLower == target)).map (·.value)
+section
+variable {μ : Type}
 
-def Response.json (r : Response) : Except String Json := Json.parse r.body
+/-- Sends `req`; `k` gets the response (status 0 if it failed). Kept running under a key, a new key aborts it. -/
+def fetch (req : Request) (k : Response → μ) : Call μ := { fn := "fetch", args := req.args, reply := some fun e => some (k e.response) }
 
-structure Location where
-  pathname : String := "/"
-  search   : String := ""
-  hash     : String := ""
-  deriving Inhabited, BEq, HostRepr
+def storageGet (key : String) (k : Option String → μ) : Call μ :=
+  { fn := "storageGet", args := #[key], reply := some fun e => some (k e.stored) }
 
-namespace Location
+def storageSet (key value : String) : Call μ := { fn := "storageSet", args := #[key, value] }
 
-def segments (loc : Location) : Array String :=
-  ((loc.pathname.splitOn "/").filter (!·.isEmpty)).toArray
+def pushState (url : String) : Call μ := { fn := "pushState", args := #[url] }
 
-def queryParam? (loc : Location) (key : String) : Option String :=
-  let q := if loc.search.startsWith "?" then (loc.search.drop 1).toString else loc.search
-  let pairs := q.splitOn "&"
-  pairs.findSome? fun p =>
-    match p.splitOn "=" with
-    | [k, v] => if k == key then some v else none
-    | [k] => if k == key then some "" else none
-    | _ => none
+def getLocation (k : Location → μ) : Call μ := { fn := "getLocation", reply := some fun e => some (k e.location) }
 
-end Location
+/-- Every time the user goes back or forward: `k` gets the new location. -/
+def onPopState (k : Location → μ) : Call μ := { fn := "onPopState", reply := some fun e => some (k e.location) }
 
-namespace On
+/-- Sends the instance `m` once the event at hand is done with: how an `on!` arm changes state. -/
+def send (m : μ) : Call μ := { fn := "send", reply := some fun _ => some m }
 
-shief_event click : Unit on "click"
-shief_event dblclick : Pointer := pointer on "dblclick"
-shief_event input : String := value on "input"
-shief_event change : String := value on "change"
-shief_event check : Bool := checked on "change"
-shief_event keydown : Key := key on "keydown"
-shief_event keyup : Key := key on "keyup"
-shief_event submit : Unit := preventDefault on "submit"
-shief_event focus : Unit on "focus" with bubbles := false
-shief_event blur : Unit on "blur" with bubbles := false
-shief_event pointerdown : Pointer := pointer on "pointerdown"
-shief_event pointermove : Pointer := pointer on "pointermove" with passive := true, coalesce := latest
-shief_event pointerup : Pointer := pointer on "pointerup" "pointercancel"
-shief_event wheel : Wheel := wheel on "wheel" with coalesce := sumWheel
+def after (ms : UInt32) (m : μ) : Call μ := { fn := "after", args := #[.num ms.toFloat], reply := some fun _ => some m }
+def every (ms : UInt32) (m : μ) : Call μ := { fn := "every", args := #[.num ms.toFloat], reply := some fun _ => some m }
 
-end On
+/-- Every animation frame, with its time. -/
+def onFrame (k : Float → μ) : Call μ := { fn := "onFrame", reply := some fun e => some (k e.time) }
+def nextFrame (k : Float → μ) : Call μ := { fn := "nextFrame", reply := some fun e => some (k e.time) }
 
-host_fn fetch (req : Request) (done : Callback Response) : Handle
-host_fn after (ms : UInt32) (done : Callback Unit) : Handle
-host_fn every (ms : UInt32) (tick : Callback Unit) : Handle
-/-- Each animation frame's timestamp (ms, the `performance.now()` clock). Without
-`requestAnimationFrame` (Node) it never fires. -/
-host_fn onFrame (tick : Callback Float) : Handle
-/-- Once, at the next animation frame: `performance.now()` when its callbacks run. -/
-host_fn nextFrame (done : Callback Float) : Handle
-host_fn onKeyDown (cb : Callback Key) : Handle
-host_fn onKeyUp (cb : Callback Key) : Handle
-host_fn focus (el : NodeRef) : Unit
-host_fn capturePointer (el : NodeRef) (pointerId : UInt32) : Unit
-host_fn getLocation : Location
-host_fn pushState (url : String) : Unit
-host_fn replaceState (url : String) : Unit
-host_fn onPopState (cb : Callback Location) : Handle
-host_fn storageGet (key : String) : Option String
-host_fn storageSet (key : String) (val : String) : Unit
-host_fn storageRemove (key : String) : Unit
+/-- Keys pressed on the page, except while typing in a field: `k` gets the `keydown` event (`ev.key`,
+`ev.mods`). -/
+def onKeyDown (k : Ev → μ) : Call μ := { fn := "onKeyDown", reply := some fun e => some (k e) }
+
+def onInteraction (k : Interaction → μ) : Call μ :=
+  { fn := "onInteraction", reply := some fun e => some (k e.interaction) }
+
+def focus (sel : String) : Call μ := { fn := "focus", args := #[sel] }
+def measure (sel : String) (k : Size → μ) : Call μ :=
+  { fn := "measure", args := #[sel], reply := some fun e => some (k e.size) }
+/-- Reads file `f` as text. -/
+def readText (f : FileInfo) (k : String → μ) : Call μ :=
+  { fn := "readText", args := #[.num f.handle.toFloat], reply := some fun e => some (k (e.str 0)) }
+
+/-- Keeps sending pointer `id`'s events to the element until it is released. -/
+def capturePointer (sel : String) (id : UInt32) : Call μ := { fn := "capturePointer", args := #[sel, .num id.toFloat] }
+
+end
 
 end Shief

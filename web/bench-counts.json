@@ -1,0 +1,48 @@
+{
+ "table": {
+  "create 1k": [1000, 1],
+  "replace 1k": [1001, 1],
+  "update every 10th": [100, 1],
+  "select row": [1, 1],
+  "swap rows": [2, 1],
+  "remove row": [1, 1],
+  "append 1k": [1000, 1],
+  "clear 1k": [1, 1],
+  "create 10k": [10000, 1]
+ },
+ "grid": {
+  "create 100x20": [4100, 1],
+  "update all": [4000, 1],
+  "show, next arm": [8000, 1],
+  "sort by rank": [86, 1],
+  "insert 10 mid": [410, 1],
+  "remove every other": [55, 1],
+  "narrow to half": [550, 1],
+  "widen back": [1100, 1],
+  "clear": [1, 1]
+ },
+ "tree": {
+  "create 1365": [1366, 1],
+  "select 1": [1, 1],
+  "select 1025": [2, 1],
+  "select 1281": [2, 1],
+  "select 1345": [2, 1],
+  "select 1361": [2, 1],
+  "select 1365": [2, 1],
+  "rename a leaf": [1, 1],
+  "remount": [1366, 1],
+  "clear": [1, 1]
+ },
+ "interaction": {
+  "2000 row clicks": [2400, 2020],
+  "drag 1k shapes": [10001, 11]
+ },
+ "effects": {
+  "create 500": [500, 1],
+  "start 500": [500, 1],
+  "stop 500": [500, 1],
+  "start 500 again": [500, 1],
+  "20 bursts of 100 replies": [4000, 40],
+  "dispose 500 running": [501, 1]
+ }
+}
