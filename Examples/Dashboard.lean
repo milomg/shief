@@ -38,7 +38,7 @@ def view : View Model Msg := html! s =>
   </main>
 
 initialize App.run {
-  init := fun _ => {}, update, view
+  init := {}, update, view
   : App Model Msg } (css := "
 #dash { background: #fff; border-radius: 10px; padding: 24px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
 #dash > div { margin-top: 16px; }" ++ Counter.css ++ badgeCss ++ TodoList.css)

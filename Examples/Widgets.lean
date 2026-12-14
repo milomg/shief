@@ -113,8 +113,8 @@ def panel (heading : σ → String) (isOpen : σ → Bool) (fold : σ → μ) (t
 
 /-- The items of a list, each shown by `item` with the part of the state it reads, `part s x`, and a count;
 `empty` when there are none. (A row's state is worked out from the item and `s`, so items are compared
-with `==` to skip unchanged rows.) -/
-def dataList {α δ κ : Type} [BEq κ] [Hashable κ] [BEq α] [BEq δ]
+by `PropsEq` to skip unchanged rows.) -/
+def dataList {α δ κ : Type} [BEq κ] [Hashable κ] [PropsEq α] [PropsEq δ]
     (items : σ → Array α) (key : α → κ) (part : σ → α → δ) (empty : σ → String) (item : View (α × δ) μ) :
     View σ μ := html! s =>
   <div class="data-list">

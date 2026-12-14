@@ -178,7 +178,7 @@ def view : View Model Msg := html! s =>
   </main>
 
 initialize App.run {
-  init := fun _ => {}, update, view
+  init := {}, update, view
   -- The session for every page; where it starts, history as it navigates and is followed back and forward, the
   -- role saved, and the lock remembered as it turns on and off
   on := session.provide (·.session) ++ on! s =>

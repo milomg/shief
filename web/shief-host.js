@@ -36,6 +36,9 @@ export async function mount(wasmSource, rootEl, options = {}) {
   const stats = { flushes: 0, opCount: 0 };
   // What host functions get: the options, and the app's root, document and stats
   const ctx = Object.assign(Object.create(options), { root: rootEl, document: doc, stats });
+  // What one call gets: ctx, and the node of the instance that made it (one shape for every call)
+  function CallCtx(node) { this.node = node; }
+  CallCtx.prototype = ctx;
   let wasm, memory, buf, u32, u8, f64, dv;
   const sync = () => {
     if (memory.buffer !== buf) {
@@ -264,8 +267,7 @@ export async function mount(wasmSource, rootEl, options = {}) {
               if (flags & 1) calls.delete(id);
               if (flags & 2) dispatch((id | REPLY) >>> 0, node, e, v);
             };
-            const callCtx = Object.assign(Object.create(ctx), { node });
-            const r = fn(args, done, callCtx);
+            const r = fn(args, done, new CallCtx(node));
             if (typeof r === "function") { if (calls.has(id)) calls.set(id, r); }
             else if (r !== undefined) done(r);
             break;

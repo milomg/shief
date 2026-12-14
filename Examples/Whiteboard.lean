@@ -306,7 +306,7 @@ def view : View Model Msg := html! s =>
   </main>
 
 initialize App.run {
-  init := fun _ => {}, update, view
+  init := {}, update, view
   on := on! _ =>
     | msg (.down _ e) => capturePointer "#canvas" e.pointer
     | while true      => onKeyDown .key

@@ -28,7 +28,7 @@ def view : View UInt32 Msg := html! n =>
     <button type="button" on:click={.reset}>"Reset"</button>
   </div>
 
-initialize App.run { init := fun _ => 0, update, view : App UInt32 Msg }
+initialize App.run { init := 0, update, view : App UInt32 Msg }
 
 end Counter
 ```
@@ -57,7 +57,10 @@ end Counter
   the keys at which two of them differ. `import Shief.Table` has two, a `Map` and a `ZSet` (keys with
   counts, put together with `+` and `-`). A changed one shares all but a path with the one before, so
   finding where they differ costs what changed, not what is there; anything else with the two functions
-  is a table too. Contexts and tables are libraries: the core knows of neither.
+  is a table too. Contexts and tables are libraries: the core knows of neither. They are built on
+  `Wire`, what a component runs beside its view, which any library can use: a hook that takes
+  something in before a step and lets go of it as the component goes, or one that offers something
+  to what the component mounts, before and after its nodes are patched.
 - **Effects:** `on` also says which host calls (`fetch`, storage, history, timers, focus, …) each step
   makes (joined to any contexts with `++`), written with `on!` as events and the calls each sets off: `mount`, `unmount`, a message
   (`msg pat`), a condition turning on or off (`posedge c`, `negedge c`), or any value that changed,

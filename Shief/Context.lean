@@ -3,9 +3,9 @@ import Shief.App
 /-!
 # Contexts: a value read from a component above, whole or at a key
 
-Nothing here is known to the core. It is built on what the core gives any instance: something to run beside
-its view (`Wire`), what is offered where it is mounted (`ambient`), and an entry it ends as it goes
-(`Reader`).
+Nothing here is known to the core. It is built on what the core gives any machine: hooks beside its view
+(`Wire`), each started with what is offered above the machine and how to wake it, and what it offers to what it
+mounts (`ambient`).
 
 A component provides a value for a `Context` (`k.provide`); those below read it whole (`k.read`) or at a key
 (`k.take`). What makes a value readable at a key is `Table`: what it says at a key, and the keys at which two
@@ -15,6 +15,20 @@ one.
 -/
 
 namespace Shief
+
+/-- An entry a machine keeps where it follows something at a key: the key's hash, and how to wake the machine.
+It ends (`gone`) as the machine goes or follows at another key. -/
+structure Reader where
+  hash : UInt32
+  wake : BaseIO Unit
+
+/-- The hash of no key (`hashOf` keeps 30 bits). -/
+private def noKey : UInt32 := 0xFFFF_FFFF
+
+/-- An entry that has ended: it no longer keeps the machine. -/
+def Reader.gone : Reader := ⟨noKey, pure ()⟩
+
+@[inline] def Reader.live (r : Reader) : Bool := r.hash != noKey
 
 /-- Those following something, each at a key (by its hash). They are added to `fresh`, and `index` moves them
 to `rows`, which has them by hash, so that telling a key looks at one row. -/
@@ -31,7 +45,7 @@ def new : BaseIO Readers := IO.mkRef {}
 /-- Adds a reader at the key with hash `hash`, to be run (`wake`) when that key is told, from the next `index`
 on. Those gone are dropped as the list doubles. -/
 def add (rs : Readers) (hash : Nat) (wake : BaseIO Unit) : BaseIO (IO.Ref Reader) := do
-  let r ← IO.mkRef { hash := hash.toUInt32, live := true, wake }
+  let r ← IO.mkRef { hash := hash.toUInt32, wake }
   let st ← rs.swap {}
   let us := st.fresh
   let us ← if us.size ≥ 16 && us.size &&& (us.size - 1) == 0 then us.filterM fun r => return (← r.get).live else pure us
@@ -58,7 +72,7 @@ def tell (rs : Readers) (h : UInt32) : BaseIO Unit := do
   let rows := (← rs.get).rows
   for r in (rows[h.toNat % rows.size]?).getD #[] do
     let r ← r.get
-    if r.live && r.hash == h then r.wake
+    if r.hash == h then r.wake
 
 end Readers
 
@@ -91,7 +105,7 @@ it reads changes; nothing between the two has to know. Made once, by
 `initialize theme : Context Theme ← Context.new {}`. -/
 structure Context (α : Type) where
   private mk ::
-  private id    : UInt32
+  private id    : Nat
   default       : α
   /-- Where a provider found among what is offered leaves its source. -/
   private found : IO.Ref (Option (Source α))
@@ -108,13 +122,13 @@ def new (default : α) : BaseIO (Context α) := do
 /-- The component's state follows `get v p`, `v` being the context's value and `p` the component's props; it
 is told when the key with hash `at p` is. -/
 @[nospecialize] private def follow [PropsEq β] (k : Context α) («at» : π → Nat) (get : α → π → β) (set : β → σ → σ) :
-    Wire (π × σ) ν := #[fun env again (x, ws) => do
+    Wire (π × σ) ν := #[fun env wake (x, hs) => do
   let some src ← (env.findRev? (·.1 == k.id)).bindM fun (_, put) => do put; k.found.swap none
-    | return ((x.1, set (get k.default x.1) x.2), ws)
+    | return ((x.1, set (get k.default x.1) x.2), hs)
   let b := get (← src.value.get) x.1
   let seen ← IO.mkRef b
-  -- Its entry among the source's readers. Only the entry holds what it runs (which holds the instance)
-  let told ← IO.mkRef (← src.readers.add («at» x.1) again)
+  -- Its entry among the source's readers. Only the entry holds the waker (which holds the machine)
+  let told ← IO.mkRef (← src.readers.add («at» x.1) wake)
   let pull x := do
     -- Given another key, it leaves its entry for one at that key
     let r ← told.get
@@ -124,7 +138,7 @@ is told when the key with hash `at p` is. -/
     if PropsEq.eq b (← seen.get) then return x
     seen.set b
     return (x.1, set b x.2)
-  return ((x.1, set b x.2), ws.push (.reads pull told))]
+  return ((x.1, set b x.2), hs.push (.pull pull do (← told.get).set .gone))]
 
 /-- The component's state follows what the context says at `key p`, `p` being its props: `set b s` is the state
 with `b` in it. It is told of a change at that key only, and the state changes only when what it reads does (by
@@ -139,7 +153,7 @@ with `b` in it. It is told of a change at that key only, and the state changes o
 /-- Everything in the component's view reads `value x` for the context, `x` being what the component sees.
 After a step, those reading at a key where the value differs from before are told, then those reading it
 whole. -/
-@[nospecialize] def provide [Table α κ β] [Hashable κ] (k : Context α) (value : χ → α) : Wire χ ν := #[fun _ _ (x, ws) => do
+@[nospecialize] def provide [Table α κ β] [Hashable κ] (k : Context α) (value : χ → α) : Wire χ ν := #[fun _ _ (x, hs) => do
   let src : Source α := { value := ← IO.mkRef (value x), readers := ← Readers.new }
   ambient.modify (·.push (k.id, k.found.set (some src)))
   let changed ← IO.mkRef #[]
@@ -147,7 +161,7 @@ whole. -/
     let v := value x
     let keys := Table.diff (← src.value.swap v) v
     unless keys.isEmpty do
-      changed.modify (· ++ keys)
+      changed.set keys
       -- Those reading by now are told after the step; any the step mounts will have read `v`
       src.readers.index
   let tell := do
@@ -155,7 +169,7 @@ whole. -/
     unless keys.isEmpty do
       for k in keys do src.readers.tell (hashOf k).toUInt32
       src.readers.tell whole.toUInt32
-  return (x, ws.push (.gives push tell))]
+  return (x, hs.push (.around push tell))]
 
 end Context
 

@@ -10,7 +10,7 @@ open Shief Examples.Widgets
 
 inductive Node where
   | mk (id : UInt32) (name : String) (kids : Array Node)
-  deriving Inhabited, BEq
+  deriving Inhabited
 
 def Node.id : Node → UInt32 | .mk id _ _ => id
 def Node.name : Node → String | .mk _ n _ => n
@@ -107,7 +107,6 @@ partial def outline (_ : Unit) : View (Node × UInt32) Msg := html! p =>
 /-- One root, picked by the app: what it is given changes while the selection does not. -/
 def pinned : Component Node Bool Unit Msg where
   init _ := false
-  update _ _ b := b
   on := selected.take (·.id) fun on _ => on
   view := html! (node, on) => <span id="pinned" class:active={on}>{node.name}</span>
 
@@ -131,7 +130,7 @@ def view : View Model Msg := html! s =>
   </main>
 
 initialize App.run {
-  init := fun _ => {}, update, view
+  init := {}, update, view
   on := selected.provide (fun s => s.marks + .one s.sel) ++ notes.provide (·.notes) : App Model Msg }
 
 end Examples.Tree

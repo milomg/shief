@@ -31,7 +31,7 @@ def view : View Model Msg := html! s =>
     <button type=\"button\" on:click={.reset}>\"Reset\"</button>
   </div>
 
-initialize App.run { init := fun _ => {}, update, view : App Model Msg }
+initialize App.run { init := {}, update, view : App Model Msg }
 
 end Playground
 "
@@ -117,7 +117,7 @@ def view : View Model Msg := html! s =>
   </div>
 
 initialize App.run {
-  init := fun _ => {}, update, view
+  init := {}, update, view
   on := on! s =>
     | mount       => fetch (.get "/api/playground/source") .loaded
     | s.compiles  => fetch (.post "/api/playground/compile" s.source "text/x-lean") .compiled

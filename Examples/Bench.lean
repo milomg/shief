@@ -111,6 +111,6 @@ def view : View Model Msg := html! s =>
     </table>
   </div>
 
-initialize App.run { init := fun _ => {}, update, view : App Model Msg }
+initialize App.run { init := {}, update, view : App Model Msg }
 
 end Examples.Bench

@@ -216,7 +216,9 @@ private unsafe def sameImpl {α : Type} (a b : α) : Bool := ptrAddrUnsafe a == 
 @[implemented_by sameImpl] def same {α : Type} (_ _ : α) : Bool := false
 
 /-- Equality used to skip updating a row, a mounted view or a component: pointer identity first, then `==`
-when available, recursing into pairs so tuple props like `(id, item)` skip when unchanged. -/
+when available, recursing into pairs so tuple props like `(id, item)` skip when unchanged. A derived `==` does
+not look at identity, so for a tree (a type that contains itself) it walks whole unchanged subtrees: leave
+`BEq` off such a type, or give it a `PropsEq` of its own. -/
 class PropsEq (α : Type) where
   eq : α → α → Bool
 
@@ -719,9 +721,14 @@ and some come, matched by key. -/
   let (placed, next) ← placeMiddle t (l.part v) still tag src rows items a ol nl before next
   return done placed next
 
-/-- The row with slot `slot`, looked for from the first. -/
+/-- The row with slot `slot`, when it is not where the first row's slot puts it: rows after any that went or
+came keep their distance to the last, so it is likely this far from the last; failing that, looked for from the
+first. -/
 @[nospecialize] private def findSlot {ρ σ : Type} [Rooted ρ σ] (rows : @& Array ρ) (slot : UInt32) : Option ρ :=
-  rows.find? (Rooted.slot · == slot)
+  let n := rows.size.toUInt32
+  match rows[(n - 1 - (rows.back?.map Rooted.slot |>.getD 0) + slot).toNat]?.filter (Rooted.slot · == slot) with
+  | some r => some r
+  | none => rows.find? (Rooted.slot · == slot)
 
 /-- What a list does for every one of its rows, or whenever its state changes, is compiled here, for the list
 (so it calls its loops as they are, not through `l.runs`); the rest is `Rows.update`. -/
@@ -780,88 +787,117 @@ structure Call (μ : Type) where
 /-- `c` kept running under `key`: a new key restarts it. -/
 def Call.as {μ : Type} (c : Call μ) (key : String) : Call μ := { c with key }
 
-/-- The next id, for a host call or a context. -/
-initialize nextCall : IO.Ref UInt32 ← IO.mkRef 1
+/-- The next id, for a host call or a context: a `Nat`, which costs nothing to keep or pass (a `UInt32` held in
+a structure or passed to a closure is a heap object on wasm32). -/
+initialize nextCall : IO.Ref Nat ← IO.mkRef 1
 
 /-- What is offered to whatever is being mounted or updated, innermost last: an id (`nextCall`) for what is
 offered, and an action by which the one offering it hands it over (how is between the two). -/
-abbrev Env := Array (UInt32 × BaseIO Unit)
+abbrev Env := Array (Nat × BaseIO Unit)
 
 initialize ambient : IO.Ref Env ← IO.mkRef #[]
 
-/-- An entry an instance keeps where it follows something outside it: `wake` has the instance take in what is
-said there now, and `hash` is for whoever holds the entry (the key the instance follows at). Not `live` once
-the instance has gone, or follows at another key. -/
-structure Reader where
-  hash : UInt32
-  live : Bool
-  wake : BaseIO Unit
+/-- The calls a machine has out: those without a key that wait for their one reply, the newest first (replies
+come mostly in the order the calls were made, so from the end), and those running under a key. -/
+structure Out (ν : Type) where
+  once : Array (Nat × (Ev → Option ν)) := #[]
+  kept : Array (Nat × Call ν) := #[]
 
-/-- An entry that has ended. -/
-def Reader.gone : Reader := ⟨0, false, pure ()⟩
+/-- What runs beside a mounted machine's view at a point of its life. Its hooks run in the order they were added:
+- `pull`, for something it follows: `f` before a step that came from outside it (what its parent gives changed,
+  or it was woken) takes what it sees to what it sees with that taken in, and `stop` runs as it goes (it lets go
+  of whatever it holds there, such as how to wake the machine);
+- `around`, before its nodes are patched for a step (given what it is about to show), and after;
+- `calls`, its host calls, kept in `out`: `settle` makes them as it is mounted, after each step and as it goes
+  (given the step's message, if any, what it saw before, `none` as it is mounted, and what it sees now, `none` as
+  it goes), and `answer` makes a reply to one of them a message. The machine's first node and a call's id are
+  passed as `Nat`s, which a closure takes without an allocation. (Both come from `on!`, so that an app that makes
+  no calls has no code for them.) -/
+inductive Hook (χ ν : Type) where
+  | pull (f : χ → BaseIO χ) (stop : BaseIO Unit)
+  | around (before : χ → BaseIO Unit) (after : BaseIO Unit)
+  | calls (out : IO.Ref (Out ν)) (settle : IO.Ref (Out ν) → Nat → Option ν → Option χ → Option χ → BaseIO Unit)
+    (answer : IO.Ref (Out ν) → Nat → Ev → BaseIO (Option ν))
 
-/-- What a mounted instance runs beside its view. For something it follows: `pull` takes it in before each
-step, and `told` is the instance's entry there, ended as the instance goes. For something it offers to what it
-mounts: `push` is given what the instance sees before its nodes are patched, and `tell` runs after. For its
-host calls: `settle` makes them after each step (given the instance, the message, what was seen before and
-what is seen now, `none` as it is mounted or goes), `reply` makes a reply to one of them a message. -/
-inductive Wired (χ ν : Type) where
-  | reads (pull : χ → BaseIO χ) (told : IO.Ref (IO.Ref Reader))
-  | gives (push : χ → BaseIO Unit) (tell : BaseIO Unit)
-  | calls (out : IO.Ref (Array (UInt32 × Call ν))) (settle : IO.Ref (Array (UInt32 × Call ν)) → Inst χ ν → Option ν → Option χ → Option χ → BaseIO Unit)
-    (reply : IO.Ref (Array (UInt32 × Call ν)) → Nat → Ev → BaseIO (Option ν))
-
-/-- What an instance runs beside its view (`on!`, and a context's `read`, `take` and `provide` in
-`Shief/Context.lean`), joined with `++`: each is started as the instance is mounted, given the providers
-above it (`Env`) and what to run to have the instance take in what it follows; it takes what the instance
-sees to what it sees with that, and adds what it runs beside it. -/
-abbrev Wire (χ ν : Type) := Array (Env → BaseIO Unit → χ × Array (Wired χ ν) → BaseIO (χ × Array (Wired χ ν)))
+/-- What a machine runs beside its view (`on!`, and a context's `read`, `take` and `provide` in
+`Shief/Context.lean`), joined with `++`: each is started as the machine is mounted, given what is offered above
+it and how to wake it (it runs its `pull` hooks and is shown again if what it sees changed); it takes what the
+machine sees to what it sees with that, and adds its hooks. Whatever keeps the waker drops it in `stop`, so as
+not to keep the machine. -/
+abbrev Wire (χ ν : Type) := Array (Env → BaseIO Unit → χ × Array (Hook χ ν) → BaseIO (χ × Array (Hook χ ν)))
 
 /-! ### Host calls -/
 
 /-- A host reply's tag: the call's id with this bit set. -/
 def REPLY : UInt32 := 0x8000_0000
 
-/-- Makes the call for the instance at `base`: the host sends what it reports to that node, so a reply takes an
-event's route. A call that reports back or runs until cancelled is kept, in `out` and by the host (flags: 1 it
-reports at most once, 2 its reports are read). -/
-@[noinline] private def call {ν : Type} (out : IO.Ref (Array (UInt32 × Call ν))) (base : NodeId) (c : Call ν) : BaseIO Unit := do
+/-- Makes the call for the instance at `base`, and gives its id: the host sends what it reports to that node, so
+a reply takes an event's route (flags: 1 it reports at most once, 2 its reports are read). -/
+@[noinline] private def call {ν : Type} (base : Nat) (c : Call ν) (flags : UInt32) : BaseIO Nat := do
   let id ← nextCall.modifyGet fun n => (n, n + 1)
-  let flags : UInt32 := (if c.key.isEmpty then 1 else 0) ||| (if c.reply.isSome then 2 else 0)
-  if flags != 1 then out.modify (·.push (id, c))
-  op 9; u32 id; u32 base.raw; u32 flags; str c.fn; Value.write c.args
+  op 9; u32 id.toUInt32; u32 base.toUInt32; u32 flags; str c.fn; Value.write c.args
+  return id
+
+/-- Cancels the calls `xs[i..]`. -/
+private partial def cancel {α : Type} (xs : @& Array (Nat × α)) (i : Nat) : BaseIO Unit := do
+  if let some (id, _) := xs[i]? then op 10; u32 id.toUInt32; cancel xs (i + 1)
 
 /-- Makes the calls without a key, cancels the running ones whose key `calls` no longer lists and starts
 those it lists that are not running. As the instance goes (`gone`), every call still out is cancelled,
 and what the last calls report is not heard: no one is left to hear it. -/
-@[noinline] private def settle {ν : Type} (out : IO.Ref (Array (UInt32 × Call ν))) (base : NodeId) (calls : Array (Call ν))
-    (gone : Bool) : BaseIO Unit := do
+@[noinline] def settle {ν : Type} (out : IO.Ref (Out ν)) (base : Nat) (calls : Array (Call ν)) (gone : Bool) :
+    BaseIO Unit := do
   -- Nothing to make, and nothing out that this could cancel
-  if calls.isEmpty && (← out.get).all (fun (_, o) => !gone && o.key.isEmpty) then return
-  for c in calls do
-    if c.key.isEmpty then call out base (if gone then { c with reply := none } else c)
-  let keep ← (← out.get).filterM fun (id, o) => do
-    if !gone && (o.key.isEmpty || calls.any (·.key == o.key)) then return true
-    op 10; u32 id
-    return false
-  out.set keep
-  if gone then return
-  for c in calls do
-    unless c.key.isEmpty || keep.any (·.2.key == c.key) do call out base c
+  if calls.isEmpty then
+    let o ← out.get
+    if o.kept.isEmpty && (!gone || o.once.isEmpty) then return
+  modifyRef out fun o => do
+    let mut once := #[]
+    for c in calls do
+      if c.key.isEmpty then
+        match c.reply, gone with
+        | some r, false => once := once.push (← call base c 3, r)
+        | _, _ => discard <| call base c 1
+    if gone then
+      cancel o.once 0
+      cancel o.kept 0
+      return {}
+    let mut kept ← o.kept.filterM fun (id, k) => do
+      if calls.any (·.key == k.key) then return true
+      op 10; u32 id.toUInt32
+      return false
+    for c in calls do
+      unless c.key.isEmpty || kept.any (·.2.key == c.key) do
+        kept := kept.push (← call base c (if c.reply.isSome then 2 else 0), c)
+    return { once := if once.isEmpty then o.once else once.reverse ++ o.once, kept }
 
-/-- What the reply to call `id` in `out` says, if it is still out (and kept while it may say more). -/
-@[noinline] private def answer {ν : Type} (out : IO.Ref (Array (UInt32 × Call ν))) (id : Nat) (ev : Ev) : BaseIO (Option ν) := do
-  let id := id.toUInt32
-  let calls ← out.get
-  let some (_, c) := calls.find? (·.1 == id) | return none
-  if c.key.isEmpty then out.set (calls.filter (·.1 != id))
-  return c.reply.bind (· ev)
+/-- Where in `xs[0, i)` the call `id` is, looked for from the end. -/
+private partial def indexOf {α : Type} (xs : @& Array (Nat × α)) (id : Nat) : Nat → Option Nat
+  | 0 => none
+  | i + 1 => match xs[i]? with | some (j, _) => if j == id then some i else indexOf xs id i | none => none
+
+/-- What the reply to call `id` in `out` says, if it is still out: one without a key is no longer out. -/
+@[noinline] def answer {ν : Type} (out : IO.Ref (Out ν)) (id : Nat) (ev : Ev) : BaseIO (Option ν) := do
+  let o ← out.get
+  if let some i := indexOf o.once id o.once.size then
+    let r := o.once[i]?
+    out.modify fun o => { o with once := (o.once.swapIfInBounds i (o.once.size - 1)).pop }
+    return match r with | some (_, r) => r ev | none => none
+  match indexOf o.kept id o.kept.size >>= (o.kept[·]?) with
+  | some (_, c) => return match c.reply with | some r => r ev | none => none
+  | none => return none
+
+/-- The hook that makes the calls `settle` works out. -/
+@[noinline] def On.callsAt {χ ν : Type}
+    (settle : IO.Ref (Out ν) → Nat → Option ν → Option χ → Option χ → BaseIO Unit) (_ : Env) (_ : BaseIO Unit)
+    (xh : χ × Array (Hook χ ν)) : BaseIO (χ × Array (Hook χ ν)) := do
+  return (xh.1, xh.2.push (.calls (← IO.mkRef {}) settle answer))
 
 /-- The host calls `f` says each step makes and keeps running, given the message that caused it (if any),
 what was seen before (`none` as it is mounted) and what is seen now (`none` as it goes). Written with `on!`;
-inlined there, so that `f` is not a closure. -/
+inlined there, so that `f` is inlined into the one closure that settles every instance's calls. -/
 @[inline] def On.calls {χ ν : Type} (f : Option ν → Option χ → Option χ → Array (Call ν)) : Wire χ ν :=
-  #[fun _ _ (x, ws) => do return (x, ws.push (.calls (← IO.mkRef #[]) (fun out i m o n => settle out i.base (f m o n) n.isNone) answer))]
+  #[On.callsAt fun out base m o n => settle out base (f m o n) n.isNone]
 
 /-! What else `on!` (`Shief/On.lean`) is made of. -/
 namespace On
@@ -900,7 +936,7 @@ messages `ν` stay with it; `emit` says what one sends on to the parent, as a `�
 itself updates only this instance. Its calls report back to it, and stop when it goes. -/
 structure Component (π σ ν μ : Type) where
   init   : π → σ
-  update : ν → π → σ → σ
+  update : ν → π → σ → σ := fun _ _ s => s
   /-- What a message sends on to the parent, given the state before it. -/
   emit   : ν → π → σ → Option μ := fun _ _ _ => none
   view   : View (π × σ) ν
@@ -909,7 +945,7 @@ structure Component (π σ ν μ : Type) where
   on     : Wire (π × σ) ν := #[]
 
 instance {π σ ν μ : Type} [Inhabited σ] : Inhabited (Component π σ ν μ) :=
-  ⟨{ init := fun _ => default, update := fun _ _ s => s, view := default }⟩
+  ⟨{ init := fun _ => default, view := default }⟩
 
 /-- What runs where a component or the app is mounted. `χ` is all its view sees: `init` makes it from what
 the parent gives, `given` takes in a change to that (the same if that changes nothing), `update` a message.
@@ -923,8 +959,13 @@ structure Machine (π χ ν μ : Type) where
   /-- What it follows beside its view (`on!`, `k.read`, `k.take`, `k.provide`), joined with `++`. -/
   on      : Wire χ ν := #[]
 
-/-- An app: a machine with nothing above it (`App.run`). -/
-abbrev App (σ μ : Type) := Machine Unit σ μ Empty
+/-- An app (`App.run`): the state it starts with, how a message changes it, its view, and what it runs beside
+its view. -/
+structure App (σ μ : Type) where
+  init   : σ
+  update : μ → σ → σ
+  view   : View σ μ
+  on     : Wire σ μ := #[]
 
 /-- `c` given `props s` where the parent's state is `s`, what it emits wrapped by `msg`. -/
 def Component.machine {ρ π σ ν μ μ' : Type} [PropsEq π] (c : Component π σ ν μ) (props : ρ → π) (msg : μ → μ') :
@@ -941,11 +982,11 @@ structure Comp (π χ ν μ : Type) where
   k : Machine π χ ν μ
   t : Tpl χ ν
 
-/-- What a mounted machine keeps: its instance, what it runs beside it, and the providers in force for what it
-mounts (those above it and its own). -/
+/-- What a mounted machine keeps: its instance, its hooks, and what is offered to what it mounts (what is
+offered above it and what it offers). -/
 structure Cell (χ ν : Type) where
   inst  : Inst χ ν
-  wired : Array (Wired χ ν) := #[]
+  hooks : Array (Hook χ ν) := #[]
   env   : Env := #[]
 
 /-- A mounted component: its first node and slot, the parent's state it last saw, and what it keeps, which its
@@ -959,27 +1000,29 @@ structure Running (π χ ν : Type) where
 namespace Cell
 variable {π χ ν μ : Type} (cell : IO.Ref (Cell χ ν))
 
-/-- The instance now sees `new` instead of `old`, after message `m` if any: what it provides follows, then its
-nodes, then the components reading what it provides and its calls. -/
+/-- The instance now sees `new` instead of `old`, after message `m` if any: its hooks before its nodes are
+patched, its nodes, and its hooks after, with what it offers in force. -/
 @[noinline] private def step (t : Tpl χ ν) (m : Option ν) (old new : χ) : BaseIO Unit := do
   let st ← cell.get
+  let hooks := st.hooks
+  let base := st.inst.base.raw.toNat
   let outer ← ambient.swap st.env
-  for w in st.wired do if let .gives push _ := w then push new
-  let inst ← st.inst.update t new
-  cell.set { st with inst }
-  for w in st.wired do
-    match w with
-    | .gives _ tell => tell
-    | .calls out settle _ => settle out inst m (some old) (some new)
+  for h in hooks do if let .around before _ := h then before new
+  -- Taken out of the cell meanwhile, so that it and its instance are changed in place
+  modifyRef cell fun st => return { st with inst := ← st.inst.update t new }
+  for h in hooks do
+    match h with
+    | .around _ after => after
+    | .calls out settle _ => settle out base m (some old) (some new)
     | _ => pure ()
   ambient.set outer
 
-/-- Takes in what the instance is given, if anything, and what the contexts it reads say now. -/
+/-- Takes in what the instance is given, if anything, and what its `pull` hooks take in. -/
 @[noinline] private def refresh (k : Machine π χ ν μ) (t : Tpl χ ν) (p : Option π) : BaseIO Unit := do
   let st ← cell.get
   let old := st.inst.last
   let mut x := match p with | some p => k.given p old | none => old
-  for w in st.wired do if let .reads pull _ := w then x ← pull x
+  for h in st.hooks do if let .pull f _ := h then x ← f x
   if same x old then return
   step cell t none old x
 
@@ -989,37 +1032,37 @@ own, and only what it emits goes on up. -/
   let st ← cell.get
   -- Past the end of the route the tag is the event's own: a handler here, or a reply to a call from here
   let tag ← In.levelTag
-  let m ← if tag &&& REPLY == 0 then st.inst.dispatch t ev else st.wired.findSomeM? fun | .calls out _ reply => reply out (tag ^^^ REPLY).toNat ev | _ => pure none
+  let m ← if tag &&& REPLY == 0 then st.inst.dispatch t ev else st.hooks.findSomeM? fun | .calls out _ answer => answer out (tag ^^^ REPLY).toNat ev | _ => pure none
   let some msg := m | return none
   let old := st.inst.last
   step cell t m old (k.update msg old)
   return k.emit msg old
 
-/-- Has what runs beside the instance see it go (its calls cancelled, its readers stopped), then takes it down. -/
+/-- Has the hooks see the instance go, then takes it down. -/
 @[noinline] private def dispose (t : Tpl χ ν) (detach : Bool) : BaseIO Unit := do
   let st ← cell.get
-  for w in st.wired do
-    match w with
-    | .reads _ told => do (← told.get).set .gone
-    | .calls out settle _ => settle out st.inst none (some st.inst.last) none
+  for h in st.hooks do
+    match h with
+    | .pull _ stop => stop
+    | .calls out settle _ => settle out st.inst.base.raw.toNat none (some st.inst.last) none
     | _ => pure ()
   st.inst.dispose t detach
 
-/-- Mounts the machine: what it sees takes in the contexts it reads; what it mounts is under those it
-provides as well. -/
+/-- Mounts the machine: its wires start, given what is offered above it and how to wake it, and what it sees
+is what they make of it; what it mounts sees what they offer. -/
 @[noinline] private def mount (k : Machine π χ ν μ) (t : Tpl χ ν) (p : π) (place : NodeId) (slot tag : UInt32) :
     BaseIO (Running π χ ν) := do
   let x := k.init p
-  let cell ← IO.mkRef { inst := ⟨NodeId.none, 0, x, #[]⟩ : Cell χ ν }
+  let cell ← IO.mkRef { inst := ⟨NodeId.none, slot, x, #[]⟩ : Cell χ ν }
   let outer ← ambient.get
-  let (x, wired) ← if k.on.isEmpty then pure (x, #[]) else
-    let again := refresh cell k t none
-    k.on.foldlM (fun a w => w outer again a) (x, .mkEmpty k.on.size)
+  let (x, hooks) ← if k.on.isEmpty then pure (x, #[]) else
+    let wake := refresh cell k t none
+    k.on.foldlM (fun a w => w outer wake a) (x, .mkEmpty k.on.size)
   let env ← ambient.get
   let inst ← Inst.mount t x place slot tag
-  cell.set { inst, wired, env }
+  cell.set { inst, hooks, env }
   ambient.set outer
-  for w in wired do if let .calls out settle _ := w then settle out inst none none (some x)
+  for h in hooks do if let .calls out settle _ := h then settle out inst.base.raw.toNat none none (some x)
   return { base := inst.base, slot, last := p, cell }
 
 end Cell
@@ -1046,7 +1089,8 @@ initialize onEvent : IO.Ref (Ev → Bool → BaseIO Unit) ← IO.mkRef fun _ _ =
 def App.run {σ μ : Type} (app : App σ μ) (css : String := "") : BaseIO Unit :=
   onInit.set fun root => do
     unless css.isEmpty do op 12; str css
-    let c : Comp Unit σ μ Empty := { k := app, t := ← compile app.view }
+    let k : Machine Unit σ μ Empty := { init := fun _ => app.init, update := app.update, view := app.view, on := app.on }
+    let c : Comp Unit σ μ Empty := { k, t := ← compile app.view }
     let r ← Mount.mount c () ⟨root.raw ||| PARENT⟩ 0 0
     OpBuf.flush
     -- `more`: more replies follow at once, so the flush waits for them

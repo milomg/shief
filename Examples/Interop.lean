@@ -318,7 +318,7 @@ def css : String := "
 .interop .drop { padding: 16px; border: 2px dashed #bbb; }"
 
 initialize App.run {
-  init := fun _ => {}, update, view
+  init := {}, update, view
   on := on! s =>
     | msg (.enter _)    => focus ".name"
     | msg .measure      => measure ".box" .measured

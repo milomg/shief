@@ -89,7 +89,6 @@ def Tree.sel (t : Tree) : UInt32 :=
 /-- A tree node: reads whether it is selected and its depth into its state, provides its children's depth. -/
 partial def tnode (_ : Unit) : Component TNode (Bool × UInt32) Unit Unit where
   init _ := (false, 0)
-  update _ _ s := s
   on := picked.take (·.id) (fun on s => (on, s.2)) ++ depth.read (fun v s => (s.1, v)) ++ depth.provide fun (_, s) => s.2 + 1
   view := html! (node, s) =>
     <li class="tn" class:sel={s.1} data-id={node.id} data-depth={s.2}>
@@ -192,7 +191,6 @@ def gridView : View (Array GRow) Msg := html! g =>
 /-- Provides the selection to the tree; the root remounts when the epoch changes. -/
 def treeHost : Component Tree Unit Unit Msg where
   init _ := ()
-  update _ _ s := s
   on := picked.provide (.one ·.1.sel)
   view := html! (t, _) =>
     <ul id="t"><For each={t.roots} key={k.id} as=k><Mount component={tnode ()} key={t.epoch} props={k}/></For></ul>
@@ -220,7 +218,7 @@ def view : View Model Msg := html! s =>
   </main>
 
 initialize App.run {
-  init := fun _ => {}, update, view
+  init := {}, update, view
   on := on! _ =>
     | msg .hBurst => Array.replicate 100 (send .hGot)
   : App Model Msg }

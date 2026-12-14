@@ -181,6 +181,6 @@ def view : View Model Msg := html! s =>
     <Mount view={lists}/>
   </main>
 
-initialize App.run { init := fun _ => {}, update, view : App Model Msg }
+initialize App.run { init := {}, update, view : App Model Msg }
 
 end Examples.Nested

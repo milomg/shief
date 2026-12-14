@@ -19,7 +19,7 @@ import { dirname, resolve, join } from "node:path";
 import { mockEnv, installWasmClock, clock } from "./harness.mjs";
 import { scenarios as workloads, expect } from "./bench-scenarios.mjs";
 
-const dist = resolve(dirname(fileURLToPath(import.meta.url)), "../dist");
+const dist = process.env.SHIEF_DIST ?? resolve(dirname(fileURLToPath(import.meta.url)), "../dist");
 const args = process.argv.slice(2);
 const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
 const jsonOut = flag("--json"), compareWith = flag("--compare"), filter = flag("--filter"), allSteps = args.includes("--steps");

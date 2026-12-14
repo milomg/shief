@@ -137,6 +137,10 @@ suites.push(() => {
       const after = kids(tbody);
       assert(app.stats.opCount - o0 === 2, `ops ${app.stats.opCount - o0}`);
       assert(after[1] === before[998] && after[998] === before[1] && after[0] === before[0] && after[999] === before[999], "swapped nodes");
+      for (const i of [998, 1]) {
+        click(benchRow(kids(tbody)[i]).aSelect);
+        assert(kids(tbody)[i].classList.contains("danger"), `select swapped row ${i}`);
+      }
       click($("#swaprows"));
       assert(kids(tbody)[1] === before[1], "swapped back");
     }],
@@ -149,6 +153,12 @@ suites.push(() => {
       const f0 = app.stats.flushes;
       click(aRemove);
       assert(app.stats.flushes === f0 && count(tbody) === 999, "detached click ignored");
+      // Rows after the removed one sit a row before where they were mounted: a click still finds its row
+      for (const i of [998, 500, 10, 9, 0]) {
+        click(benchRow(kids(tbody)[i]).aSelect);
+        const danger = kids(tbody).filter((r) => r.classList.contains("danger"));
+        assert(danger.length === 1 && danger[0] === kids(tbody)[i], `select row ${i} after removal`);
+      }
     }],
     ["append 1,000", ({ app, $ }) => {
       const tbody = $("#tbody"), before = kids(tbody);
