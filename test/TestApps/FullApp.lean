@@ -171,8 +171,7 @@ initialize App.run {
     | msg (.go _ url)  => pushState url
     | msg (.setRole r) => storageSet "role" r
     | while true       => onPopState .located
-    | posedge s.locked => storageSet "locked" "yes"
-    | negedge s.locked => storageSet "locked" "no"
+    | s.locked         => storageSet "locked" (if s.locked then "yes" else "no")
   : App Model Msg } (css := ".full-app { display: grid; }\n.badge { font-weight: bold; }")
 
 end TestApps.FullApp

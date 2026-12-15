@@ -361,7 +361,7 @@ initialize App.run {
   on := (on! s =>
     | msg (.enter _)    => focus ".name"
     | msg .measure      => measure ".box" .measured
-    | msg (.dropped fs) => fs.map fun f => readText f (.read f.name)
+    | msg (.dropped fs) => fs.map fun f => (readText f (.read f.name)).as f.name
     | while true        => s.timers.map fun t => (every 1000 (.tick t.id)).as s!"tick/{t.id}")
     ++ jsWire
   : App Model Msg } (css := css)

@@ -4,8 +4,6 @@ import Shief.Effect
 declare_syntax_cat shiefEvent (behavior := symbol)
 syntax (priority := high) &"mount" : shiefEvent
 syntax (priority := high) &"unmount" : shiefEvent
-syntax (priority := high) &"posedge " term : shiefEvent
-syntax (priority := high) &"negedge " term : shiefEvent
 syntax (priority := high) &"msg " term : shiefEvent
 syntax (priority := high) "while " term : shiefEvent
 syntax term : shiefEvent
@@ -21,8 +19,6 @@ def fires (pat : Term) (ev : TSyntax `shiefEvent) : MacroM Term := do
   match ev with
   | `(shiefEvent| mount) => `(Option.isNone o)
   | `(shiefEvent| unmount) => `(Option.isNone n)
-  | `(shiefEvent| posedge $c) => `(Shief.On.rose o n fun x => match x with | $pat => ($c : Bool))
-  | `(shiefEvent| negedge $c) => `(Shief.On.rose o n fun x => match x with | $pat => !($c : Bool))
   | `(shiefEvent| msg $_) | `(shiefEvent| while $_) => Macro.throwErrorAt ev "`msg` and `while` stand alone in an arm"
   | _ =>
     match ev with
@@ -39,7 +35,7 @@ macro_rules
     for arm in arms do
       match arm with
       | `(shiefOnArm| | $evs,* => $body) =>
-        let adding : Term := ⟨mkNode choiceKind #[← `(Array.push acc $body), ← `(Shief.On.append acc $body)]⟩
+        let adding : Term := ⟨mkNode choiceKind #[← `(Shief.On.add acc $body), ← `(Shief.On.addAll acc $body)]⟩
         let alone ← match evs.getElems with
           | #[ev] => match ev with
             | `(shiefEvent| msg $p) =>
@@ -73,5 +69,5 @@ macro_rules
       | some cur => let acc : Array (Shief.Call _) := #[]; $out
       | none => #[])
 
-example : Shief.Wire (Nat × Nat) Unit := on! (a, b) => | posedge a > b => #[]
+example : Shief.Wire (Nat × Nat) Unit := on! (a, b) => | (a > b : Bool) => #[]
 

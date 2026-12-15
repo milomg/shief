@@ -622,7 +622,7 @@ suites.push(() => {
     ["use:measure sent the box's size once mounted", ({ $ }) => {
       assert(Math.abs(Number(text($(".box-w"))) - boxWidth) < 0.01, `box ${text($(".box-w"))}, measured ${boxWidth}`);
     }],
-    ["a drop's files, read by name, then their text", async ({ $ }) => {
+    ["a drop's files, read by name, then their text; keys in a msg arm cancel nothing", async ({ $ }) => {
       const items = () => { const out = []; for (let li = $(".files").firstChild; li !== null; li = li.nextSibling) out.push(text(li)); return out.join("|"); };
       const ok = fire($(".drop"), "drop", { files: [["a.txt", "abc"], ["b.txt", "xy"]] });
       assert(!ok, "default prevented");
@@ -1054,13 +1054,13 @@ suites.push(() => {
       assert(text($("#inner-hits")) === "2" && text($("#outer-hits")) === "1", "bubble");
       assert(click($("#doc-link")) === false, "prevent");
       assert(text($("#link-hits")) === "1" && $("#doc-link").getAttribute("href") === "https://example.com/docs", "href");
-      assert(!storageMap.has("locked"), "no edge yet");
+      assert(!storageMap.has("locked"), "no change yet");
       click($("#lock-toggle"));
       assert($("#locked-btn").disabled === true && $("#locked-btn").hasAttribute("disabled") && text($("#lock-edges")) === "1", "locked");
-      assert(storageMap.get("locked") === "yes", "on! posedge");
+      assert(storageMap.get("locked") === "yes", "on! change, locked");
       click($("#lock-toggle"));
       assert($("#locked-btn").disabled === false && text($("#unlock-edges")) === "1", "unlocked");
-      assert(storageMap.get("locked") === "no", "on! negedge");
+      assert(storageMap.get("locked") === "no", "on! change, unlocked");
     }],
     ["state through components in a list", ({ $, $$ }) => {
       click($("#recolor-btn"));

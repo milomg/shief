@@ -77,12 +77,14 @@ variable {χ α μ : Type}
   | some o, some n => f o != f n
   | _, _ => false
 
-@[inline] def rose (o n : Option χ) (f : χ → Bool) : Bool :=
-  match o, n with
-  | some o, some n => !f o && f n
-  | _, _ => false
-
 @[noinline] def append (acc calls : Array (Call μ)) : Array (Call μ) := if acc.isEmpty then calls else acc ++ calls
+
+/-- Arms other than `while` start each call once. A key keeps a call only while every update
+emits it again, which only a `while` arm does, so these arms drop it. -/
+@[noinline] def add (acc : Array (Call μ)) (c : Call μ) : Array (Call μ) :=
+  acc.push (if c.key.isEmpty then c else { c with key := "" })
+
+@[noinline] def addAll (acc calls : Array (Call μ)) : Array (Call μ) := calls.foldl add acc
 
 @[noinline] def auto (tag : String) (c : Call μ) : Call μ := if c.key.isEmpty then { c with key := tag } else c
 

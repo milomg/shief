@@ -42,13 +42,13 @@ end Counter
 - **Contexts:** Provide a value with `on := theme.provide (·.theme)` and read it anywhere below with `on := theme.read fun t s => { s with theme := t }`. Only readers re-render when the value changes.
 - **Keyed subscriptions & tables:** Read a single key from a context with `selected.take (·.id) fun on s => { s with active := on }`. Only the affected keys update—changing a selection wakes just the old and new items. `Shief.Table` provides structurally shared `Map` and `ZSet` tables whose diff cost is proportional to what changed.
 - **Wires:** Contexts and effects are libraries built on `Wire`, the lifecycle hook mechanism attached to a component's `on` field. Combine multiple wires with `++`.
-- **Effects:** The `on!` macro declares host calls triggered by `mount`, `unmount`, messages (`msg pat`), edge transitions (`posedge c`, `negedge c`), or value changes. Calls in a `while c` arm stay active while `c` holds and cancel automatically when `c` turns false or the component unmounts. Use `.as k` to key or restart a call. Replies arrive as events on the component that started the call:
+- **Effects:** The `on!` macro declares host calls. Arms triggered by `mount`, `unmount`, a message (`msg pat`) or a changed value start each call once. Calls in a `while c` arm stay active while `c` holds and cancel automatically when `c` turns false or the component unmounts; there, `.as k` keys a call so it restarts when `k` changes. Replies arrive as events on the component that started the call:
 
   ```lean
   on := on! (p, s) =>
     | mount, p.id     => storageSet "lastOpened" (toString p.id)
     | msg (.rename t) => storageSet "title" t
-    | posedge s.saved => after 1500 .settled
+    | while s.saved   => after 1500 .settled
     | while true      => (fetch (.get s!"/api/items/{p.id}") .loaded).as (toString p.id)
     | unmount         => storageSet "lastClosed" (toString p.id)
   ```

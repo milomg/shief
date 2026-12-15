@@ -40,7 +40,7 @@ def component {π μ : Type} (text : π → String) (save : π → String → μ
     | _, _, _ => none
   view := view
   on := on! (_, s) =>
-    | posedge s.saved => after 1500 .settled
+    | while s.saved => after 1500 .settled
 
 end TestApps.Editable
 
