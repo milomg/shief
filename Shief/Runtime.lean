@@ -1,17 +1,13 @@
-/-! The C runtime's side of the wire (`c/src/shief_bridge.c`): ops and values out to the host, an event's
-route in, node ids, and the unboxed arrays and string helper the core and the benchmark use. -/
-
 namespace Shief.Runtime
 
 def INVALID_ID : UInt32 := 0xFFFF_FFFF
 
 structure NodeId where
-  raw : UInt32
+  raw : Nat
   deriving BEq, Inhabited, DecidableEq
 
-@[inline] def NodeId.none : NodeId := ⟨INVALID_ID⟩
+@[inline] def NodeId.none : NodeId := ⟨0⟩
 
-/-- A growable array of `UInt32`, unboxed. -/
 opaque UInt32ArrayPointed : NonemptyType
 def UInt32Array : Type := UInt32ArrayPointed.type
 instance : Nonempty UInt32Array := UInt32ArrayPointed.property
@@ -24,23 +20,37 @@ instance : Inhabited UInt32Array := ⟨UInt32Array.mkEmpty 0⟩
 
 namespace OpBuf
 @[extern "shief_wire_flush"] opaque flush : BaseIO Unit
-/-- Makes room for this many ops, `UInt32`s and `Float`s. -/
 @[extern "shief_wire_reserve"] opaque wireReserve (ops u32s f64s : UInt32) : BaseIO Unit
 @[extern "shief_wire_op"] opaque wireOp (op : UInt8) : BaseIO Unit
 @[extern "shief_wire_u32"] opaque wireU32 (v : UInt32) : BaseIO Unit
 @[extern "shief_wire_f64"] opaque wireF64 (v : Float) : BaseIO Unit
 @[extern "shief_wire_str_tagged"] opaque wireStrTagged (s : @& String) : BaseIO Unit
-/-- `count` consecutive node ids, reusing released ones when a run that long is free. -/
+
+@[noinline] def wireMount (tid base place slot tag : UInt32) : BaseIO Unit := do
+  wireReserve 1 5 0; wireOp 2; wireU32 tid; wireU32 base; wireU32 place; wireU32 slot; wireU32 tag
+
+@[noinline] def wireSet (tid base bind : UInt32) : BaseIO Unit := do
+  wireReserve 1 3 0; wireOp 5; wireU32 tid; wireU32 base; wireU32 bind
+
+@[noinline] def wireValStr (s : @& String) : BaseIO Unit := do
+  wireU32 0; wireStrTagged s
+
+@[noinline] def wireValU32 (v : UInt32) : BaseIO Unit := do
+  wireU32 1; wireU32 v
+
+@[noinline] def wireValBool (b : Bool) : BaseIO Unit :=
+  wireU32 (if b then 3 else 2)
+
+@[noinline] def wireValF64 (v : Float) : BaseIO Unit := do
+  wireU32 5; wireF64 v
 @[extern "shief_nodes_alloc_reuse"] opaque allocNodesReuse (count : UInt32) : BaseIO UInt32
-/-- Frees `count` node ids from `base`: the host drops its references to them after the flush's ops, and they
-are reused from the next flush on. -/
 @[extern "shief_nodes_release"] opaque releaseNodesRaw (base count : UInt32) : BaseIO Unit
 end OpBuf
 
 namespace In
-/-- An event's route through nested instances, outermost first; `INVALID_ID` past the end. -/
 @[extern "shief_route_next"] opaque routeNext : BaseIO UInt32
 @[extern "shief_level_tag"] opaque levelTag : BaseIO UInt32
 end In
 
 end Shief.Runtime
+

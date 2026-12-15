@@ -3,9 +3,10 @@ import Shief.Json
 import Shief.Http
 import Shief.Template
 import Shief.App
+import Shief.Js
+import Shief.Effect
 import Shief.Context
 import Shief.Table
 import Shief.On
 import Shief.Html
 import Shief.Std
-import Shief.Perf

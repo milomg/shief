@@ -1,19 +1,5 @@
-// Host for Shief apps (Shief/App.lean): a fixed set of DOM ops.
-// Templates arrive in the op stream; events are delegated from the root. Host functions (`fns`, with
-// `shief-std.js` built in) are called as fn(args, done, ctx); ctx has the options, root, document, stats
-// and emit. done(value, event) reports back as an event on the instance that made the call: `value` (one
-// value or an array) is its `ev.detail`, and a DOM event, if given, is what the other readers read. Directives (`uses`, for `use:name={v}`) are called as use(el, v, ctx) once the element is in
-// the page and return nothing, a stop function or { update(v), destroy() }; without update, a new value
-// restarts them. ctx.emit(el, type, detail) sends the element an event that the app's `on:type` gets,
-// `detail` as `ev.detail`. Nothing about an event is sent to Lean until a handler asks: `ev.read "name"` (and
-// every accessor, `ev.value`, `ev.x`, `ev.detail`, …) calls reader `name` of `reads` (`shief-std.js`'s and
-// the app's own) as read(event, el, ctx, detail) while the event is being handled: the DOM event (an empty
-// object for a reply without one), the element with the handler (a reply's: its instance's root), and the
-// pushed detail. It returns a string, number, boolean, or an array of them.
-
 import * as std from "./shief-std.js";
 
-// A reply's tag: the call's id with this bit
 const REPLY = 0x80000000;
 
 export async function mount(wasmSource, rootEl, options = {}) {
@@ -22,21 +8,30 @@ export async function mount(wasmSource, rootEl, options = {}) {
   const enc = new TextEncoder();
   const nodes = [rootEl];
   const tpls = [];
+  const refs = [undefined];
+  const freeRefs = [];
+  const boxRef = (x) => {
+    const id = freeRefs.length > 0 ? freeRefs.pop() : refs.length;
+    refs[id] = x;
+    return id;
+  };
+  const dropRef = (id) => {
+    if (id > 0 && id < refs.length && refs[id] !== undefined) {
+      refs[id] = undefined;
+      freeRefs.push(id);
+    }
+  };
   const listening = new Map();
   const { uses: stdUses, reads: stdReads, ...stdFns } = std;
   const fns = { ...stdFns, ...options.fns };
   const uses = { ...stdUses, ...options.uses };
   const reads = { ...stdReads, ...options.reads };
-  // Calls that wait to report back or run until cancelled, by id: each one's cancel function, or null
   const calls = new Map();
-  // Elements with running directives, for destroy
   const using = new Set();
   let dead = false;
   let style = null;
   const stats = { flushes: 0, opCount: 0 };
-  // What host functions get: the options, and the app's root, document and stats
   const ctx = Object.assign(Object.create(options), { root: rootEl, document: doc, stats });
-  // What one call gets: ctx, and the node of the instance that made it (one shape for every call)
   function CallCtx(node) { this.node = node; }
   CallCtx.prototype = ctx;
   let wasm, memory, buf, u32, u8, f64, dv;
@@ -50,7 +45,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     }
   };
 
-  // Op arguments: u32 words, and strings as (offset, length | ascii << 31) into the string buffer
   let ap = 0, fp = 0, sPtr = 0;
   const rd = () => u32[ap++];
   const rs = () => {
@@ -62,7 +56,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     }
     return dec.decode(u8.subarray(p, p + len));
   };
-  // Value: 0 string, 1 u32, 2 false, 3 true, 4 none, 5 f64, 6 array (a count, then each value)
   const val = () => {
     switch (rd()) {
       case 0: return rs();
@@ -71,11 +64,11 @@ export async function mount(wasmSource, rootEl, options = {}) {
       case 3: return true;
       case 5: return f64[fp++];
       case 6: { const a = new Array(rd()); for (let i = 0; i < a.length; i++) a[i] = val(); return a; }
+      case 7: { const id = rd(); return id === 0 ? null : refs[id]; }
       default: return null;
     }
   };
 
-  // Directives: each element keeps its running ones by name
   const stop = (h) => { if (typeof h === "function") h(); else h?.destroy?.(); };
   const use = (n, name, v) => {
     const hs = n.__uses ??= new Map(), h = hs.get(name);
@@ -93,9 +86,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     using.delete(n);
   };
 
-  // A bound value: 0 a text node's text, 1 attribute, 2 property, 3 style property, 4 class toggle, 5 directive,
-  // 6 all the text of an element (which has no text node until it has text). All but text come with a name.
-  const nameOf = (kind) => (kind === 0 || kind === 6 ? "" : rs());
   const apply = (n, kind, name, v) => {
     switch (kind) {
       case 0: n.data = String(v); break;
@@ -112,17 +102,11 @@ export async function mount(wasmSource, rootEl, options = {}) {
     }
   };
 
-  // A place: before an anchor node, or (top bit) at the end of an element. In MOUNT, LINK says the anchor is at
-  // the top level of a fragment, so the instance is the fragment's sibling: its route links up to the anchor
-  // (`__up`), which carries the fragment's (slot, tag). SIB says the node is a sibling instance in such a
-  // region: the new one links where that one does. Other ops ignore both.
-  const PARENT = 0x80000000, LINK = 0x40000000, SIB = 0x20000000, LINKS = LINK | SIB;
+  const PARENT = 0x20000000, LINK = 0x10000000, SIB = 0x08000000, LINKS = LINK | SIB;
   const place = (n, at) => {
     if (at & PARENT) nodes[at & ~PARENT].appendChild(n);
     else { const a = nodes[at]; a.parentNode.insertBefore(n, a); }
   };
-  // An instance of a template of several nodes ("fragment") is the run of siblings from its first node to the
-  // one its `__e` names; anything else is one node. Moved or removed by its first node.
   const move = (n, at) => {
     const e = n.__e;
     if (e === undefined) { place(n, at); return; }
@@ -134,9 +118,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     for (let x = n; ; ) { const nx = x.nextSibling; x.remove(); if (x === e) break; x = nx; }
   };
 
-  // The way from a template's first node through the nodes it needs (`need`: their places in document order), worked
-  // out once: each step goes down to a first child (2) or up some levels (the count, from bit 2) and across to
-  // the next sibling, and keeps the node it reaches if it is needed (1). Parts with nothing needed are passed over.
   const plan = (root, need) => {
     const size = (n) => { let s = 1; for (let c = n.firstChild; c !== null; c = c.nextSibling) s += size(c); return s; };
     const steps = [];
@@ -153,7 +134,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     }
     return steps;
   };
-  // The nodes a mounted template needs, numbered from `base`
   const collect = (root, t, base) => {
     let n = root;
     if (t.root) nodes[base++] = n;
@@ -167,7 +147,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     }
   };
 
-  // After the ops' arguments come the node ids the flush frees, (base, count) pairs: the host drops them
   const flush = (opPtr, opWords, u32Ptr, u32Len, f64Ptr, strPtr) => {
     sync();
     sPtr = strPtr >>> 0;
@@ -183,37 +162,42 @@ export async function mount(wasmSource, rootEl, options = {}) {
         if (op === 0) continue;
         count++;
         switch (op) {
-          case 1: { // DEFINE id html needs events binds
-            const id = rd(), t = doc.createElement("template"), html = rs(), svg = rd() !== 0;
-            t.innerHTML = svg ? `<svg>${html}</svg>` : html;
-            const need = new Array(rd());
-            for (let i = 0; i < need.length; i++) need[i] = rd();
-            // (slot, key, handler)*: an element's handlers for one type together, an array if several
-            const evs = [];
-            for (let n = rd(); n > 0; n--) {
-              // `keydown.enter.prevent`: the type, then modifiers: stop, prevent, or the one key that fires it
-              const slot = rd(), [type, ...mods] = rs().split("."), h = rd();
+          case 1: { // DEFINE id spec ("svg\x1fneed\x1fevents\x1fbinds\x1fhtml")
+            const id = rd(), spec = rs();
+            let p = 0;
+            const part = () => { const q = spec.indexOf("\x1f", p); const s = spec.slice(p, q); p = q + 1; return s; };
+            const svg = part() === "1";
+            const needStr = part(), need = needStr === "" ? [] : needStr.split(",").map(Number);
+            const evStr = part(), evs = [];
+            if (evStr !== "") for (const entry of evStr.split("\x1e")) {
+              const c1 = entry.indexOf(","), c2 = entry.indexOf(",", c1 + 1);
+              const slot = Number(entry.slice(0, c1)), [type, ...mods] = entry.slice(c1 + 1, c2).split("."), h = Number(entry.slice(c2 + 1));
               const keyName = mods.find((m) => m !== "stop" && m !== "prevent");
               const hf = h | (mods.includes("stop") ? 1 << 30 : 0) | (mods.includes("prevent") ? 1 << 29 : 0);
-              const entry = keyName === undefined ? hf : { h: hf, key: keyName.toLowerCase() };
+              const item = keyName === undefined ? hf : { h: hf, key: keyName.toLowerCase() };
               const key = "$" + type;
               let at = 0;
               while (at < evs.length && (evs[at] !== slot || evs[at + 1] !== key)) at += 3;
-              if (at === evs.length) evs.push(slot, key, entry);
-              else evs[at + 2] = [evs[at + 2], entry].flat();
+              if (at === evs.length) evs.push(slot, key, item);
+              else evs[at + 2] = [evs[at + 2], item].flat();
               listen(type);
             }
-            // (slot, kind, name)*
-            const binds = [];
-            for (let n = rd(); n > 0; n--) { const slot = rd(), kind = rd(); binds.push(slot, kind, nameOf(kind)); }
-            // One node is cloned as it is; several are a fragment, cloned whole
+            const bindStr = part(), binds = [], uses = [];
+            if (bindStr !== "") for (const entry of bindStr.split("\x1e")) {
+              const c1 = entry.indexOf(","), c2 = entry.indexOf(",", c1 + 1);
+              const slot = Number(entry.slice(0, c1)), kind = Number(entry.slice(c1 + 1, c2)), name = entry.slice(c2 + 1);
+              binds.push(slot, kind, name);
+              if (kind === 5 && uses[uses.length - 1] !== slot) uses.push(slot);
+            }
+            const t = doc.createElement("template"), html = spec.slice(p);
+            t.innerHTML = svg ? `<svg>${html}</svg>` : html;
             const top = svg ? t.content.firstChild : t.content, multi = top.firstChild.nextSibling !== null;
             let proto = top.firstChild;
             if (multi) {
               proto = top;
               if (svg) { proto = doc.createDocumentFragment(); while (top.firstChild !== null) proto.appendChild(top.firstChild); }
             }
-            tpls[id] = { proto, multi, root: need[0] === 0, steps: plan(multi ? proto.firstChild : proto, need), evs, binds };
+            tpls[id] = { proto, multi, root: need[0] === 0, steps: plan(multi ? proto.firstChild : proto, need), evs, binds, uses };
             break;
           }
           case 2: { // MOUNT tpl base place slot tag, then the template's bound values
@@ -224,14 +208,12 @@ export async function mount(wasmSource, rootEl, options = {}) {
             const el = t.proto.cloneNode(true), { evs, binds } = t, first = t.multi ? el.firstChild : el;
             collect(first, t, base);
             for (let i = 0; i < evs.length; i += 3) nodes[base + evs[i]][evs[i + 1]] = evs[i + 2];
-            // Directives start once the element is in the page
             let later = null;
             for (let i = 0; i < binds.length; i += 3) {
               const n = nodes[base + binds[i]], kind = binds[i + 1];
               if (kind === 5) (later ??= []).push(n, binds[i + 2], val());
               else apply(n, kind, binds[i + 2], val());
             }
-            // Each top-level node names the instance, for routing events (and a reply to its first node)
             if (t.multi) {
               for (let c = first; c !== null; c = c.nextSibling) { c.__i = slot; c.__l = tag; if (up !== undefined) c.__up = up; }
               first.__e = el.lastChild;
@@ -255,10 +237,12 @@ export async function mount(wasmSource, rootEl, options = {}) {
             break;
           }
           case 4: move(nodes[rd()], rd() & ~LINKS); break; // INSERT instance (by its first node) at a place
-          case 5: { const n = nodes[rd()], kind = rd(); apply(n, kind, nameOf(kind), val()); break; } // SET
+          case 5: { // SET tpl base bindIdx val
+            const b = tpls[rd()].binds, base = rd(), i = rd() * 3;
+            apply(nodes[base + b[i]], b[i + 1], b[i + 2], val());
+            break;
+          }
           case 9: { // CALL id node flags fn args: a host function, called for the instance rooted at node
-            // flags: 1 it reports back at most once, 2 the app reads what it reports. A call that reports
-            // back or runs until cancelled is kept (with its cancel function, once it has one) while it waits.
             const id = rd(), node = nodes[rd()], flags = rd(), name = rs(), fn = fns[name], args = val();
             if (fn === undefined) throw new Error(`shief: no host function ${name}`);
             if (flags !== 1) calls.set(id, null);
@@ -273,7 +257,11 @@ export async function mount(wasmSource, rootEl, options = {}) {
             break;
           }
           case 10: { const id = rd(); calls.get(id)?.(); calls.delete(id); break; } // CANCEL id
-          case 13: unuse(nodes[rd()]); break; // UNUSE node: stops its directives
+          case 13: { // UNUSE tpl base: stops all directives of an instance
+            const t = tpls[rd()], base = rd();
+            for (let i = 0; i < t.uses.length; i++) unuse(nodes[base + t.uses[i]]);
+            break;
+          }
           case 12: { // STYLE css: the app's stylesheet
             style = doc.createElement("style");
             style.textContent = rs();
@@ -291,8 +279,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     stats.opCount += count;
   };
 
-  // Events: the nearest element with a handler for the type; route = (list tag, slot) of each
-  // enclosing list row, outermost first
   let busy = false;
   const queue = [];
   let routeOff = 0, inPtr = 0, inCap = 0, wp = 0;
@@ -312,14 +298,11 @@ export async function mount(wasmSource, rootEl, options = {}) {
   };
   const wU32 = (v) => { ensure(4); dv.setUint32(inPtr + wp, v >>> 0, true); wp += 4; };
   const wF64 = (v) => { ensure(8); dv.setFloat64(inPtr + wp, v, true); wp += 8; };
-  // Tagged as `val` reads: a string (0), a number or boolean (5, as f64) or anything else (4)
   const wVal = (x) => {
     if (typeof x === "string") { wU32(0); wStr(x); }
     else if (typeof x === "number" || typeof x === "boolean") { wU32(5); wF64(Number(x)); }
     else wU32(4);
   };
-  // The route to the instance holding `el`: (list tag, slot) of each instance from the app's down to it, read off
-  // their top-level nodes; an instance linked up (`__up`) goes on from there. Null if `el` has left the page.
   const routeTo = (el) => {
     const path = [];
     for (let c = el; c !== rootEl; ) {
@@ -338,12 +321,8 @@ export async function mount(wasmSource, rootEl, options = {}) {
     u32[routeOff] = path.length >>> 1;
     for (let i = 0; i < path.length; i++) u32[routeOff + 1 + i] = path[i];
   };
-  // The event being dispatched, for the readers: the DOM event, the element with the handler, the detail
   const NONE = Object.freeze({});
   let curE = NONE, curEl = null, curDetail;
-  // Handler h (or a reply, h with REPLY) on the instance holding `el`; `more` replies follow at once, so Lean
-  // holds the flush. An event is dropped if `el` has left the page; a reply goes to the app, which made no
-  // such call.
   const fire = (h, el, e, detail, more) => {
     const path = routeTo(el) ?? ((h & REPLY) !== 0 ? [] : null);
     if (path === null) return;
@@ -352,7 +331,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     busy = true;
     try { wasm.shief_dispatch_event(h, more ? 1 : 0); } finally { busy = false; curE = NONE; curEl = null; curDetail = undefined; }
   };
-  // Reader `name` (ASCII, from Lean) on the event being dispatched: its values written for Lean, and their count
   const read = (ptr, len) => {
     sync();
     let name = "";
@@ -366,21 +344,18 @@ export async function mount(wasmSource, rootEl, options = {}) {
     for (let i = 0; i < v.length; i++) wVal(v[i]);
     return v.length;
   };
-  // Replies one after another are heard with one flush
   const drain = () => {
     while (queue.length > 0 && !busy) {
       const [h, el, e, detail] = queue.shift();
       fire(h, el, e, detail, (h & REPLY) !== 0 && queue.length > 0 && (queue[0][0] & REPLY) !== 0);
     }
   };
-  // An event or a reply, queued while Lean runs
   const dispatch = (h, el, e, detail) => {
     if (dead) return;
     if (busy) { queue.push([h, el, e, detail]); return; }
     fire(h, el, e, detail, false);
     drain();
   };
-  // Handler `h` of `el` hears `e` (a key handler, only its key): true if it stops the event there
   const hear = (h, el, e) => {
     if (typeof h === "object") {
       if (String(e.key ?? "").toLowerCase() !== h.key) return false;
@@ -392,9 +367,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
     e.stopPropagation?.();
     return true;
   };
-  // Each element from the target up with a handler for the type gets the event, until one stops it. One
-  // listener per type, so the handler lookup sees one property name. An element that has left the page has no
-  // route (`fire`), so its events go nowhere.
   const deliver = (key) => (e) => {
     for (let el = e.target; el != null && el !== rootEl; el = el.parentNode) {
       const entry = el[key];
@@ -411,13 +383,87 @@ export async function mount(wasmSource, rootEl, options = {}) {
     listening.set(type, fn);
     rootEl.addEventListener(type, fn, true);
   };
-  // No listener for the type means no handler for it
   ctx.emit = (el, type, detail) => listening.get(type)?.({ type, target: el, detail });
+
+  let rp = 0;
+  const rU32 = () => { const v = dv.getUint32(inPtr + rp, true); rp += 4; return v; };
+  const rF64 = () => { const v = dv.getFloat64(inPtr + rp, true); rp += 8; return v; };
+  const rStr = () => { const n = rU32(); const s = dec.decode(u8.subarray(inPtr + rp, inPtr + rp + n)); rp += n; return s; };
+  const rJsVal = () => {
+    switch (rU32()) {
+      case 0: return rStr();
+      case 2: return false;
+      case 3: return true;
+      case 4: return null;
+      case 5: return rF64();
+      case 7: { const id = rU32(); return id === 0 ? null : refs[id]; }
+      default: return undefined;
+    }
+  };
+  const wJsVal = (x) => {
+    if (x === null) wU32(4);
+    else if (x === undefined) wU32(8);
+    else if (typeof x === "boolean") wU32(x ? 3 : 2);
+    else if (typeof x === "number") { wU32(5); wF64(x); }
+    else if (typeof x === "string") { wU32(0); wStr(x); }
+    else { wU32(7); wU32(boxRef(x)); }
+  };
+  const jsOp = (op, target, argc, ptr, cap) => {
+    sync();
+    inPtr = ptr >>> 0;
+    inCap = cap >>> 0;
+    rp = 0;
+    const args = new Array(argc >>> 0);
+    for (let i = 0; i < args.length; i++) args[i] = rJsVal();
+    let res;
+    try {
+      const obj = target === 0 ? undefined : refs[target >>> 0];
+      switch (op >>> 0) {
+        case 0:
+          switch (target >>> 0) {
+            case 0: res = globalThis; break;
+            case 1: res = doc; break;
+            case 2: res = rootEl; break;
+            case 3: res = curE === NONE ? null : curE; break;
+            case 4: res = curEl; break;
+            case 5: res = {}; break;
+            case 6: res = args; break;
+            default: res = undefined;
+          }
+          break;
+        case 1: res = obj[args[0]]; break;
+        case 2: obj[args[0]] = args[1]; res = undefined; break;
+        case 3: res = args[0] == null ? obj(...args.slice(1)) : obj[args[0]](...args.slice(1)); break;
+        case 4: res = new obj(...args); break;
+        case 5: res = delete obj[args[0]]; break;
+        case 6: res = args[0] in obj; break;
+        case 7: res = obj instanceof args[0]; break;
+        case 8: res = typeof obj; break;
+        case 9: res = obj === args[0]; break;
+        default: throw new Error(`unknown js op ${op}`);
+      }
+    } catch (err) {
+      inPtr = wasm.shief_ingress_ptr() >>> 0;
+      inCap = wasm.shief_ingress_cap() >>> 0;
+      sync();
+      wp = 0;
+      wStr(String(err?.message ?? err));
+      return 1;
+    }
+    inPtr = wasm.shief_ingress_ptr() >>> 0;
+    inCap = wasm.shief_ingress_cap() >>> 0;
+    sync();
+    wp = 0;
+    wJsVal(res);
+    return 0;
+  };
 
   const imports = {
     env: {
       shief_flush: flush,
       shief_read: read,
+      shief_js_op: jsOp,
+      shief_js_drop: dropRef,
       shief_panic: (ptr, len) => {
         sync();
         const msg = dec.decode(u8.subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0)));
@@ -436,7 +482,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
   busy = true;
   try { wasm.shief_init(0); } finally { busy = false; }
   drain();
-  // The dev server's client reloads the page when this app's wasm is rebuilt
   const entry = typeof wasmSource === "string" ? { wasmUrl: wasmSource } : null;
   if (entry !== null) (globalThis.__shiefApps ??= new Set()).add(entry);
   const destroy = () => {
@@ -444,11 +489,14 @@ export async function mount(wasmSource, rootEl, options = {}) {
     globalThis.__shiefApps?.delete(entry);
     for (const c of calls.values()) c?.();
     calls.clear();
+    refs.length = 1;
+    freeRefs.length = 0;
     for (const n of [...using]) unuse(n);
     for (const [type, fn] of listening) rootEl.removeEventListener(type, fn, true);
     listening.clear();
     style?.remove();
     rootEl.textContent = "";
   };
-  return { wasm, memory, nodes, stats, destroy };
+  return { wasm, memory, nodes, refs, stats, destroy };
 }
+

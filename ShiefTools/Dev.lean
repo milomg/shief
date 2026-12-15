@@ -16,16 +16,34 @@ structure State where
   recent    : Array Message := #[]
   lastError : Option Message := none
 
-def publish (st : IO.Ref State) (event data : String) : IO Unit :=
+structure Context where
+  port      : Nat
+  shiefRoot : System.FilePath
+  buildLock : Std.Mutex Unit
+  publish   : String → String → IO Unit
+
+abbrev Middleware := Context → Request Body.Stream → ContextAsync (Option (Response Body.Any))
+
+structure Config where
+  port       : Nat := 8000
+  targets    : Array Shief.Build.Target := #[]
+  watchDirs  : Array System.FilePath := #[]
+  webDir     : System.FilePath := "web"
+  rootIndex  : Option System.FilePath := none
+  middleware : Array Middleware := #[]
+
+def say (msg : String) : IO Unit := do
+  let out ← IO.getStdout
+  out.putStrLn msg
+  out.flush
+
+def publishMsg (st : IO.Ref State) (event data : String) : IO Unit :=
   st.modify fun s =>
     let msg := { seq := s.seq + 1, event, data }
     let recent := (if s.recent.size ≥ 16 then s.recent.extract 1 s.recent.size else s.recent).push msg
     let lastError := if event == "build-error" then some msg
       else if event == "built" then none else s.lastError
     { seq := msg.seq, recent, lastError }
-
-def sourceRoots : Array System.FilePath := #["Shief", "Examples", "c/src"]
-def webRoot : System.FilePath := "web"
 
 def snapshot (roots : Array System.FilePath) (exts : Array String) : IO (Array String) := do
   let mut out := #[]
@@ -37,111 +55,82 @@ def snapshot (roots : Array System.FilePath) (exts : Array String) : IO (Array S
         out := out.push s!"{p}:{m.modified.sec}.{m.modified.nsec}:{m.byteSize}"
   return out.qsort (· < ·)
 
-def sourceSnapshot : IO (Array String) := snapshot sourceRoots #["lean", "c", "h"]
-def webSnapshot : IO (Array String) := snapshot #[webRoot] #["html", "js", "mjs", "css"]
+def defaultWatchDirs (shiefRoot : System.FilePath) (targets : Array Shief.Build.Target)
+    : IO (Array System.FilePath) := do
+  let mut dirs : Array System.FilePath := #[]
+  let add (p : System.FilePath) (acc : Array System.FilePath) : IO (Array System.FilePath) := do
+    if (← p.isDir) && !acc.contains p then return acc.push p else return acc
+  let localSrcs ← Shief.Build.lakeSrcDirs "."
+  for t in targets do
+    match t.appMod.splitOn "." with
+    | top :: _ =>
+      for s in localSrcs do
+        let p := if s == "." then System.FilePath.mk top else s / top
+        dirs ← add p dirs
+    | [] => pure ()
+  dirs ← add (shiefRoot / "Shief") dirs
+  dirs ← add (shiefRoot / "c" / "src") dirs
+  return dirs
 
-def distHashes : IO (Array (String × UInt64)) := do
-  let dist : System.FilePath := "dist"
-  unless ← dist.isDir do return #[]
+def distHashes (targets : Array Shief.Build.Target) : IO (Array (String × UInt64)) := do
   let mut out := #[]
-  for e in ← dist.readDir do
-    let name := e.fileName
-    if name.endsWith ".wasm" then
-      out := out.push (s!"dist/{name}", hash (← IO.FS.readBinFile e.path))
+  for t in targets do
+    if ← t.outWasm.pathExists then
+      out := out.push (t.outWasm.toString, hash (← IO.FS.readBinFile t.outWasm))
   return out
 
-def say (msg : String) : IO Unit := do
-  let out ← IO.getStdout
-  out.putStrLn msg
-  out.flush
-
--- Watcher rebuilds and playground compiles share Lake's workspace and the C object cache.
-initialize buildLock : Std.Mutex Unit ← Std.Mutex.new ()
-
-def rebuild (st : IO.Ref State) (targets : Array Shief.Build.Target) : IO Unit := do
-  publish st "building" ""
+def rebuild (st : IO.Ref State) (buildLock : Std.Mutex Unit) (targets : Array Shief.Build.Target) : IO Unit := do
+  if targets.isEmpty then return
+  publishMsg st "building" ""
   say "shief-dev: rebuilding…"
-  let before ← distHashes
+  let before ← distHashes targets
   let t0 ← IO.monoMsNow
   try
     discard <| buildLock.atomically (m := IO) (Shief.Build.run targets Shief.Build.Options.devDefault)
-    let after ← distHashes
+    let after ← distHashes targets
     let changed := after.filterMap fun (p, h) =>
       if before.contains (p, h) then none else some p
     let ms := (← IO.monoMsNow) - t0
     say s!"shief-dev: built in {ms} ms, changed: {if changed.isEmpty then "nothing" else " ".intercalate changed.toList}"
-    publish st "built" (" ".intercalate (toString ms :: changed.toList))
+    publishMsg st "built" (" ".intercalate (toString ms :: changed.toList))
   catch e =>
     let msg := toString e
     say s!"shief-dev: build failed\n{msg}"
-    publish st "build-error" msg
+    publishMsg st "build-error" msg
 
-partial def settle (snap : Array String) : IO (Array String) := do
+partial def settle (srcSnap : IO (Array String)) (snap : Array String) : IO (Array String) := do
   IO.sleep 120
-  let next ← sourceSnapshot
-  if next == snap then return snap else settle next
+  let next ← srcSnap
+  if next == snap then return snap else settle srcSnap next
 
 def readToolchain : IO String := do
   try return (← IO.FS.readFile "lean-toolchain").trimAscii.toString catch _ => return ""
 
--- After `lean-toolchain` changes, rebuilding would write old-toolchain `.olean`s over the new one's.
 def toolchainChanged (st : IO.Ref State) (started : String) : IO Bool := do
   let now ← readToolchain
   if now == started then return false
   let msg := s!"lean-toolchain changed ({started} → {now}).\n\
-    Stopped rebuilding: restart `lake exe shief-dev`."
+    Stopped rebuilding: restart `shief-dev`."
   say s!"shief-dev: {msg}"
-  publish st "build-error" msg
+  publishMsg st "build-error" msg
   return true
 
-partial def watchLoop (st : IO.Ref State) (targets : Array Shief.Build.Target)
+partial def watchLoop (st : IO.Ref State) (buildLock : Std.Mutex Unit)
+    (targets : Array Shief.Build.Target) (srcSnap webSnap : IO (Array String))
     (toolchain : String) (src web : Array String) : IO Unit := do
   IO.sleep 200
-  let src' ← sourceSnapshot
-  let web' ← webSnapshot
+  let src' ← srcSnap
+  let web' ← webSnap
   if src' != src then
-    let src'' ← settle src'
+    let src'' ← settle srcSnap src'
     if ← toolchainChanged st toolchain then return
-    rebuild st targets
-    watchLoop st targets toolchain src'' web'
+    rebuild st buildLock targets
+    watchLoop st buildLock targets srcSnap webSnap toolchain src'' web'
   else
     if web' != web then
-      say "shief-dev: web/ changed, reloading pages"
-      publish st "reload" ""
-    watchLoop st targets toolchain src web'
-
-def playgroundFile : System.FilePath := "Playground/User.lean"
-
-def playgroundTarget : Shief.Build.Target :=
-  { appMod := "Playground.User", outWasm := "dist/playground/user.wasm" }
-
-def cleanLog (log : String) : String :=
-  let keep (l : String) : Bool :=
-    !l.startsWith "trace:" && !l.startsWith "✔" && !l.startsWith "✖" && !l.startsWith "Build completed" &&
-    !l.startsWith "Some required targets" && !l.startsWith "- " &&
-    !l.startsWith "error: build failed" && !l.trimAscii.isEmpty
-  let lines := (log.splitOn "\n").filter keep
-  "\n".intercalate (lines.map fun l => l.replace "Playground/User.lean:" "")
-
-def fmtKB (bytes : Nat) : String :=
-  let tenths := (bytes * 10 + 512) / 1024
-  s!"{tenths / 10}.{tenths % 10} KB"
-
-def compilePlayground (src : String) : IO (Bool × String) := buildLock.atomically (m := IO) do
-  let t0 ← IO.monoMsNow
-  IO.FS.createDirAll "Playground"
-  IO.FS.writeFile playgroundFile src
-  let out ← IO.Process.output { cmd := "lake", args := #["build", "Playground.User"] }
-  let log := cleanLog (out.stdout ++ out.stderr)
-  if out.exitCode != 0 then
-    return (false, s!"Build failed ({(← IO.monoMsNow) - t0} ms)\n{log}")
-  try
-    let r ← Shief.Build.buildTarget playgroundTarget Shief.Build.Options.devDefault
-      (← Shief.Build.findLeanIncludeDir)
-    let warn := if log.isEmpty then "" else " · see log"
-    return (true, s!"Built in {(← IO.monoMsNow) - t0} ms · {fmtKB r.rawBytes}{warn}\n{log}")
-  catch e =>
-    return (false, s!"Link failed ({(← IO.monoMsNow) - t0} ms)\n{log}\n{e}")
+      say "shief-dev: web assets changed, reloading pages"
+      publishMsg st "reload" ""
+    watchLoop st buildLock targets srcSnap webSnap toolchain src web'
 
 def contentType (p : System.FilePath) : String :=
   match p.extension with
@@ -155,9 +144,8 @@ def contentType (p : System.FilePath) : String :=
   | some "md" | some "txt" => "text/plain; charset=utf-8"
   | _ => "application/octet-stream"
 
-def clientTag : String := "<script type=\"module\" src=\"/web/shief-dev-client.js\"></script>"
+def clientTag : String := "<script type=\"module\" src=\"/__shief/shief-dev-client.js\"></script>"
 
--- First script in `<head>`, so it runs before the page's own module scripts.
 def injectClient (html : String) : String :=
   match html.splitOn "<head>" with
   | pre :: rest@(_ :: _) => pre ++ "<head>\n  " ++ clientTag ++ "<head>".intercalate rest
@@ -173,12 +161,20 @@ def respond (status : Status) (ct : String) (body : ByteArray) : ContextAsync (R
 def notFound (what : String) : ContextAsync (Response Body.Any) :=
   respond .notFound "text/plain; charset=utf-8" s!"not found: {what}\n".toUTF8
 
-def indexPage : IO String := do
+def header? (req : Request Body.Stream) (name : String) : Option String :=
+  (req.line.headers.get? (Header.Name.ofString! name)).map (·.value)
+
+def isLocalHost (port : Nat) (req : Request Body.Stream) : Bool :=
+  let host := (header? req "host").getD ""
+  host == s!"127.0.0.1:{port}" || host == s!"localhost:{port}"
+
+def indexPage (webDir : System.FilePath) : IO String := do
   let mut pages : Array String := #[]
-  for e in ← webRoot.readDir do
-    if e.fileName.endsWith ".html" then pages := pages.push e.fileName
+  if ← webDir.isDir then
+    for e in ← webDir.readDir do
+      if e.fileName.endsWith ".html" then pages := pages.push e.fileName
   let items := (pages.qsort (· < ·)).toList.map fun f =>
-    s!"<li><a href=\"/web/{f}\">{f}</a></li>"
+    s!"<li><a href=\"/{webDir}/{f}\">{f}</a></li>"
   return s!"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>shief-dev</title></head>\
     <body style=\"font:15px system-ui;margin:2rem\"><h1>shief-dev</h1><ul>{String.join items}</ul></body></html>"
 
@@ -187,7 +183,6 @@ def pollReply (bootId : String) (seq : Nat) (msgs : Array Message) : ContextAsyn
   let body := Shief.Json.obj #[("boot", .str bootId), ("seq", .num seq.toFloat), ("events", .arr events)]
   respond .ok "application/json" body.render.toUTF8
 
--- Long-poll rather than SSE: a Std.Http handler can't observe a client disconnect.
 def poll (st : IO.Ref State) (bootId : String) (query : List (String × String))
     : ContextAsync (Response Body.Any) := do
   let since := (query.lookup "since").bind String.toNat?
@@ -203,7 +198,6 @@ def poll (st : IO.Ref State) (bootId : String) (query : List (String × String))
   let cur ← st.get
   pollReply bootId cur.seq cur.lastError.toArray
 
--- No percent-decoding: the client only sends digits.
 def parseQuery (target : String) : List (String × String) :=
   match target.splitOn "?" with
   | _ :: q :: _ => (q.splitOn "&").filterMap fun kv =>
@@ -215,84 +209,71 @@ def parseQuery (target : String) : List (String × String) :=
 def safeSegments (segs : Array String) : Bool :=
   segs.all fun s => !s.isEmpty && !s.startsWith "."
 
-def header? (req : Request Body.Stream) (name : String) : Option String :=
-  (req.line.headers.get? (Header.Name.ofString! name)).map (·.value)
-
--- Runs arbitrary Lean: localhost only, `Host` checked (DNS rebinding), `text/x-lean` forces a CORS preflight.
-def playgroundApi (port : Nat) (req : Request Body.Stream) (route : String)
-    : ContextAsync (Response Body.Any) := do
-  let text := "text/plain; charset=utf-8"
-  let host := (header? req "host").getD ""
-  unless host == s!"127.0.0.1:{port}" || host == s!"localhost:{port}" do
-    return ← respond .forbidden text "bad Host header\n".toUTF8
-  match route with
-  | "source" =>
-    let src ← if ← playgroundFile.pathExists then IO.FS.readFile playgroundFile else pure ""
-    respond .ok text src.toUTF8
-  | "compile" =>
-    unless req.line.method == .post && header? req "content-type" == some "text/x-lean" do
-      return ← respond .badRequest text "expected POST with Content-Type: text/x-lean\n".toUTF8
-    let src : String ← req.body.readAll (maximumSize := some 1000000)
-    let (built, reply) ← (compilePlayground src : IO (Bool × String))
-    say s!"shief-dev: playground: {(reply.splitOn "\n").headD ""}"
-    respond (if built then .ok else .unprocessableEntity) text reply.toUTF8
-  | _ => notFound route
-
-def handle (st : IO.Ref State) (bootId : String) (port : Nat) (req : Request Body.Stream)
-    : ContextAsync (Response Body.Any) := do
-  let path := req.line.uri.path
-  let segs := path.toDecodedSegments.filter (· != "")
-  if segs.isEmpty then
-    return ← respond .ok "text/html; charset=utf-8" (← indexPage).toUTF8
-  if segs == #["__shief", "poll"] then
-    return ← poll st bootId (parseQuery (toString req.line.uri))
-  if segs.size == 3 && segs[0]! == "api" && segs[1]! == "playground" then
-    return ← playgroundApi port req segs[2]!
-  unless safeSegments segs do
-    return ← notFound (toString path)
-  let mut file : System.FilePath := segs.foldl (fun (p : System.FilePath) (s : String) => p / s) "."
-  if ← file.isDir then file := file / "index.html"
+private def serveFile (file : System.FilePath) (path : String) : ContextAsync (Response Body.Any) := do
   unless ← file.pathExists do
-    return ← notFound (toString path)
+    return ← notFound path
   let bytes ← IO.FS.readBinFile file
   if file.extension == some "html" then
     let html := String.fromUTF8? bytes |>.getD ""
     return ← respond .ok (contentType file) (injectClient html).toUTF8
   respond .ok (contentType file) bytes
 
-end Shief.Dev
+private def shiefRuntimeAsset (shiefRoot : System.FilePath) (name : String) : Option System.FilePath :=
+  if name == "shief-host.js" || name == "shief-std.js" || name == "shief-dev-client.js" then
+    some (shiefRoot / "web" / name)
+  else none
 
-open Shief.Dev in
-def main (args : List String) : IO UInt32 := do
-  let rec parse (rest : List String) (port : Nat) (apps : Array String) : Except String (Nat × Array String) :=
-    match rest with
-    | [] => .ok (port, apps)
-    | "--port" :: v :: tl => match v.toNat? with
-      | some p => parse tl p apps
-      | none => .error s!"bad port: {v}"
-    | "--app" :: v :: tl => parse tl port (apps.push v)
-    | flag :: _ => .error s!"Unknown or incomplete argument: {flag}"
-  let (port, apps) ← match parse args 8000 #[] with
-    | .ok r => pure r
-    | .error msg =>
-      IO.eprintln s!"Error: {msg}"
-      IO.eprintln "Usage: lake exe shief-dev [--port <n>] [--app <Mod>]..."
-      return 1
-  let targets ← Shief.Build.selectTargets apps none
+def handle (cfg : Config) (ctx : Context) (st : IO.Ref State) (bootId : String)
+    (req : Request Body.Stream) : ContextAsync (Response Body.Any) := do
+  let path := req.line.uri.path
+  let segs := path.toDecodedSegments.filter (· != "")
+  if segs == #["__shief", "poll"] then
+    return ← poll st bootId (parseQuery (toString req.line.uri))
+  if segs.size == 2 && segs[0]! == "__shief" then
+    if let some asset := shiefRuntimeAsset ctx.shiefRoot segs[1]! then
+      return ← serveFile asset (toString path)
+    return ← notFound (toString path)
+  for mw in cfg.middleware do
+    if let some res ← mw ctx req then
+      return res
+  if segs.isEmpty then
+    match cfg.rootIndex with
+    | some idx => return ← serveFile idx "/"
+    | none => return ← respond .ok "text/html; charset=utf-8" (← indexPage cfg.webDir).toUTF8
+  unless safeSegments segs do
+    return ← notFound (toString path)
+  let mut file : System.FilePath := segs.foldl (fun (p : System.FilePath) (s : String) => p / s) "."
+  if ← file.isDir then file := file / "index.html"
+  serveFile file (toString path)
+
+def serve (cfg : Config) : IO Unit := do
+  let shiefRoot ← Shief.Build.findShiefRoot
+  let watchDirs ← if cfg.watchDirs.isEmpty then defaultWatchDirs shiefRoot cfg.targets else pure cfg.watchDirs
   let st ← IO.mkRef ({} : State)
+  let buildLock ← Std.Mutex.new ()
   let bootId := toString (← IO.monoNanosNow)
+  let ctx : Context := {
+    port := cfg.port
+    shiefRoot
+    buildLock
+    publish := publishMsg st
+  }
+  let srcSnap := snapshot watchDirs #["lean", "c", "h"]
+  let webSnap := snapshot #[cfg.webDir] #["html", "js", "mjs", "css"]
 
-  -- Snapshot before the first build so edits made during it are picked up afterwards
   let toolchain ← readToolchain
-  let src ← sourceSnapshot
-  let web ← webSnapshot
+  let src ← srcSnap
+  let web ← webSnap
   discard <| IO.asTask (prio := .dedicated) do
-    rebuild st targets
-    watchLoop st targets toolchain src web
+    rebuild st buildLock cfg.targets
+    watchLoop st buildLock cfg.targets srcSnap webSnap toolchain src web
 
   Async.block do
-    let addr : Net.SocketAddress := .v4 ⟨.ofParts 127 0 0 1, port.toUInt16⟩
-    let server ← Server.serve addr (Handler.ofFn (handle st bootId port))
-    say s!"shief-dev: serving http://127.0.0.1:{port}/ (apps: {", ".intercalate (targets.map (·.appMod)).toList})"
+    let addr : Net.SocketAddress := .v4 ⟨.ofParts 127 0 0 1, cfg.port.toUInt16⟩
+    let server ← Server.serve addr (Handler.ofFn (handle cfg ctx st bootId))
+    let apps := ", ".intercalate (cfg.targets.map (·.appMod)).toList
+    say s!"shief-dev: serving http://127.0.0.1:{cfg.port}/ (apps: {if apps.isEmpty then "none" else apps})"
     server.waitShutdown
-  return 0
+
+end Shief.Dev
+

@@ -1,9 +1,3 @@
-/-!
-# View syntax
-
-The HTML-like syntax of `html!` views (`Shief/Html.lean`).
--/
-
 declare_syntax_cat shiefTagName
 syntax ident : shiefTagName
 syntax "table" : shiefTagName
@@ -36,7 +30,7 @@ declare_syntax_cat shiefViewNode
 syntax str : shiefViewNode
 syntax "{" term "}" : shiefViewNode
 syntax "<" &"Show" &"when" "=" "{" term "}" ">" shiefViewNode* "</" &"Show" ">" : shiefViewNode
-/-- A list: rows keyed by `key`, which may use the row's name; without one, by position. -/
 syntax "<" &"For" &"each" "=" "{" term "}" (&"key" "=" "{" term "}")? &"as" "=" ident ">" shiefViewNode* "</" &"For" ">" : shiefViewNode
 syntax "<" shiefTagName shiefViewAttr* "/>" : shiefViewNode
 syntax "<" shiefTagName shiefViewAttr* ">" shiefViewNode* "</" shiefTagName ">" : shiefViewNode
+

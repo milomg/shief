@@ -28,8 +28,6 @@ static uint32_t   g_u32_pos     = 0;
 static uint32_t   g_f64_pos     = 0;
 static uint32_t   g_str_pos     = 0;
 
-/* Reads what reader `name` makes of the event being dispatched: the host writes its values into the ingress
- * buffer (tagged as `wVal` writes them) and returns how many. */
 __attribute__((import_module("env"), import_name("shief_read")))
 extern uint32_t host_shief_read(const uint8_t * name, uint32_t nameLen);
 
@@ -38,6 +36,15 @@ extern void host_shief_flush(
     const uint32_t * opPtr,  uint32_t opWordLen,
     const uint32_t * u32Ptr, uint32_t u32Len,
     const double   * f64Ptr, const uint8_t * strPtr
+);
+
+__attribute__((import_module("env"), import_name("shief_js_drop")))
+extern void host_shief_js_drop(uint32_t id);
+
+__attribute__((import_module("env"), import_name("shief_js_op")))
+extern uint32_t host_shief_js_op(
+    uint32_t op, uint32_t target, uint32_t argc,
+    const uint8_t * inPtr, uint32_t inCap
 );
 
 static void hand_over_freed(void);
@@ -93,11 +100,8 @@ static inline uint32_t append_str(b_lean_obj_arg s, uint32_t * out_ascii, uint32
     return off;
 }
 
-/* Handle 0 is the host root element */
-
 static uint32_t g_node_top = 1;
 
-/* Freed blocks of `count < FREE_BUCKETS` handles are reused by size; larger blocks go to an overflow list */
 #define FREE_BUCKETS 64u
 static uint32_t * g_fl_data[FREE_BUCKETS];
 static uint32_t   g_fl_len[FREE_BUCKETS];
@@ -124,8 +128,6 @@ LEAN_EXPORT uint32_t shief_nodes_alloc_reuse(uint32_t count) {
     return b;
 }
 
-/* Blocks released since the last flush, (base, count) pairs. A flush hands them to the host after its ops'
- * arguments, and the host drops its references to them once the ops are applied; only then are they reused. */
 static uint32_t * g_freed = NULL;
 static uint32_t   g_freed_len = 0;
 static uint32_t   g_freed_cap = 0;
@@ -167,8 +169,6 @@ static void recycle(uint32_t base, uint32_t count) {
     }
 }
 
-/* Appends the blocks released since the last flush to the ops' arguments, adjacent ones joined, and makes
- * them free for reuse. */
 static void hand_over_freed(void) {
     if (g_freed_len == 0) return;
     reserve_u32(g_freed_len);
@@ -184,8 +184,6 @@ static void hand_over_freed(void) {
     g_freed_len = 0;
 }
 
-/* Route, written by the host before dispatch: [0] pair count, then (list tag, slot) pairs of the
- * enclosing list rows, outermost first. Handler tags are relative to the innermost instance. */
 #define ROUTE_MAX 128u
 static uint32_t g_route[1u + 2u * ROUTE_MAX];
 static uint32_t g_route_cursor = 0;
@@ -253,8 +251,6 @@ uint32_t shief_ingress_ensure(uint32_t needed) {
     return (uint32_t)(uintptr_t)g_ingress_buf;
 }
 
-/* The event being dispatched: its token (`Ev`, a small `Nat`, so boxed for free), 0 while there is none. Tokens
- * count up, so a token kept from an earlier event does not match. */
 static uint32_t g_ev_cur = 0;
 static uint32_t g_ev_next = 0;
 
@@ -265,8 +261,6 @@ static inline uint32_t in_u32(uint32_t * pos) {
     return v;
 }
 
-/* Ev.read: reader `name`'s values for the event `tok`, as `Array Arg` (str 0, num 1, null 2); none if `tok` is not
- * the event being dispatched. The host may move the ingress buffer while it writes, so it is found after the call. */
 LEAN_EXPORT lean_obj_res shief_ev_read(b_lean_obj_arg tok, b_lean_obj_arg name) {
     if (g_ev_cur == 0 || tok != lean_box(g_ev_cur)) return lean_mk_empty_array();
     uint32_t n = host_shief_read((const uint8_t*)lean_string_cstr(name), (uint32_t)(lean_string_size(name) - 1u));
@@ -299,7 +293,132 @@ LEAN_EXPORT lean_obj_res shief_ev_read(b_lean_obj_arg tok, b_lean_obj_arg name) 
     return out;
 }
 
-/* SHIEF_APP_INIT, the app module's initializer, is defined by ShiefTools/Build.lean */
+static lean_external_class * g_js_ref_class = NULL;
+
+static void js_ref_finalize(void * data) {
+    uint32_t id = (uint32_t)(uintptr_t)data;
+    if (id != 0) host_shief_js_drop(id);
+}
+
+static void js_ref_foreach(void * data, b_lean_obj_arg f) {
+    (void)data; (void)f;
+}
+
+static lean_object * mk_js_ref(uint32_t id) {
+    if (LEAN_UNLIKELY(g_js_ref_class == NULL)) {
+        g_js_ref_class = lean_register_external_class(js_ref_finalize, js_ref_foreach);
+    }
+    return lean_alloc_external(g_js_ref_class, (void*)(uintptr_t)id);
+}
+
+LEAN_EXPORT lean_obj_res shief_js_ref_null(lean_obj_arg unit) {
+    (void)unit;
+    return mk_js_ref(0);
+}
+
+LEAN_EXPORT uint32_t shief_js_ref_id(b_lean_obj_arg r) {
+    return (uint32_t)(uintptr_t)lean_get_external_data(r);
+}
+
+static inline void ex_u32(uint32_t * pos, uint32_t v) {
+    shief_ingress_ensure(*pos + 4u);
+    __builtin_memcpy(g_ingress_buf + *pos, &v, 4);
+    *pos += 4u;
+}
+
+static inline void ex_f64(uint32_t * pos, double v) {
+    shief_ingress_ensure(*pos + 8u);
+    __builtin_memcpy(g_ingress_buf + *pos, &v, 8);
+    *pos += 8u;
+}
+
+static inline void ex_str(uint32_t * pos, b_lean_obj_arg s) {
+    uint32_t len = (uint32_t)(lean_string_size(s) - 1u);
+    shief_ingress_ensure(*pos + 4u + len);
+    __builtin_memcpy(g_ingress_buf + *pos, &len, 4);
+    *pos += 4u;
+    if (len > 0) shief_copy(g_ingress_buf + *pos, lean_string_cstr(s), len);
+    *pos += len;
+}
+
+static void ex_write_jsval(uint32_t * pos, b_lean_obj_arg v) {
+    switch (lean_obj_tag(v)) {
+        case 0: ex_u32(pos, 4u); break;
+        case 1: ex_u32(pos, 8u); break;
+        case 2: ex_u32(pos, lean_ctor_get_uint8(v, 0) ? 3u : 2u); break;
+        case 3: ex_u32(pos, 5u); ex_f64(pos, lean_ctor_get_float(v, 0)); break;
+        case 4: ex_u32(pos, 0u); ex_str(pos, lean_ctor_get(v, 0)); break;
+        case 5: ex_u32(pos, 7u); ex_u32(pos, shief_js_ref_id(lean_ctor_get(v, 0))); break;
+        default: ex_u32(pos, 8u); break;
+    }
+}
+
+static lean_object * ex_read_str(uint32_t * pos) {
+    uint32_t len = in_u32(pos);
+    uint32_t off = *pos > g_ingress_cap ? g_ingress_cap : *pos;
+    if (len > g_ingress_cap - off) len = g_ingress_cap - off;
+    *pos = off + len;
+    return lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
+}
+
+static lean_object * ex_read_jsval(uint32_t * pos) {
+    switch (in_u32(pos)) {
+        case 0: {
+            lean_object * s = ex_read_str(pos);
+            lean_object * v = lean_alloc_ctor(4, 1, 0);
+            lean_ctor_set(v, 0, s);
+            return v;
+        }
+        case 2: {
+            lean_object * v = lean_alloc_ctor(2, 0, 1);
+            lean_ctor_set_uint8(v, 0, 0);
+            return v;
+        }
+        case 3: {
+            lean_object * v = lean_alloc_ctor(2, 0, 1);
+            lean_ctor_set_uint8(v, 0, 1);
+            return v;
+        }
+        case 4: return lean_box(0);
+        case 5: {
+            double d = 0.0;
+            if (LEAN_LIKELY(*pos + 8u <= g_ingress_cap)) __builtin_memcpy(&d, g_ingress_buf + *pos, 8);
+            *pos += 8u;
+            lean_object * v = lean_alloc_ctor(3, 0, sizeof(double));
+            lean_ctor_set_float(v, 0, d);
+            return v;
+        }
+        case 7: {
+            uint32_t id = in_u32(pos);
+            lean_object * r = mk_js_ref(id);
+            lean_object * v = lean_alloc_ctor(5, 1, 0);
+            lean_ctor_set(v, 0, r);
+            return v;
+        }
+        default: return lean_box(1);
+    }
+}
+
+LEAN_EXPORT lean_obj_res shief_js_call_op(uint32_t op, uint32_t target, b_lean_obj_arg args) {
+    uint32_t argc = (uint32_t)lean_array_size(args);
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < argc; i++) {
+        ex_write_jsval(&pos, lean_array_get_core(args, i));
+    }
+    uint32_t status = host_shief_js_op(op, target, argc, g_ingress_buf, g_ingress_cap);
+    pos = 0;
+    if (LEAN_UNLIKELY(status != 0)) {
+        lean_object * msg = ex_read_str(&pos);
+        lean_object * err = lean_alloc_ctor(0, 1, 0);
+        lean_ctor_set(err, 0, msg);
+        return err;
+    }
+    lean_object * val = ex_read_jsval(&pos);
+    lean_object * ok = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(ok, 0, val);
+    return ok;
+}
+
 extern lean_obj_res SHIEF_APP_INIT(uint8_t builtin);
 extern lean_obj_res shief_lean_init(uint32_t rootNodeId);
 extern lean_obj_res shief_lean_dispatch_event(lean_obj_arg ev, uint8_t more);
@@ -312,8 +431,6 @@ void shief_init(uint32_t rootNodeId) {
     lean_dec(shief_lean_init(rootNodeId));
 }
 
-/* An event for handler `tag` (a reply: a call's id with the top bit), on the route the host wrote; `more`: further
- * replies follow at once, so the ops wait for the last. */
 __attribute__((export_name("shief_dispatch_event")))
 void shief_dispatch_event(uint32_t tag, uint32_t more) {
     g_route_cursor = 0;
@@ -323,3 +440,4 @@ void shief_dispatch_event(uint32_t tag, uint32_t more) {
     lean_dec(shief_lean_dispatch_event(lean_box(g_ev_cur), more != 0));
     g_ev_cur = 0;
 }
+

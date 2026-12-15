@@ -222,7 +222,6 @@ void shief_wfree(void * ptr) {
         g_med_free[h->cls] = ptr;
         return;
     }
-    /* Address-ordered so neighbors can coalesce */
     BigHdr ** prev = &g_huge_free;
     BigHdr * cur = g_huge_free;
     BigHdr * prev_blk = NULL;
@@ -389,7 +388,6 @@ LEAN_EXPORT void lean_inc_ref_huge_n(lean_object * o, size_t n) {
 
 LEAN_EXPORT void lean_mark_mt(lean_object * o) { (void)o; }
 
-// Out-of-line, single-threaded refcount ops declared by shief_rc.h; 0 is a persistent object
 LEAN_EXPORT void lean_inc_ref_n(lean_object * o, size_t n) { if (o->m_rc != 0) o->m_rc += (int)n; }
 LEAN_EXPORT void lean_inc_ref(lean_object * o) { if (o->m_rc != 0) o->m_rc++; }
 LEAN_EXPORT void lean_dec_ref(lean_object * o) {
@@ -399,6 +397,158 @@ LEAN_EXPORT void lean_dec_ref(lean_object * o) {
 LEAN_EXPORT void lean_inc_n(lean_object * o, size_t n) { if (!lean_is_scalar(o)) lean_inc_ref_n(o, n); }
 LEAN_EXPORT void lean_inc(lean_object * o) { if (!lean_is_scalar(o)) lean_inc_ref(o); }
 LEAN_EXPORT void lean_dec(lean_object * o) { if (!lean_is_scalar(o)) lean_dec_ref(o); }
+LEAN_EXPORT void lean_del_object(lean_object * o) { if (!lean_is_scalar(o)) lean_free_object(o); }
+
+LEAN_EXPORT lean_object * lean_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz) {
+    unsigned sz = (unsigned)sizeof(lean_ctor_object) + num_objs * (unsigned)sizeof(void*) + scalar_sz;
+    lean_object * o = lean_alloc_small_object_core(sz);
+    o->m_rc = 1;
+    o->m_other = (uint8_t)num_objs;
+    o->m_tag = (uint8_t)tag;
+    return o;
+}
+
+LEAN_EXPORT lean_obj_res lean_alloc_closure(void * fun, unsigned arity, unsigned num_fixed) {
+    size_t sz = sizeof(lean_closure_object) + sizeof(void*) * num_fixed;
+    lean_closure_object * o = (lean_closure_object*)lean_alloc_object(sz);
+    o->m_header.m_rc = 1;
+    o->m_header.m_other = 0;
+    o->m_header.m_tag = LeanClosure;
+    o->m_fun = fun;
+    o->m_arity = arity;
+    o->m_num_fixed = num_fixed;
+    return (lean_object*)o;
+}
+
+LEAN_EXPORT lean_obj_res lean_alloc_array(size_t size, size_t capacity) {
+    size_t sz = sizeof(lean_array_object) + sizeof(void*) * capacity;
+    lean_array_object * o = (lean_array_object*)lean_alloc_object(sz);
+    o->m_header.m_rc = 1;
+    o->m_header.m_other = 0;
+    o->m_header.m_tag = LeanArray;
+    o->m_size = size;
+    o->m_capacity = capacity;
+    return (lean_object*)o;
+}
+
+LEAN_EXPORT lean_object * lean_array_uget(b_lean_obj_arg a, size_t i) {
+    lean_object * r = lean_array_cptr(a)[i];
+    lean_inc(r);
+    return r;
+}
+
+LEAN_EXPORT lean_object * lean_array_uset(lean_obj_arg a, size_t i, lean_obj_arg v) {
+    lean_object * r = lean_ensure_exclusive_array(a);
+    lean_object ** it = lean_array_cptr(r) + i;
+    lean_dec(*it);
+    *it = v;
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res lean_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
+    return lean_array_uget(a, lean_unbox(i));
+}
+
+LEAN_EXPORT lean_obj_res lean_array_fset(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+    return lean_array_uset(a, lean_unbox(i), v);
+}
+
+LEAN_EXPORT lean_object * lean_mk_empty_array_with_capacity(b_lean_obj_arg capacity) {
+    if (!lean_is_scalar(capacity)) lean_internal_panic_out_of_memory();
+    return lean_alloc_array(0, lean_unbox(capacity));
+}
+
+LEAN_EXPORT lean_object * lean_array_pop(lean_obj_arg a) {
+    lean_object * r = lean_ensure_exclusive_array(a);
+    size_t sz = lean_to_array(r)->m_size;
+    if (sz == 0) return r;
+    sz--;
+    lean_object ** last = lean_array_cptr(r) + sz;
+    lean_to_array(r)->m_size = sz;
+    lean_dec(*last);
+    return r;
+}
+
+LEAN_EXPORT lean_object * lean_array_swap(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
+    if (!lean_is_scalar(i) || !lean_is_scalar(j)) return a;
+    size_t ui = lean_unbox(i), uj = lean_unbox(j);
+    if (ui >= lean_to_array(a)->m_size || uj >= lean_to_array(a)->m_size) return a;
+    return lean_array_uswap(a, ui, uj);
+}
+
+LEAN_EXPORT uint8_t lean_string_dec_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) {
+    if (s1 == s2) return 1;
+    size_t n = lean_string_size(s1);
+    if (n != lean_string_size(s2)) return 0;
+    return memcmp(lean_string_cstr(s1), lean_string_cstr(s2), n - 1u) == 0;
+}
+
+LEAN_EXPORT lean_obj_res lean_uint32_to_nat(uint32_t a) {
+    return LEAN_LIKELY(a <= LEAN_MAX_SMALL_NAT) ? lean_box(a) : lean_big_usize_to_nat(a);
+}
+
+LEAN_EXPORT uint32_t lean_uint32_of_nat(b_lean_obj_arg a) {
+    return LEAN_LIKELY(lean_is_scalar(a)) ? (uint32_t)lean_unbox(a) : lean_uint32_of_big_nat(a);
+}
+
+LEAN_EXPORT size_t lean_usize_of_nat(b_lean_obj_arg a) {
+    return LEAN_LIKELY(lean_is_scalar(a)) ? lean_unbox(a) : lean_usize_of_big_nat(a);
+}
+
+LEAN_EXPORT lean_obj_res lean_nat_add(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+    if (LEAN_LIKELY(((uintptr_t)a1 & (uintptr_t)a2 & 1u) != 0)) {
+        uintptr_t r = ((uintptr_t)a1 - 1u) + (uintptr_t)a2;
+        if (LEAN_LIKELY(r >= (uintptr_t)a2)) return (lean_object*)r;
+        return lean_big_usize_to_nat(lean_unbox(a1) + lean_unbox(a2));
+    }
+    return lean_nat_big_add(a1, a2);
+}
+
+LEAN_EXPORT lean_obj_res lean_nat_sub(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+    if (LEAN_LIKELY(((uintptr_t)a1 & (uintptr_t)a2 & 1u) != 0)) {
+        return (uintptr_t)a1 <= (uintptr_t)a2 ? lean_box(0) : (lean_object*)(((uintptr_t)a1 - (uintptr_t)a2) | 1u);
+    }
+    return lean_nat_big_sub(a1, a2);
+}
+
+LEAN_EXPORT uint8_t lean_nat_dec_lt(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+    if (LEAN_LIKELY(((uintptr_t)a1 & (uintptr_t)a2 & 1u) != 0)) return (uintptr_t)a1 < (uintptr_t)a2;
+    return lean_nat_big_lt(a1, a2);
+}
+
+LEAN_EXPORT uint8_t lean_nat_dec_le(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+    if (LEAN_LIKELY(((uintptr_t)a1 & (uintptr_t)a2 & 1u) != 0)) return (uintptr_t)a1 <= (uintptr_t)a2;
+    return lean_nat_big_le(a1, a2);
+}
+
+LEAN_EXPORT uint8_t lean_nat_dec_eq(b_lean_obj_arg a1, b_lean_obj_arg a2) {
+    if (LEAN_LIKELY(((uintptr_t)a1 & (uintptr_t)a2 & 1u) != 0)) return a1 == a2;
+    return lean_nat_big_eq(a1, a2);
+}
+
+LEAN_EXPORT lean_obj_res lean_box_uint32(uint32_t v) {
+    lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(uint32_t));
+    lean_ctor_set_uint32(r, 0, v);
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res lean_box_uint64(uint64_t v) {
+    lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(uint64_t));
+    lean_ctor_set_uint64(r, 0, v);
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res lean_box_usize(size_t v) {
+    lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(size_t));
+    lean_ctor_set_usize(r, 0, v);
+    return r;
+}
+
+LEAN_EXPORT lean_obj_res lean_box_float(double v) {
+    lean_obj_res r = lean_alloc_ctor(0, 0, sizeof(double));
+    lean_ctor_set_float(r, 0, v);
+    return r;
+}
 
 LEAN_EXPORT void lean_mark_persistent(lean_object * o) {
     if (lean_is_scalar(o) || o == NULL || o->m_rc == 0) return;
@@ -420,7 +570,6 @@ LEAN_EXPORT void lean_mark_persistent(lean_object * o) {
         lean_mark_persistent(lean_to_thunk(o)->m_value);
         lean_mark_persistent(lean_to_thunk(o)->m_closure);
     }
-    /* LeanRef's m_value stays RC-managed so ST.Ref remains mutable and leak-free */
 }
 
 typedef lean_object* (*lean_cfun1)(lean_object*);
@@ -494,8 +643,6 @@ LEAN_EXPORT lean_object * lean_apply_n(lean_object * f, unsigned n, lean_object 
             for (unsigned i = 0; i < fixed; i++) full[i] = c->m_objs[i];
             lean_free_object(f);
         } else {
-            // A closure held elsewhere, as nearly every one called is: its values are shared with the call and
-            // it stays, the counts changed here and not through a call each (0 is a persistent object)
             for (unsigned i = 0; i < fixed; i++) {
                 lean_object * v = c->m_objs[i];
                 if (!lean_is_scalar(v) && v->m_rc != 0) v->m_rc++;
@@ -517,33 +664,124 @@ LEAN_EXPORT lean_object * lean_apply_m(lean_object * f, unsigned n, lean_object 
     return lean_apply_n(f, n, args);
 }
 
+static __attribute__((noinline)) void release_closure_1(lean_object * f, lean_object * v0) {
+    int rc = f->m_rc;
+    if (rc == 1) lean_free_object(f);
+    else {
+        if (!lean_is_scalar(v0) && v0->m_rc != 0) v0->m_rc++;
+        if (rc != 0) f->m_rc = rc - 1;
+    }
+}
+
+static __attribute__((noinline)) void release_closure_2(lean_object * f, lean_object * v0, lean_object * v1) {
+    int rc = f->m_rc;
+    if (rc == 1) lean_free_object(f);
+    else {
+        if (!lean_is_scalar(v0) && v0->m_rc != 0) v0->m_rc++;
+        if (!lean_is_scalar(v1) && v1->m_rc != 0) v1->m_rc++;
+        if (rc != 0) f->m_rc = rc - 1;
+    }
+}
+
 LEAN_EXPORT lean_object* lean_apply_1(lean_object* f, lean_object* a1) {
     lean_closure_object * c = lean_to_closure(f);
-    if (LEAN_LIKELY(c->m_arity == 1 && c->m_num_fixed == 0)) {
+    unsigned arity = c->m_arity, fixed = c->m_num_fixed;
+    if (LEAN_LIKELY(arity == fixed + 1u)) {
         void * fn = c->m_fun;
-        lean_dec_ref(f);
-        return ((lean_cfun1)fn)(a1);
+        if (fixed == 0u) {
+            if (f->m_rc != 0) lean_dec_ref(f);
+            return ((lean_cfun1)fn)(a1);
+        }
+        if (fixed == 1u) {
+            lean_object * v0 = c->m_objs[0];
+            release_closure_1(f, v0);
+            return ((lean_cfun2)fn)(v0, a1);
+        }
+        if (fixed == 2u) {
+            lean_object * v0 = c->m_objs[0], * v1 = c->m_objs[1];
+            release_closure_2(f, v0, v1);
+            return ((lean_cfun3)fn)(v0, v1, a1);
+        }
     }
     lean_object * args[1] = { a1 };
     return lean_apply_n(f, 1, args);
 }
 LEAN_EXPORT lean_object* lean_apply_2(lean_object* f, lean_object* a1, lean_object* a2) {
+    lean_closure_object * c = lean_to_closure(f);
+    unsigned arity = c->m_arity, fixed = c->m_num_fixed;
+    if (LEAN_LIKELY(arity == fixed + 2u)) {
+        void * fn = c->m_fun;
+        if (fixed == 0u) {
+            if (f->m_rc != 0) lean_dec_ref(f);
+            return ((lean_cfun2)fn)(a1, a2);
+        }
+        if (fixed == 1u) {
+            lean_object * v0 = c->m_objs[0];
+            release_closure_1(f, v0);
+            return ((lean_cfun3)fn)(v0, a1, a2);
+        }
+        if (fixed == 2u) {
+            lean_object * v0 = c->m_objs[0], * v1 = c->m_objs[1];
+            release_closure_2(f, v0, v1);
+            return ((lean_cfun4)fn)(v0, v1, a1, a2);
+        }
+    }
     lean_object * args[2] = { a1, a2 };
     return lean_apply_n(f, 2, args);
 }
 LEAN_EXPORT lean_object* lean_apply_3(lean_object* f, lean_object* a1, lean_object* a2, lean_object* a3) {
+    lean_closure_object * c = lean_to_closure(f);
+    unsigned arity = c->m_arity, fixed = c->m_num_fixed;
+    if (LEAN_LIKELY(arity == fixed + 3u)) {
+        void * fn = c->m_fun;
+        if (fixed == 0u) {
+            if (f->m_rc != 0) lean_dec_ref(f);
+            return ((lean_cfun3)fn)(a1, a2, a3);
+        }
+        if (fixed == 1u) {
+            lean_object * v0 = c->m_objs[0];
+            release_closure_1(f, v0);
+            return ((lean_cfun4)fn)(v0, a1, a2, a3);
+        }
+    }
     lean_object * args[3] = { a1, a2, a3 };
     return lean_apply_n(f, 3, args);
 }
 LEAN_EXPORT lean_object* lean_apply_4(lean_object* f, lean_object* a1, lean_object* a2, lean_object* a3, lean_object* a4) {
+    lean_closure_object * c = lean_to_closure(f);
+    unsigned arity = c->m_arity, fixed = c->m_num_fixed;
+    if (LEAN_LIKELY(arity == fixed + 4u)) {
+        void * fn = c->m_fun;
+        if (fixed == 0u) {
+            if (f->m_rc != 0) lean_dec_ref(f);
+            return ((lean_cfun4)fn)(a1, a2, a3, a4);
+        }
+        if (fixed == 1u) {
+            lean_object * v0 = c->m_objs[0];
+            release_closure_1(f, v0);
+            return ((lean_cfun5)fn)(v0, a1, a2, a3, a4);
+        }
+    }
     lean_object * args[4] = { a1, a2, a3, a4 };
     return lean_apply_n(f, 4, args);
 }
 LEAN_EXPORT lean_object* lean_apply_5(lean_object* f, lean_object* a1, lean_object* a2, lean_object* a3, lean_object* a4, lean_object* a5) {
+    lean_closure_object * c = lean_to_closure(f);
+    if (LEAN_LIKELY(c->m_arity == 5u && c->m_num_fixed == 0u)) {
+        void * fn = c->m_fun;
+        if (f->m_rc != 0) lean_dec_ref(f);
+        return ((lean_cfun5)fn)(a1, a2, a3, a4, a5);
+    }
     lean_object * args[5] = { a1, a2, a3, a4, a5 };
     return lean_apply_n(f, 5, args);
 }
 LEAN_EXPORT lean_object* lean_apply_6(lean_object* f, lean_object* a1, lean_object* a2, lean_object* a3, lean_object* a4, lean_object* a5, lean_object* a6) {
+    lean_closure_object * c = lean_to_closure(f);
+    if (LEAN_LIKELY(c->m_arity == 6u && c->m_num_fixed == 0u)) {
+        void * fn = c->m_fun;
+        if (f->m_rc != 0) lean_dec_ref(f);
+        return ((lean_cfun6)fn)(a1, a2, a3, a4, a5, a6);
+    }
     lean_object * args[6] = { a1, a2, a3, a4, a5, a6 };
     return lean_apply_n(f, 6, args);
 }
@@ -882,7 +1120,7 @@ LEAN_EXPORT uint32_t shief_u32arr_uget(b_lean_obj_arg a, uint32_t i) {
 }
 
 LEAN_EXPORT lean_obj_res shief_u32arr_uset(lean_obj_arg a, uint32_t i, uint32_t v) {
-    lean_object * r = LEAN_LIKELY(lean_is_exclusive(a)) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
+    lean_object * r = lean_is_exclusive(a) ? a : lean_copy_sarray(a, lean_sarray_capacity(a));
     u32arr_ptr(r)[i] = v;
     return r;
 }
@@ -902,7 +1140,6 @@ LEAN_EXPORT lean_obj_res shief_u32arr_push(lean_obj_arg a, uint32_t v) {
     return r;
 }
 
-/* `a` without a[lo, hi): drops those elements and shifts the rest down. */
 LEAN_EXPORT lean_obj_res shief_array_erase_range(lean_obj_arg a, uint32_t lo, uint32_t hi) {
     size_t sz = lean_array_size(a);
     if (hi > sz) hi = (uint32_t)sz;
@@ -914,7 +1151,6 @@ LEAN_EXPORT lean_obj_res shief_array_erase_range(lean_obj_arg a, uint32_t lo, ui
     lean_to_array(a)->m_size = sz - (hi - lo);
     return a;
 }
-
 
 LEAN_EXPORT size_t lean_utf8_n_strlen(char const * str, size_t n) {
     size_t len = 0;
@@ -995,7 +1231,6 @@ LEAN_EXPORT lean_obj_res lean_string_append(lean_obj_arg s1, b_lean_obj_arg s2) 
             o1->m_length += lean_string_len(s2);
             return s1;
         }
-        /* Geometric growth so repeated appends amortize to O(1) */
         size_t new_cap = o1->m_capacity * 2u;
         if (new_cap < new_sz) new_cap = new_sz;
         lean_object * r = lean_alloc_string(new_sz, new_cap, o1->m_length + lean_string_len(s2));
@@ -1210,14 +1445,17 @@ LEAN_EXPORT lean_external_class * lean_register_external_class(lean_external_fin
     return cls;
 }
 
-LEAN_EXPORT lean_object* lean_obj_once_cold(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void)) {
-    if (tok->state == 0) {
+LEAN_EXPORT lean_object* lean_obj_once(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void)) {
+    if (LEAN_UNLIKELY(tok->state == 0)) {
         lean_object * v = init();
         lean_mark_persistent(v);
         *loc = v;
         tok->state = 1;
     }
     return *loc;
+}
+LEAN_EXPORT lean_object* lean_obj_once_cold(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void)) {
+    return lean_obj_once(loc, tok, init);
 }
 LEAN_EXPORT uint8_t lean_uint8_once_cold(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void)) {
     if (tok->state == 0) { *loc = init(); tok->state = 1; }
@@ -1387,7 +1625,6 @@ LEAN_EXPORT uint8_t  lean_float32_isfinite(float a) { return !lean_float32_isnan
 LEAN_EXPORT float    lean_float32_of_bits(uint32_t u) { float d; __builtin_memcpy(&d, &u, 4); return d; }
 LEAN_EXPORT uint32_t lean_float32_to_bits(float d) { uint32_t u; __builtin_memcpy(&u, &d, 4); return u; }
 
-/* Init's object code isn't linked, so the Init definitions generated code references live here */
 LEAN_EXPORT lean_object * l_FloatArray_empty = NULL;
 __attribute__((weak)) LEAN_EXPORT lean_object * l_ByteArray_empty = NULL;
 
@@ -1400,7 +1637,6 @@ LEAN_EXPORT double l_Float_ofScientific(lean_object * m, uint8_t sign, lean_obje
     return sign ? v / p : v * p;
 }
 
-/* Minimal Init stub: prevents pulling 400KB of Init.Data.Format / IO.FS / Repr */
 LEAN_EXPORT lean_object * initialize_Init(uint8_t builtin) {
     (void)builtin;
     if (l_FloatArray_empty == NULL) {
@@ -1475,3 +1711,4 @@ LEAN_EXPORT double lean_float_scaleb(double a, b_lean_obj_arg b) {
     else if (e < 0) r /= (double)((uint64_t)1 << (-e));
     return r;
 }
+

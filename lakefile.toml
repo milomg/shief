@@ -1,6 +1,6 @@
 name = "shief"
 version = "0.1.0"
-defaultTargets = ["Shief", "Examples"]
+defaultTargets = ["Shief"]
 
 [[lean_lib]]
 name = "Shief"
@@ -10,17 +10,14 @@ name = "ShiefTools"
 
 [[lean_lib]]
 name = "Examples"
+srcDir = "examples"
 globs = ["Examples.+"]
 
-[[lean_exe]]
-name = "shief-wasm"
-root = "ShiefTools.Main"
-
-[[lean_exe]]
-name = "shief-dev"
-root = "ShiefTools.Dev"
-
-# Scratch module written by the playground; not a default target
 [[lean_lib]]
-name = "Playground"
-globs = ["Playground.+"]
+name = "TestApps"
+srcDir = "test"
+globs = ["TestApps.+"]
+
+[[lean_exe]]
+name = "shief"
+root = "ShiefTools.Main"

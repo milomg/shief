@@ -1,5 +1,3 @@
--- Not `Lean.Data.Json`: keeps `Std.Internal.Parsec` and other toolchain modules out of WASM bundles.
-
 namespace Shief
 
 inductive Json where
@@ -10,7 +8,6 @@ inductive Json where
   | arr  (xs : Array Json)
   | obj  (fs : Array (String × Json))
   deriving Inhabited, BEq
-
 
 namespace Json
 
@@ -80,15 +77,12 @@ def i32? : Json → Option Int32
   | .num n => some n.toInt32
   | _ => none
 
-/-! Parsing: plain recursion over the bytes, one result type, no monad stack. -/
-
 private inductive R where
   | ok  (v : Json) (i : Nat)
   | err (msg : String)
 
 private instance : Inhabited R := ⟨.err ""⟩
 
-/-- The byte at `i`, or 0 past the end (0 never starts or continues a JSON token). -/
 @[inline] private def byteAt (bs : ByteArray) (i : Nat) : UInt8 :=
   if h : i < bs.size then bs[i] else 0
 
@@ -104,7 +98,6 @@ private partial def digitsToFloat (bs : ByteArray) (i stop : Nat) (acc : Float) 
   if i < stop then digitsToFloat bs (i + 1) stop (acc * 10.0 + (byteAt bs i - 0x30).toFloat)
   else acc
 
-/-- Exponent digits, saturating: anything past 9999 is ±infinity or 0 anyway. -/
 private partial def digitsToExp (bs : ByteArray) (i stop : Nat) (acc : Nat) : Nat :=
   if i < stop then
     digitsToExp bs (i + 1) stop (if acc < 10000 then acc * 10 + (byteAt bs i - 0x30).toNat else acc)
@@ -120,8 +113,6 @@ private def pow10 (n : Nat) : Float := Id.run do
     e := e / 2
   return acc
 
-/-- `bs[i] = '-'` or a digit. All digits form one mantissa, then a single scale by 10^k
-(exact, so correctly rounded, for up to 15 significant digits and |k| ≤ 22). -/
 private def parseNumber (bs : ByteArray) (i : Nat) : R :=
   let neg := byteAt bs i == 0x2D
   let i0 := if neg then i + 1 else i
@@ -156,7 +147,6 @@ private def parseNumber (bs : ByteArray) (i : Nat) : R :=
   else if b >= 0x61 && b <= 0x66 then (b - 0x57).toUInt32
   else 16
 
-/-- The four hex digits at `i`, or `none`. -/
 private def hex4 (bs : ByteArray) (i : Nat) : Option UInt32 :=
   let a := hexVal (byteAt bs i)
   let b := hexVal (byteAt bs (i + 1))
@@ -172,8 +162,6 @@ private def pushUtf8 (out : ByteArray) (c : UInt32) : ByteArray :=
   else if c < 0x10000 then ((out.push ((0xE0 : UInt32) ||| (c >>> 12)).toUInt8).push (cont 6)).push (cont 0)
   else (((out.push ((0xF0 : UInt32) ||| (c >>> 18)).toUInt8).push (cont 12)).push (cont 6)).push (cont 0)
 
-/-- `\u` escape whose digits start at `i`: a code point (surrogate pairs joined, a lone
-surrogate becomes U+FFFD) and the index after it. -/
 private def unicodeEscape (bs : ByteArray) (i : Nat) : Option (UInt32 × Nat) :=
   match hex4 bs i with
   | none => none
@@ -188,7 +176,6 @@ private def unicodeEscape (bs : ByteArray) (i : Nat) : Option (UInt32 × Nat) :=
     else if hi >= 0xD800 && hi <= 0xDFFF then some (0xFFFD, i + 4)
     else some (hi, i + 4)
 
-/-- String body from `i` (just past the opening quote); unescaped runs are copied whole. -/
 private partial def parseStringFrom (bs : ByteArray) (i : Nat) (start : Nat) (out : ByteArray) : R :=
   if h : i < bs.size then
     let b := bs[i]
@@ -215,13 +202,11 @@ private partial def parseStringFrom (bs : ByteArray) (i : Nat) (start : Nat) (ou
     else parseStringFrom bs (i + 1) start out
   else .err "unexpected end of JSON"
 
-/-- A string whose opening quote is at `i`. -/
 @[inline] private def parseString (bs : ByteArray) (i : Nat) : R :=
   if byteAt bs i == 0x22 then parseStringFrom bs (i + 1) (i + 1) .empty
   else if i < bs.size then .err "expected '\"'"
   else .err "unexpected end of JSON"
 
-/-- The ASCII word `w` at `i`. -/
 private def word (bs : ByteArray) (i : Nat) (w : String) (v : Json) : R :=
   let ws := w.toUTF8
   if (List.range ws.size).all (fun k => byteAt bs (i + k) == ws[k]!) then .ok v (i + ws.size)
@@ -248,7 +233,6 @@ private partial def parseValue (bs : ByteArray) (i : Nat) : R :=
       else .err "unexpected character in JSON"
   else .err "unexpected end of JSON"
 
-/-- Elements from `i` (after `[` or `,`). -/
 private partial def parseArray (bs : ByteArray) (i : Nat) (xs : Array Json) : R :=
   match parseValue bs i with
   | .ok v j =>
@@ -259,7 +243,6 @@ private partial def parseArray (bs : ByteArray) (i : Nat) (xs : Array Json) : R 
     | _ => .err "expected ',' or ']' in JSON array"
   | r => r
 
-/-- Members from `i` (after `{` or `,`). -/
 private partial def parseObject (bs : ByteArray) (i : Nat) (fs : Array (String × Json)) : R :=
   match parseString bs (skipWs bs i) with
   | .ok (.str k) j =>
@@ -321,3 +304,4 @@ def Json.fieldAs? {α : Type} [FromJson α] (j : Json) (key : String) : Except S
   | none => .error s!"missing JSON field '{key}'"
 
 end Shief
+

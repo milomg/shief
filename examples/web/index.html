@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shief (Lean 4 → WASM) — Benchmark</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.42857143;
+      color: #333;
+      background-color: #fff;
+    }
+    .container {
+      width: 100%;
+      max-width: 1170px;
+      margin: 0 auto;
+      padding: 0 15px;
+    }
+    .jumbotron {
+      padding: 36px 40px;
+      margin: 16px 0 24px;
+      background-color: #eee;
+      border-radius: 6px;
+    }
+    .jumbotron h1 {
+      margin: 0;
+      font-size: 36px;
+      font-weight: 500;
+      line-height: 1.1;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      margin: 0 -10px;
+      align-items: center;
+    }
+    .col-md-6 {
+      width: 50%;
+      padding: 0 10px;
+    }
+    .col-sm-6 {
+      width: 50%;
+      padding: 0 6px;
+    }
+    .smallpad {
+      padding-top: 5px;
+      padding-bottom: 5px;
+    }
+    .btn {
+      display: inline-block;
+      padding: 6px 12px;
+      font-size: 14px;
+      font-weight: 400;
+      line-height: 1.42857143;
+      text-align: center;
+      white-space: nowrap;
+      vertical-align: middle;
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      user-select: none;
+    }
+    .btn-primary {
+      color: #fff;
+      background-color: #337ab7;
+      border-color: #2e6da4;
+    }
+    .btn-primary:hover {
+      background-color: #286090;
+      border-color: #204d74;
+    }
+    .btn-block {
+      display: block;
+      width: 100%;
+    }
+    .table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 20px;
+    }
+    .table td {
+      padding: 8px;
+      line-height: 1.42857143;
+      vertical-align: top;
+      border-top: 1px solid #ddd;
+    }
+    .table-striped > tbody > tr:nth-of-type(odd) {
+      background-color: #f9f9f9;
+    }
+    .table-hover > tbody > tr:hover {
+      background-color: #f5f5f5;
+    }
+    .table > tbody > tr.danger > td {
+      background-color: #f2dede;
+    }
+    .table > tbody > tr.danger:hover > td {
+      background-color: #ebcccc;
+    }
+    .col-md-1 { width: 8.3333%; }
+    .col-md-4 { width: 33.3333%; }
+    .col-md-6 { width: 50%; }
+    .test-data a {
+      color: #337ab7;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .test-data a:hover {
+      color: #23527c;
+      text-decoration: underline;
+    }
+    .glyphicon {
+      display: inline-block;
+      font-style: normal;
+      font-weight: 700;
+      line-height: 1;
+    }
+    .glyphicon-remove::before {
+      content: "\00d7";
+      font-size: 16px;
+    }
+    .nav-bar {
+      max-width: 1170px;
+      margin: 12px auto 0;
+      padding: 0 15px;
+      font-size: 13px;
+    }
+    .nav-bar a { color: #337ab7; text-decoration: none; font-weight: 500; }
+    .nav-bar a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="nav-bar">
+    <strong>Shief Apps:</strong>
+    <span>10k Keyed Benchmark</span> ·
+    <a href="./dashboard.html">Components Dashboard</a> ·
+    <a href="./whiteboard.html">Whiteboard</a>
+  </div>
+  <div id="main"></div>
+
+  <script type="module">
+    import { mount } from "../../web/shief-host.js";
+    window.__shief = await mount("../../dist/bench.wasm", document.getElementById("main"));
+  </script>
+</body>
+</html>

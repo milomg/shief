@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Shief — Components Dashboard</title>
+  <style>
+    body { margin: 0; padding: 24px 16px; font: 15px/1.5 -apple-system, system-ui, sans-serif; color: #1f2937; background: #f3f4f6; }
+    #main { max-width: 640px; margin: 0 auto; }
+    button { cursor: pointer; }
+  </style>
+</head>
+<body>
+  <p><a href="./index.html">Benchmark</a> · <strong>Dashboard</strong> · <a href="./whiteboard.html">Whiteboard</a></p>
+  <div id="main"></div>
+  <script type="module">
+    import { mount } from "../../web/shief-host.js";
+    window.__shiefDash = await mount("../../dist/dashboard.wasm", document.getElementById("main"));
+  </script>
+</body>
+</html>

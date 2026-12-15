@@ -1,7 +1,5 @@
 import Shief.Json
 
-/-! HTTP requests and responses and the page location, as plain data (`fetch`, `getLocation` in `Shief/Std.lean`). -/
-
 namespace Shief
 
 structure Header where
@@ -32,7 +30,6 @@ def Request.withBearer (req : Request) (token : String) : Request :=
   req.withHeader "Authorization" ("Bearer " ++ token)
 
 structure Response where
-  -- status 0: request failed (`body` is the error message)
   status  : UInt32
   body    : String
   headers : Array Header := #[]
@@ -69,3 +66,4 @@ def queryParam? (loc : Location) (key : String) : Option String :=
 end Location
 
 end Shief
+

@@ -47,7 +47,6 @@ const handlers = {
   reload: () => location.reload(),
 };
 
-// A new boot id means the server restarted: reload, whatever it rebuilt meanwhile
 async function poll() {
   let seq = null;
   let retryMs = 500;
@@ -74,3 +73,4 @@ async function poll() {
 }
 
 poll();
+
