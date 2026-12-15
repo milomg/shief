@@ -131,4 +131,3 @@ def chips {α κ : Type} [BEq κ] [Hashable κ] (items : σ → Array α) (key :
 end
 
 end Examples.Widgets
-

@@ -142,14 +142,34 @@ def findShiefRoot : IO System.FilePath := do
         if let some d := dir? then candidates := pushUnique candidates d
   for r in candidates do
     if ← (r / "c" / "src" / "shief_bridge.c").pathExists then return r
-  throw <| IO.userError "Could not locate `shief` package root (c/src/shief_bridge.c); set SHIEF_ROOT or add `shief` to lakefile.toml"
+  throw <| IO.userError "Could not locate `shief` package root (c/src/shief_bridge.c); set SHIEF_ROOT or require `shief` in your lakefile"
+
+/-- The `lean_lib`s (name, srcDir) of a package, by a line scan of its `lakefile.lean` (where a
+library runs from `lean_lib X` to the next unindented line) or else its `lakefile.toml`. -/
+def lakeLibs (pkgRoot : System.FilePath) : IO (Array (String × System.FilePath)) := do
+  let leanCfg ← readFile? (pkgRoot / "lakefile.lean")
+  let txt := leanCfg.getD ((← readFile? (pkgRoot / "lakefile.toml")).getD "")
+  let mut libs := #[]
+  let mut cur : Option (String × System.FilePath) := none
+  for line in txt.splitOn "\n" do
+    let t := line.trimAscii.toString
+    let words := t.splitOn " "
+    let opens := if leanCfg.isSome then !line.isEmpty && !line.front.isWhitespace && !t.startsWith "--"
+      else t.startsWith "[["
+    if opens then
+      if let some c := cur then libs := libs.push c
+      cur := if leanCfg.isSome && words[0]? == some "lean_lib" then some ((words[1]?.getD "").replace "\"" "", ".")
+        else if t == "[[lean_lib]]" then some ("", ".") else none
+    else if let some (n, d) := cur then
+      if let some v := tomlStr? t "name" then cur := some (v, d)
+      else if let some v := tomlStr? t "srcDir" then cur := some (n, v)
+  if let some c := cur then libs := libs.push c
+  return libs.filter (!·.1.isEmpty)
 
 def lakeSrcDirs (pkgRoot : System.FilePath) : IO (Array System.FilePath) := do
   let mut dirs : Array System.FilePath := #[pkgRoot]
-  if let some txt ← readFile? (pkgRoot / "lakefile.toml") then
-    for line in txt.splitOn "\n" do
-      if let some d := tomlStr? line.trimAscii.toString "srcDir" then
-        dirs := pushUnique dirs (if pkgRoot == "." then d else pkgRoot / d)
+  for (_, d) in ← lakeLibs pkgRoot do
+    if d != "." then dirs := pushUnique dirs (if pkgRoot == "." then d else pkgRoot / d)
   return dirs
 
 def target (appMod : String) (out : Option String := none) : Target :=
@@ -158,31 +178,16 @@ def target (appMod : String) (out : Option String := none) : Target :=
 def selectTargets (apps : Array String) (out : Option String) : IO (Array Target) := do
   if apps.size == 1 then return #[target apps[0]! out]
   if !apps.isEmpty then return apps.map (target ·)
-  let some txt ← readFile? "lakefile.toml" | return #[]
-  let mut libs : Array (String × System.FilePath) := #[]
-  let mut inLib := false
-  let mut cur : String × System.FilePath := ("", ".")
-  let flush (keep : Bool) (c : String × System.FilePath) (acc : Array (String × System.FilePath)) :=
-    if keep && !c.1.isEmpty && c.1 != "Shief" && c.1 != "ShiefTools" then acc.push c else acc
-  for line in txt.splitOn "\n" do
-    let t := line.trimAscii.toString
-    if t.startsWith "[[" then
-      libs := flush inLib cur libs
-      inLib := t == "[[lean_lib]]"
-      cur := ("", ".")
-    else if inLib then
-      if let some v := tomlStr? t "name" then cur := (v, cur.2)
-      else if let some v := tomlStr? t "srcDir" then cur := (cur.1, v)
-  libs := flush inLib cur libs
+  let libs := (← lakeLibs ".").filter fun (n, _) => n != "Shief" && n != "ShiefTools"
   let mut mods := #[]
   for (name, srcDir) in libs do
     let rootFile := if srcDir == "." then System.FilePath.mk (name ++ ".lean") else srcDir / (name ++ ".lean")
     if let some s ← readFile? rootFile then
-      if hasSubstr s "App.run" then mods := mods.push name
+      if hasSubstr s "initialize App.run" then mods := mods.push name
     let dir := srcDir / name
     if ← dir.isDir then
       for e in ← dir.readDir do
-        if e.path.extension == some "lean" && hasSubstr (← IO.FS.readFile e.path) "App.run" then
+        if e.path.extension == some "lean" && hasSubstr (← IO.FS.readFile e.path) "initialize App.run" then
           mods := mods.push s!"{name}.{e.path.fileStem.getD ""}"
   return (mods.qsort (· < ·)).map (target ·)
 

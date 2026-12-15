@@ -223,6 +223,15 @@ def frags : View Model Msg := html! s =>
   <ul class="marked">
     <For each={s.groups} key={g.id} as=g><Show when={g.isOpen}><li class="mk" on:click={.hit s!"mk {g.id}"}>{g.name}</li></Show></For>
   </ul>
+  <ol class="kinds">
+    <For each={s.groups} key={g.id} as=g>
+      <Match on={(g.isOpen, g.id)}>
+        <Case pat={(true, 1)}><Mount component={ticker} props={g.id}/></Case>
+        <Case pat={(true, _)}><b class="kd" on:click={.hit s!"kd {g.id}"}>{g.name}</b>"!"</Case>
+        <Case pat={(false, 2)}><i class="kc" on:click={.hit s!"kc {g.id}"}>{g.name}</i></Case>
+      </Match>
+    </For>
+  </ol>
   <Show when={s.flag}><For each={s.terms} key={t.id} as=t><a class="direct" on:click={.hit s!"direct {t.id}"}>{t.name}</a></For></Show>
   <Match on={s.mode}>
     <Case pat={0}><em class="m0" on:click={.hit "m0"}>"zero"</em>" and text"</Case>

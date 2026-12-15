@@ -795,7 +795,39 @@ suites.push(() => {
       assert(clickAll(".mk", ul) === "mk 1, mk 2", clickAll(".mk", ul));
       click($(".open-g1")); click($(".open-g2")); click($(".open-y"));
       assert($$(".mk", ul).length === 0 && $$(".foot", nest).length === 0 && $$(".deep", nest).length === 0, "closed");
-      assert(count(ul) === 4 && kids(ul).every((n) => n.nodeType === 8), "two comments a row");
+      assert(count(ul) === 2 && kids(ul).every((n) => n.nodeType === 8), "a closed <Show> row is one comment");
+      click($(".open-g2"));
+      assert(kids(ul)[0].nodeType === 8 && kids(ul)[1].className === "mk" && count(ul) === 2, "opened in its row's place");
+      click($(".rev-groups"));
+      assert(kids(ul)[0].className === "mk" && clickAll(".mk", ul) === "mk 2", "moves with its row");
+      click($(".open-g2"));
+      click($(".rev-groups"));
+    }],
+    ["<For> rows that are a lone <Match>: no wrapper, arms swap in place, a component arm, no match", ({ $, $$ }) => {
+      const ol = $(".kinds"), hit = () => text($(".hit"));
+      const shape = () => kids(ol).map((n) => n.nodeType === 8 ? "#" : n.nodeType === 3 ? n.data : n.className).join("|");
+      assert(shape() === "#|kc", `closed g1 shows nothing, closed g2 its arm: ${shape()}`);
+      click($(".kc", ol)); assert(hit() === "kc 2", hit());
+      click($(".open-g2"));
+      assert(shape() === "#|kd|!", `g2's arm replaced where it was: ${shape()}`);
+      click($(".kd", ol)); assert(hit() === "kd 2", hit());
+      const n0 = intervals.size;
+      click($(".open-g1"));
+      assert(shape() === "ticks |tk-n|tk-go|kd|!", `the component in g1's place: ${shape()}`);
+      click($(".tk-go", ol));
+      assert(intervals.size === n0 + 1, `timer ${intervals.size}`);
+      tickAll();
+      assert(text($(".tk-n", ol)) === "1", text($(".tk-n", ol)));
+      click($(".rev-groups"));
+      assert(shape() === "kd|!|ticks |tk-n|tk-go", `rows move whole: ${shape()}`);
+      click($(".kd", ol)); assert(hit() === "kd 2", hit());
+      tickAll();
+      assert(text($(".tk-n", ol)) === "2", "the component keeps its state when moved");
+      click($(".open-g1"));
+      assert(shape() === "kd|!|#" && intervals.size === n0, `the component gone, its timer stopped: ${shape()}`);
+      click($(".rev-groups")); click($(".open-g2"));
+      assert(shape() === "#|kc", shape());
+      click($(".kc", ol)); assert(hit() === "kc 2", hit());
     }],
     ["a <Match> of a template arm and a lone component arm, neither wrapped", ({ $ }) => {
       const host = $(".frag-host");

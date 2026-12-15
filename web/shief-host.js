@@ -471,9 +471,12 @@ export async function mount(wasmSource, rootEl, options = {}) {
       },
     },
   };
-  const src = typeof wasmSource === "string" || wasmSource instanceof URL
-    ? await (await fetch(wasmSource)).arrayBuffer() : wasmSource;
-  ({ instance: { exports: wasm } } = await WebAssembly.instantiate(src, imports));
+  if (options.instantiate) wasm = await options.instantiate(imports);
+  else {
+    const src = typeof wasmSource === "string" || wasmSource instanceof URL
+      ? await (await fetch(wasmSource)).arrayBuffer() : wasmSource;
+    ({ instance: { exports: wasm } } = await WebAssembly.instantiate(src, imports));
+  }
   memory = wasm.memory;
   sync();
   routeOff = (wasm.shief_route_ptr() >>> 0) >>> 2;

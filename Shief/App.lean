@@ -195,11 +195,14 @@ instance {σ μ : Type} : Rooted (Inst σ μ) := ⟨Inst.base, Inst.slot⟩
 @[implemented_by modifyRefImpl, inline] def modifyRef {α : Type} (r : IO.Ref α) (f : α → BaseIO α) : BaseIO Unit := do
   r.set (← f (← r.get))
 
-@[nospecialize] def Live.of {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) (place : NodeId) (tag : Nat) (s : σ) : BaseIO (Live σ μ) := do
-  let ref ← IO.mkRef (← Mount.mount t s place 0 tag)
+@[nospecialize] def Live.hold {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) (r : ρ) : BaseIO (Live σ μ) := do
+  let ref ← IO.mkRef r
   return { update := fun s => modifyRef ref (Mount.update t · s)
            dispatch := fun slot ev => do Mount.dispatch t (← ref.get) slot ev
            dispose := fun detach => do Mount.dispose t (← ref.get) detach }
+
+@[nospecialize] def Live.of {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) (place : NodeId) (tag : Nat) (s : σ) : BaseIO (Live σ μ) := do
+  Live.hold t (← Mount.mount t s place 0 tag)
 
 @[noinline] private def once {α : Type} (make : BaseIO α) : BaseIO (BaseIO α) := do
   let made ← IO.mkRef none
@@ -220,6 +223,35 @@ instance {σ μ : Type} : Mount (Erased σ μ) (Live σ μ) σ μ where
 
 @[nospecialize] def Tpl.lazy {σ μ : Type} (v : Unit → View σ μ) : Spec σ μ (Tpl σ μ) :=
   compile (v ())
+
+/-- A lone comment: what a `RowSwitch` shows when no arm matches, so the row keeps a node -/
+@[nospecialize] def Tpl.blank {σ μ : Type} : Spec σ μ (Tpl σ μ) := compile default
+
+/-- A `Live` that is a list row: where its nodes start (fixed for the rows `rootedHole` takes) and
+  its slot -/
+structure LiveRow (σ μ : Type) where
+  live  : Live σ μ
+  first : NodeId
+  slot  : Nat
+
+/-- A row whose type is erased, so a `RowSwitch` can hold arms of different types -/
+def RErased (σ μ : Type) := NodeId → Nat → Nat → σ → BaseIO (LiveRow σ μ)
+
+@[nospecialize] def rootedHole {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ] (d : Spec σ μ τ) :
+    Spec σ μ (RErased σ μ) := show BaseIO _ from do
+  let get ← once d
+  return fun place slot tag s => do
+    let t ← get
+    let r ← Mount.mount t s place slot tag
+    return { live := ← Live.hold t r, first := Rooted.first r, slot }
+
+instance {σ μ : Type} : Mount (RErased σ μ) (LiveRow σ μ) σ μ where
+  mount e s place slot tag := e place slot tag s
+  update _ l s := do l.live.update s; return l
+  dispatch _ l := l.live.dispatch
+  dispose _ l := l.live.dispose
+
+instance {σ μ : Type} : Rooted (LiveRow σ μ) := ⟨LiveRow.first, LiveRow.slot⟩
 
 structure Mapped (τ σ' μ' σ μ : Type) where
   inner : τ
@@ -309,6 +341,58 @@ instance {σ μ κ τ ρ : Type} [BEq κ] [Mount τ ρ σ μ] : Mount (Switch σ
 
 @[nospecialize] def showing {σ μ τ : Type} (cond : σ → Bool) (body : Spec σ μ τ) : Spec σ μ (Switch σ Nat τ) :=
   switch (fun s => if cond s then 0 else 1) id #[body]
+
+/-! A switch that is a whole list row (`<For>` around a lone `<Match>` or `<Show>`). It has no
+  anchor or wrapper of its own: the row is the arm it shows, mounted with the row's slot so events
+  route to it, and a new arm goes where the old one was. When `arm` gives no arm it shows `blank`
+  (a lone comment), so a row always has a node. -/
+
+structure RowSwitch (σ τ : Type) where
+  arm   : σ → Nat
+  arms  : Array τ
+  blank : τ
+
+structure RowShown (ρ : Type) where
+  arm  : Nat
+  inst : ρ
+  slot : Nat
+  tag  : Nat
+
+namespace RowSwitch
+variable {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ]
+
+@[noinline] private def armAt (w : @& RowSwitch σ τ) (arm : Nat) : τ :=
+  if h : arm < w.arms.size then w.arms[arm] else w.blank
+
+@[nospecialize] private def mount (w : @& RowSwitch σ τ) (s : σ) (place : NodeId) (slot tag : Nat) :
+    BaseIO (RowShown ρ) := do
+  let arm := w.arm s
+  return { arm, slot, tag, inst := ← Mount.mount (w.armAt arm) s place slot tag }
+
+@[nospecialize] private def update (w : @& RowSwitch σ τ) (sh : RowShown ρ) (s : σ) : BaseIO (RowShown ρ) := do
+  let arm := w.arm s
+  if arm == sh.arm then return { sh with inst := ← Mount.update (w.armAt arm) sh.inst s }
+  let inst ← Mount.mount (w.armAt arm) s ⟨(Rooted.first sh.inst).raw ||| SIB⟩ sh.slot sh.tag
+  Mount.dispose (w.armAt sh.arm) sh.inst true
+  return { sh with arm, inst }
+
+@[nospecialize] private def dispatch (w : @& RowSwitch σ τ) (sh : @& RowShown ρ) (slot : Nat) (ev : Ev) :
+    BaseIO (Option μ) :=
+  Mount.dispatch (w.armAt sh.arm) sh.inst slot ev
+
+@[nospecialize] private def dispose (w : @& RowSwitch σ τ) (sh : @& RowShown ρ) (detach : Bool) : BaseIO Unit :=
+  Mount.dispose (w.armAt sh.arm) sh.inst detach
+
+end RowSwitch
+
+instance {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ] : Mount (RowSwitch σ τ) (RowShown ρ) σ μ :=
+  ⟨RowSwitch.mount, RowSwitch.update, RowSwitch.dispatch, RowSwitch.dispose⟩
+
+instance {ρ : Type} [Rooted ρ] : Rooted (RowShown ρ) := ⟨fun sh => Rooted.first sh.inst, RowShown.slot⟩
+
+@[nospecialize] def rowSwitch {σ μ τ : Type} (arm : σ → Nat) (arms : Array (Spec σ μ τ)) (blank : Spec σ μ τ) :
+    Spec σ μ (RowSwitch σ τ) :=
+  show BaseIO _ from return { arm, arms := ← arms.mapM (show BaseIO τ from ·), blank := ← show BaseIO τ from blank }
 
 private def move (node before : NodeId) : BaseIO Unit := do op 4; u32 node.raw.toUInt32; u32 before.raw.toUInt32
 

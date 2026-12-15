@@ -49,11 +49,16 @@ extern uint32_t host_shief_js_op(
 
 static void hand_over_freed(void);
 
+#ifndef SHIEF_FLUSH_LENS
+#define SHIEF_FLUSH_LENS(f64s, strBytes)
+#endif
+
 static void wire_flush_raw(void) {
     if (g_op_count > 0) {
         hand_over_freed();
         uint32_t op_words  = (g_op_count + 3u) >> 2;
         uint32_t u32_len   = g_u32_pos;
+        SHIEF_FLUSH_LENS(g_f64_pos, g_str_pos);
         g_op_count = g_u32_pos = g_f64_pos = g_str_pos = 0;
         host_shief_flush(g_op_words, op_words, g_u32_args, u32_len, g_f64_args, g_str_buf);
     }

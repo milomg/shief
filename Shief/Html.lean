@@ -21,6 +21,8 @@ structure H where
   sinkName : String := ""
   body : Term := ⟨.missing⟩
   row   : Option (Option Name → Wrap → MacroM Term) := none
+  /-- The region as a list row of its own (`<Show>`, `<Match>`): a `RowSwitch` -/
+  rooted : Option (Wrap → MacroM Term) := none
 
 instance : Inhabited H := ⟨{ kind := .bind, make := fun _ => Macro.throwUnsupported }⟩
 
@@ -161,6 +163,21 @@ def emit (kids : Array (Node H)) (wrap : Wrap) (inSvg : Bool := false) : MacroM 
   let patchFn ← if patches.isEmpty then `(fun _ _ _ _ => pure ()) else `(fun o n tid base => $(← seq patches))
   `(Shief.View.mk $(quote spec) $nodes $(quote hasUses) $mountFn $patchFn #[$handlers,*] #[$lists,*])
 
+/-- An arm of a `RowSwitch`: a lone `<Mount>` as it is, anything else in a template; and whether it
+  is a plain template -/
+def rootedArm (kids : Array (Node H)) (w : Wrap) (inSvg : Bool) : MacroM (Term × Bool) := do
+  match lone kids with
+  | some { row := some mk, .. } => return (← mk none w, false)
+  | _ => return (← `(Shief.Tpl.lazy fun _ => $(← emit kids w inSvg)), true)
+
+def rowSwitch (arm : Term) (arms : Array (Term × Bool)) : MacroM Term := do
+  if arms.all (·.2) then
+    let views := arms.map (·.1)
+    `(Shief.rowSwitch $arm #[$views,*] Shief.Tpl.blank)
+  else
+    let views ← arms.mapM fun (a, _) => `(Shief.rootedHole $a)
+    `(Shief.rowSwitch $arm #[$views,*] (Shief.rootedHole Shief.Tpl.blank))
+
 def element (tag : String) (statics : Array (String × String)) (holes : Array H) (kids : Array (Node H)) : Node H :=
   match kids with
   | #[.hole x@{ kind := .bind, .. }] => .el tag statics (holes.push { x with sinkKind := 6, sinkName := "" }) #[]
@@ -181,7 +198,9 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
       | some { row := some mk, .. } => mk none w
       | some h => do h.make w
       | none => do `(Shief.Tpl.lazy fun _ => $(← emit kids w sc.inSvg))
-    return .hole { kind := .list, make := fun w => do `(Shief.hole (Shief.showing $(← w.fn c) $(← body w))) }
+    let rooted (w : Wrap) : MacroM Term := do
+      rowSwitch (← w.fn (← `(if $c then 0 else 1))) #[← rootedArm kids w sc.inSvg]
+    return .hole { kind := .list, rooted := some rooted, make := fun w => do `(Shief.hole (Shief.showing $(← w.fn c) $(← body w))) }
   | `(shiefViewNode| < For each = { $xs:term } $[key = { $key? }]? as = $r:ident > $kids:shiefViewNode* </ For >) =>
     let xs ← liftNames sc xs
     let rowScope : Scope := { vars := #[r.getId], outer := sc.outer ++ sc.vars, inSvg := sc.inSvg }
@@ -193,6 +212,7 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
       let rowWrap : Wrap := fun x b => `(let $r := $x; $b)
       let row ← match lone kids with
         | some { row := some mk, .. } => mk (some r.getId) rowWrap
+        | some { rooted := some mk, .. } => mk rowWrap
         | _ => do `(Shief.Tpl.lazy fun _ => $(← emit kids rowWrap sc.inSvg))
       return .hole { kind := .list, make := fun w => do `(Shief.list $(← w.fn xs) $keyArg $row) }
     else
@@ -202,6 +222,7 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
       let rowWrap : Wrap := fun x b => `(match $x:term with | ($r, $pat) => $b)
       let row ← match lone kids with
         | some { row := some mk, .. } => mk none rowWrap
+        | some { rooted := some mk, .. } => mk rowWrap
         | _ => do `(Shief.Tpl.lazy fun _ => $(← emit kids rowWrap sc.inSvg))
       let outer ← tuple (← lf.outs.mapM (liftNames sc))
       let outPat ← names lf.outs.size outName
@@ -235,7 +256,15 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
       | _ => Macro.throwErrorAt c "html!: <Match> holds only <Case pat={…}>…</Case>"
     let arms := found
     let erase := arms.any fun (_, body) => (lone body).isSome
-    return .hole { kind := .list, make := fun w => do
+    let pick ← (arms.zipIdx).foldrM (fun ((p, _), k) rest => `(match $e:term with | $p => $(Syntax.mkNumLit (toString k)) | _ => $rest))
+      (← `($(Syntax.mkNumLit (toString arms.size))))
+    let rooted (w : Wrap) : MacroM Term := do
+      let mut views := #[]
+      for (p, body) in arms do
+        let aw : Wrap := fun x b => do w x (← `(match $e:term with | $p => $b | _ => default))
+        views := views.push (← rootedArm body aw sc.inSvg)
+      rowSwitch (← w.fn pick) views
+    return .hole { kind := .list, rooted := some rooted, make := fun w => do
       let mut views := #[]
       for (p, body) in arms do
         let aw : Wrap := fun x b => do w x (← `(match $e:term with | $p => $b | _ => default))
@@ -244,8 +273,6 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
           | none, true => do `(Shief.hole (Shief.Tpl.lazy fun _ => $(← emit body aw sc.inSvg)))
           | none, false => do `(Shief.Tpl.lazy fun _ => $(← emit body aw sc.inSvg))
         views := views.push view
-      let pick ← (arms.zipIdx).foldrM (fun ((p, _), k) rest => `(match $e:term with | $p => $(Syntax.mkNumLit (toString k)) | _ => $rest))
-        (← `($(Syntax.mkNumLit (toString arms.size))))
       `(Shief.hole (Shief.switch $(← w.fn pick) id #[$views,*])) }
   | `(shiefViewNode| < Mount $attrs:shiefViewAttr* />) =>
     let mut view? := none
