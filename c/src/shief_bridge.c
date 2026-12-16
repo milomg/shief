@@ -231,7 +231,6 @@ LEAN_EXPORT lean_obj_res shief_wire_reserve(uint32_t ops, uint32_t u32s, uint32_
 LEAN_EXPORT lean_obj_res shief_wire_op(uint8_t op) { put_op(op); return lean_box(0); }
 
 LEAN_EXPORT lean_obj_res shief_wire_u32(uint32_t v) { reserve_u32(1); g_u32_args[g_u32_pos++] = v; return lean_box(0); }
-LEAN_EXPORT lean_obj_res shief_wire_f64(double v)   { reserve_f64(1); g_f64_args[g_f64_pos++] = v; return lean_box(0); }
 
 LEAN_EXPORT lean_obj_res shief_wire_str_tagged(b_lean_obj_arg s) {
     reserve_u32(2);

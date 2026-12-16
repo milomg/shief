@@ -42,7 +42,7 @@ const studioBackend = (call, id, readNames, onError) => async (imports) => {
       let p = INGRESS_AT;
       for (let i = 0; i < count; i++) {
         const tag = dv.getUint32(p, true);
-        p += tag === 0 ? 8 + dv.getUint32(p + 4, true) : tag === 5 ? 12 : 4;
+        p += tag === 0 ? 8 + (dv.getUint32(p + 4, true) & 0x7FFFFFFF) : tag === 5 ? 12 : 4;
       }
       u32(key.length); out.push(...key); u32(count); u32(p - INGRESS_AT);
       out.push(...new Uint8Array(memory.buffer, INGRESS_AT, p - INGRESS_AT));

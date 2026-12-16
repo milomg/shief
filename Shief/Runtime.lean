@@ -23,7 +23,6 @@ namespace OpBuf
 @[extern "shief_wire_reserve"] opaque wireReserve (ops u32s f64s : UInt32) : BaseIO Unit
 @[extern "shief_wire_op"] opaque wireOp (op : UInt8) : BaseIO Unit
 @[extern "shief_wire_u32"] opaque wireU32 (v : UInt32) : BaseIO Unit
-@[extern "shief_wire_f64"] opaque wireF64 (v : Float) : BaseIO Unit
 @[extern "shief_wire_str_tagged"] opaque wireStrTagged (s : @& String) : BaseIO Unit
 
 @[extern "shief_wire_mount"] opaque wireMount (tid base place slot tag : UInt32) : BaseIO Unit
