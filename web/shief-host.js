@@ -50,8 +50,10 @@ export async function mount(wasmSource, rootEl, options = {}) {
   const rs = () => {
     const off = u32[ap++], tagged = u32[ap++], len = tagged & 0x7FFFFFFF, p = sPtr + off;
     if ((tagged & 0x80000000) !== 0 && len <= 24) {
-      let s = "";
-      for (let i = 0; i < len; i++) s += String.fromCharCode(u8[p + i]);
+      let s = "", i = p;
+      for (const end = p + len - 8; i <= end; i += 8)
+        s += String.fromCharCode(u8[i], u8[i + 1], u8[i + 2], u8[i + 3], u8[i + 4], u8[i + 5], u8[i + 6], u8[i + 7]);
+      for (const end = p + len; i < end; i++) s += String.fromCharCode(u8[i]);
       return s;
     }
     return dec.decode(u8.subarray(p, p + len));
@@ -289,11 +291,15 @@ export async function mount(wasmSource, rootEl, options = {}) {
       sync();
     }
   };
+  // A string's byte count, with the top bit set when it is ASCII (the WASM then skips checking its UTF-8)
   const wStr = (s) => {
-    const max = s.length * 3;
+    const len = s.length, max = len * 3;
     ensure(4 + max);
-    const at = inPtr + wp, n = enc.encodeInto(s, u8.subarray(at + 4, at + 4 + max)).written;
-    dv.setUint32(at, n, true);
+    const at = inPtr + wp + 4;
+    let i = 0;
+    for (; i < len; i++) { const c = s.charCodeAt(i); if (c >= 0x80) break; u8[at + i] = c; }
+    const n = i === len ? len : i + enc.encodeInto(s.slice(i), u8.subarray(at + i, at + max)).written;
+    dv.setUint32(at - 4, i === len ? (n | 0x80000000) >>> 0 : n, true);
     wp += 4 + n;
   };
   const wU32 = (v) => { ensure(4); dv.setUint32(inPtr + wp, v >>> 0, true); wp += 4; };

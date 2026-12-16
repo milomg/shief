@@ -26,23 +26,16 @@ namespace OpBuf
 @[extern "shief_wire_f64"] opaque wireF64 (v : Float) : BaseIO Unit
 @[extern "shief_wire_str_tagged"] opaque wireStrTagged (s : @& String) : BaseIO Unit
 
-@[noinline] def wireMount (tid base place slot tag : UInt32) : BaseIO Unit := do
-  wireReserve 1 5 0; wireOp 2; wireU32 tid; wireU32 base; wireU32 place; wireU32 slot; wireU32 tag
+@[extern "shief_wire_mount"] opaque wireMount (tid base place slot tag : UInt32) : BaseIO Unit
+@[extern "shief_wire_set"] opaque wireSet (tid base bind : UInt32) : BaseIO Unit
+@[extern "shief_wire_move"] opaque wireMove (node before : UInt32) : BaseIO Unit
+@[extern "shief_wire_detach"] opaque wireDetach (base : UInt32) : BaseIO Unit
+@[extern "shief_wire_val_str"] opaque wireValStr (s : @& String) : BaseIO Unit
+@[extern "shief_wire_val_u32"] opaque wireValU32 (v : UInt32) : BaseIO Unit
+@[extern "shief_wire_val_f64"] opaque wireValF64 (v : Float) : BaseIO Unit
 
-@[noinline] def wireSet (tid base bind : UInt32) : BaseIO Unit := do
-  wireReserve 1 3 0; wireOp 5; wireU32 tid; wireU32 base; wireU32 bind
-
-@[noinline] def wireValStr (s : @& String) : BaseIO Unit := do
-  wireU32 0; wireStrTagged s
-
-@[noinline] def wireValU32 (v : UInt32) : BaseIO Unit := do
-  wireU32 1; wireU32 v
-
-@[noinline] def wireValBool (b : Bool) : BaseIO Unit :=
+@[inline] def wireValBool (b : Bool) : BaseIO Unit :=
   wireU32 (if b then 3 else 2)
-
-@[noinline] def wireValF64 (v : Float) : BaseIO Unit := do
-  wireU32 5; wireF64 v
 @[extern "shief_nodes_alloc_reuse"] opaque allocNodesReuse (count : UInt32) : BaseIO UInt32
 @[extern "shief_nodes_release"] opaque releaseNodesRaw (base count : UInt32) : BaseIO Unit
 end OpBuf

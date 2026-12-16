@@ -76,12 +76,18 @@ partial def walk (first top : Bool) : Node h → Shape h → Shape h
     for x in holes do a := a.add kind me x
     a := { a with html := a.html ++ ">" }
     if voidTags.contains tag then return a
-    if let #[.hole x] := kids then
-      if let .list := kind x then
-        let (a', k) := a.slot me
-        a := a'.add kind me x
-        return { a with html := a.html ++ "</" ++ tag ++ ">", afterText := false, parents := a.parents.push k }
-    for k in kids do a := walk false false k a
+    let kids := kids.filter (fun | .str s => !s.isEmpty | _ => true)
+    let tailList : Option h := match kids.back? with
+      | some (.hole x) => match kind x with | .list => some x | _ => none
+      | _ => none
+    match tailList with
+    | some x =>
+      let (a', meSlot) := a.slot me
+      a := a'
+      for i in [0:kids.size - 1] do a := walk false false kids[i]! a
+      a := { a with holes := a.holes.push (meSlot, x), parents := a.parents.push meSlot }
+    | none =>
+      for k in kids do a := walk false false k a
     return { a with html := a.html ++ "</" ++ tag ++ ">", afterText := false }
 
 end Shape

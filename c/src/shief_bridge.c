@@ -209,21 +209,26 @@ LEAN_EXPORT uint32_t shief_level_tag(void) {
 __attribute__((export_name("shief_route_ptr")))
 uint32_t shief_route_ptr(void) { return (uint32_t)(uintptr_t)g_route; }
 
+static inline void reserve_ops(uint32_t ops) {
+    if (LEAN_UNLIKELY(((g_op_count + ops + 3u) >> 2) > OP_WORDS_CAP)) wire_flush_raw();
+}
+
+static inline void put_op(uint8_t op) {
+    uint32_t idx = g_op_count++;
+    uint32_t w = idx >> 2, sh = (idx & 3u) << 3;
+    if (sh == 0) g_op_words[w] = (uint32_t)op; else g_op_words[w] |= ((uint32_t)op << sh);
+}
+
 LEAN_EXPORT lean_obj_res shief_wire_flush(void) { wire_flush_raw(); return lean_box(0); }
 
 LEAN_EXPORT lean_obj_res shief_wire_reserve(uint32_t ops, uint32_t u32s, uint32_t f64s) {
-    if (LEAN_UNLIKELY(((g_op_count + ops + 3u) >> 2) > OP_WORDS_CAP)) wire_flush_raw();
+    reserve_ops(ops);
     if (u32s > 0) reserve_u32(u32s);
     if (f64s > 0) reserve_f64(f64s);
     return lean_box(0);
 }
 
-LEAN_EXPORT lean_obj_res shief_wire_op(uint8_t op) {
-    uint32_t idx = g_op_count++;
-    uint32_t w = idx >> 2, sh = (idx & 3u) << 3;
-    if (sh == 0) g_op_words[w] = (uint32_t)op; else g_op_words[w] |= ((uint32_t)op << sh);
-    return lean_box(0);
-}
+LEAN_EXPORT lean_obj_res shief_wire_op(uint8_t op) { put_op(op); return lean_box(0); }
 
 LEAN_EXPORT lean_obj_res shief_wire_u32(uint32_t v) { reserve_u32(1); g_u32_args[g_u32_pos++] = v; return lean_box(0); }
 LEAN_EXPORT lean_obj_res shief_wire_f64(double v)   { reserve_f64(1); g_f64_args[g_f64_pos++] = v; return lean_box(0); }
@@ -234,6 +239,65 @@ LEAN_EXPORT lean_obj_res shief_wire_str_tagged(b_lean_obj_arg s) {
     uint32_t off = append_str(s, &is_ascii, &byte_len);
     g_u32_args[g_u32_pos++] = off;
     g_u32_args[g_u32_pos++] = (is_ascii << 31) | (byte_len & 0x7FFFFFFFu);
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_mount(uint32_t tid, uint32_t base, uint32_t place, uint32_t slot, uint32_t tag) {
+    reserve_ops(1); reserve_u32(5);
+    put_op(2);
+    uint32_t * p = g_u32_args + g_u32_pos;
+    p[0] = tid; p[1] = base; p[2] = place; p[3] = slot; p[4] = tag;
+    g_u32_pos += 5u;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_set(uint32_t tid, uint32_t base, uint32_t bind) {
+    reserve_ops(1); reserve_u32(3);
+    put_op(5);
+    uint32_t * p = g_u32_args + g_u32_pos;
+    p[0] = tid; p[1] = base; p[2] = bind;
+    g_u32_pos += 3u;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_move(uint32_t node, uint32_t before) {
+    reserve_ops(1); reserve_u32(2);
+    put_op(4);
+    uint32_t * p = g_u32_args + g_u32_pos;
+    p[0] = node; p[1] = before;
+    g_u32_pos += 2u;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_detach(uint32_t base) {
+    reserve_ops(1); reserve_u32(1);
+    put_op(3);
+    g_u32_args[g_u32_pos++] = base;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_val_str(b_lean_obj_arg s) {
+    reserve_u32(3);
+    uint32_t is_ascii = 0, byte_len = 0;
+    uint32_t off = append_str(s, &is_ascii, &byte_len);
+    uint32_t * p = g_u32_args + g_u32_pos;
+    p[0] = 0u; p[1] = off; p[2] = (is_ascii << 31) | (byte_len & 0x7FFFFFFFu);
+    g_u32_pos += 3u;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_val_u32(uint32_t v) {
+    reserve_u32(2);
+    uint32_t * p = g_u32_args + g_u32_pos;
+    p[0] = 1u; p[1] = v;
+    g_u32_pos += 2u;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_val_f64(double v) {
+    reserve_u32(1); reserve_f64(1);
+    g_u32_args[g_u32_pos++] = 5u;
+    g_f64_args[g_f64_pos++] = v;
     return lean_box(0);
 }
 
@@ -275,10 +339,13 @@ LEAN_EXPORT lean_obj_res shief_ev_read(b_lean_obj_arg tok, b_lean_obj_arg name) 
         lean_object * a;
         switch (in_u32(&pos)) {
             case 0: {
-                uint32_t len = in_u32(&pos), off = pos > g_ingress_cap ? g_ingress_cap : pos;
+                uint32_t raw_len = in_u32(&pos), is_ascii = raw_len >> 31, len = raw_len & 0x7FFFFFFFu;
+                uint32_t off = pos > g_ingress_cap ? g_ingress_cap : pos;
                 if (len > g_ingress_cap - off) len = g_ingress_cap - off;
                 pos = off + len;
-                lean_object * s = lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
+                lean_object * s = is_ascii
+                    ? lean_mk_string_unchecked((const char*)g_ingress_buf + off, (size_t)len, (size_t)len)
+                    : lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
                 a = lean_alloc_ctor(0, 1, 0);
                 lean_ctor_set(a, 0, s);
                 break;
@@ -359,11 +426,13 @@ static void ex_write_jsval(uint32_t * pos, b_lean_obj_arg v) {
 }
 
 static lean_object * ex_read_str(uint32_t * pos) {
-    uint32_t len = in_u32(pos);
+    uint32_t raw_len = in_u32(pos), is_ascii = raw_len >> 31, len = raw_len & 0x7FFFFFFFu;
     uint32_t off = *pos > g_ingress_cap ? g_ingress_cap : *pos;
     if (len > g_ingress_cap - off) len = g_ingress_cap - off;
     *pos = off + len;
-    return lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
+    return is_ascii
+        ? lean_mk_string_unchecked((const char*)g_ingress_buf + off, (size_t)len, (size_t)len)
+        : lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
 }
 
 static lean_object * ex_read_jsval(uint32_t * pos) {

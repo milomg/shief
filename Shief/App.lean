@@ -67,10 +67,43 @@ end Ev
 @[inline] def patchBind {α : Type} [Value α] (tid base bind : UInt32) (v : α) : BaseIO Unit := do
   OpBuf.wireSet tid base bind; Value.write v
 
-structure Live (σ μ : Type) where
-  update   : σ → BaseIO Unit
-  dispatch : Nat → Ev → BaseIO (Option μ)
-  dispose  : Bool → BaseIO Unit
+private opaque LivePointed (σ μ : Type) : NonemptyType
+/-- A mounted instance whose type is erased: the instance and a table of its template's `Mount`
+  functions, one table per template (see `Live.boxer`), so an instance needs no `IO.Ref` or closures -/
+def Live (σ μ : Type) : Type := (LivePointed σ μ).type
+instance {σ μ : Type} : Nonempty (Live σ μ) := (LivePointed σ μ).property
+
+private structure VTable (σ μ : Type) where
+  tpl      : NonScalar
+  update   : NonScalar → NonScalar → σ → BaseIO NonScalar
+  dispatch : NonScalar → NonScalar → Nat → Ev → BaseIO (Option μ)
+  dispose  : NonScalar → NonScalar → Bool → BaseIO Unit
+
+private structure LiveImpl (σ μ : Type) where
+  vt : VTable σ μ
+  st : NonScalar
+
+private unsafe def Live.updateImpl {σ μ : Type} (l : Live σ μ) (s : σ) : BaseIO (Live σ μ) := do
+  let { vt, st } : LiveImpl σ μ := unsafeCast l
+  let st' ← vt.update vt.tpl st s
+  return unsafeCast (LiveImpl.mk vt st')
+
+private unsafe def Live.dispatchImpl {σ μ : Type} (l : @& Live σ μ) (slot : Nat) (ev : Ev) : BaseIO (Option μ) :=
+  let l : LiveImpl σ μ := unsafeCast l
+  l.vt.dispatch l.vt.tpl l.st slot ev
+
+private unsafe def Live.disposeImpl {σ μ : Type} (l : @& Live σ μ) (detach : Bool) : BaseIO Unit :=
+  let l : LiveImpl σ μ := unsafeCast l
+  l.vt.dispose l.vt.tpl l.st detach
+
+@[implemented_by Live.updateImpl, inline]
+opaque Live.update {σ μ : Type} (l : Live σ μ) (s : σ) : BaseIO (Live σ μ)
+
+@[implemented_by Live.dispatchImpl, inline]
+opaque Live.dispatch {σ μ : Type} (l : @& Live σ μ) (slot : Nat) (ev : Ev) : BaseIO (Option μ)
+
+@[implemented_by Live.disposeImpl, inline]
+opaque Live.dispose {σ μ : Type} (l : @& Live σ μ) (detach : Bool) : BaseIO Unit
 
 def Erased (σ μ : Type) := NodeId → Nat → σ → BaseIO (Live σ μ)
 
@@ -80,13 +113,14 @@ structure View (σ μ : Type) where
   spec     : String
   nodes    : UInt32
   hasUses  : Bool := false
+  hasBinds : Bool := true
   mount    : σ → BaseIO Unit
   patch    : σ → σ → UInt32 → UInt32 → BaseIO Unit
   handlers : Array (σ → Ev → Option μ)
   lists    : Array (Nat × Spec σ μ (Erased σ μ))
 
 instance {σ μ : Type} : Inhabited (View σ μ) :=
-  ⟨{ spec := "0\x1f0\x1f\x1f\x1f<!---->", nodes := 1, mount := fun _ => pure ()
+  ⟨{ spec := "0\x1f0\x1f\x1f\x1f<!---->", nodes := 1, hasBinds := false, mount := fun _ => pure ()
      patch := fun _ _ _ _ => pure (), handlers := #[], lists := #[] }⟩
 
 structure Tpl (σ μ : Type) where
@@ -151,27 +185,37 @@ structure Inst (σ μ : Type) where
 namespace Inst
 variable {σ μ : Type}
 
+private partial def updateLists {σ μ : Type} (ls : Array (Live σ μ)) (s : σ) (k : Nat) : BaseIO (Array (Live σ μ)) := do
+  if k < ls.size then
+    let ls ← ls.modifyM k (·.update s)
+    updateLists ls s (k + 1)
+  else return ls
+
 @[noinline] def mount (t : @& Tpl σ μ) (s : σ) (place : NodeId) (slot tag : Nat) : BaseIO (Inst σ μ) := do
   let base ← OpBuf.allocNodesReuse t.view.nodes
   OpBuf.wireMount t.id base place.raw.toUInt32 slot.toUInt32 tag.toUInt32
-  t.view.mount s
-  let mut lists := #[]
+  if t.view.hasBinds then t.view.mount s
   let baseNat := base.toNat
+  if t.holes.isEmpty then return { base := ⟨baseNat⟩, slot, last := s, lists := #[] }
+  let mut lists := Array.mkEmpty t.holes.size
   for (k, mountList) in t.holes do
     lists := lists.push (← mountList ⟨baseNat + k⟩ lists.size s)
   return { base := ⟨baseNat⟩, slot, last := s, lists }
 
 @[noinline] def update (t : @& Tpl σ μ) (i : Inst σ μ) (s : σ) : BaseIO (Inst σ μ) := do
   if same i.last s then return i
-  t.view.patch i.last s t.id i.base.raw.toUInt32
-  for l in i.lists do l.update s
-  return { i with last := s }
+  if t.view.hasBinds then t.view.patch i.last s t.id i.base.raw.toUInt32
+  if i.lists.isEmpty then return { i with last := s }
+  let { base, slot, lists, .. } := i
+  let lists ← updateLists lists s 0
+  return { base, slot, last := s, lists }
 
 @[noinline] def dispose (t : @& Tpl σ μ) (i : @& Inst σ μ) (detach : Bool) : BaseIO Unit := do
-  for l in i.lists do l.dispose false
+  unless i.lists.isEmpty do
+    for l in i.lists do l.dispose false
   let base := i.base.raw.toUInt32
   if t.view.hasUses then op 13; u32 t.id; u32 base
-  if detach then op 3; u32 base
+  if detach then OpBuf.wireDetach base
   OpBuf.releaseNodesRaw base t.view.nodes
 
 @[noinline] def dispatch (t : @& Tpl σ μ) (i : @& Inst σ μ) (ev : Ev) : BaseIO (Option μ) := do
@@ -195,14 +239,19 @@ instance {σ μ : Type} : Rooted (Inst σ μ) := ⟨Inst.base, Inst.slot⟩
 @[implemented_by modifyRefImpl, inline] def modifyRef {α : Type} (r : IO.Ref α) (f : α → BaseIO α) : BaseIO Unit := do
   r.set (← f (← r.get))
 
-@[nospecialize] def Live.hold {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) (r : ρ) : BaseIO (Live σ μ) := do
-  let ref ← IO.mkRef r
-  return { update := fun s => modifyRef ref (Mount.update t · s)
-           dispatch := fun slot ev => do Mount.dispatch t (← ref.get) slot ev
-           dispose := fun detach => do Mount.dispose t (← ref.get) detach }
+private unsafe def Live.boxerImpl {τ ρ σ μ : Type} [m : Mount τ ρ σ μ] (t : τ) : ρ → Live σ μ :=
+  let vt : VTable σ μ := {
+    tpl      := unsafeCast t
+    update   := unsafeCast m.update
+    dispatch := unsafeCast m.dispatch
+    dispose  := unsafeCast m.dispose
+  }
+  fun r => unsafeCast (LiveImpl.mk vt (unsafeCast r))
 
-@[nospecialize] def Live.of {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) (place : NodeId) (tag : Nat) (s : σ) : BaseIO (Live σ μ) := do
-  Live.hold t (← Mount.mount t s place 0 tag)
+/-- Makes a `Live` of an instance of `t`. Apply it to `t` once and keep the result: that builds the
+  table its `Live`s share -/
+@[implemented_by Live.boxerImpl, nospecialize]
+private opaque Live.boxer {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) : ρ → Live σ μ
 
 @[noinline] private def once {α : Type} (make : BaseIO α) : BaseIO (BaseIO α) := do
   let made ← IO.mkRef none
@@ -212,12 +261,14 @@ instance {σ μ : Type} : Rooted (Inst σ μ) := ⟨Inst.base, Inst.slot⟩
     | none => do let a ← make; made.set (some a); pure a
 
 @[nospecialize] def hole {σ μ τ ρ : Type} [Mount τ ρ σ μ] (d : Spec σ μ τ) : Spec σ μ (Erased σ μ) := show BaseIO _ from do
-  let get ← once d
-  return fun place tag s => do Live.of (← get) place tag s
+  let get ← once (do let t ← show BaseIO τ from d; return (t, Live.boxer (σ := σ) (μ := μ) t))
+  return fun place tag s => do
+    let (t, box) ← get
+    return box (← Mount.mount t s place 0 tag)
 
 instance {σ μ : Type} : Mount (Erased σ μ) (Live σ μ) σ μ where
   mount e s place _ tag := e place tag s
-  update _ l s := do l.update s; return l
+  update _ l s := l.update s
   dispatch _ l := l.dispatch
   dispose _ l := l.dispose
 
@@ -239,15 +290,17 @@ def RErased (σ μ : Type) := NodeId → Nat → Nat → σ → BaseIO (LiveRow 
 
 @[nospecialize] def rootedHole {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ] (d : Spec σ μ τ) :
     Spec σ μ (RErased σ μ) := show BaseIO _ from do
-  let get ← once d
+  let get ← once (do let t ← show BaseIO τ from d; return (t, Live.boxer (σ := σ) (μ := μ) t))
   return fun place slot tag s => do
-    let t ← get
+    let (t, box) ← get
     let r ← Mount.mount t s place slot tag
-    return { live := ← Live.hold t r, first := Rooted.first r, slot }
+    return { live := box r, first := Rooted.first r, slot }
 
 instance {σ μ : Type} : Mount (RErased σ μ) (LiveRow σ μ) σ μ where
   mount e s place slot tag := e place slot tag s
-  update _ l s := do l.live.update s; return l
+  update _ l s := do
+    let { live, first, slot } := l
+    return { live := ← live.update s, first, slot }
   dispatch _ l := l.live.dispatch
   dispose _ l := l.live.dispose
 
@@ -318,12 +371,13 @@ variable {σ μ κ τ ρ : Type} [BEq κ] [Mount τ ρ σ μ]
   return { key, arm, place, tag, inst := ← w.arms[arm]?.mapM fun t => Mount.mount t s place 0 tag }
 
 @[nospecialize] private def update (w : @& Switch σ κ τ) (sh : Shown κ ρ) (s : σ) : BaseIO (Shown κ ρ) := do
+  let { key := oldKey, arm, inst, place, tag } := sh
   let key := w.key s
-  let eq := same key sh.key || key == sh.key
-  match sh.inst, w.arms[sh.arm]? with
-  | some i, some t => if eq then return { sh with inst := some (← Mount.update t i s) } else Mount.dispose t i true
-  | _, _ => if eq then return sh
-  w.mountArm key s sh.place sh.tag
+  let eq := same key oldKey || key == oldKey
+  match inst, w.arms[arm]? with
+  | some i, some t => if eq then return { key := oldKey, arm, inst := some (← Mount.update t i s), place, tag } else Mount.dispose t i true
+  | _, _ => if eq then return { key := oldKey, arm, inst, place, tag }
+  w.mountArm key s place tag
 
 @[nospecialize] private def dispatch (w : @& Switch σ κ τ) (sh : @& Shown κ ρ) (slot : Nat) (ev : Ev) : BaseIO (Option μ) := do
   match sh.inst, w.arms[sh.arm]? with | some i, some t => Mount.dispatch t i slot ev | _, _ => pure none
@@ -349,11 +403,12 @@ instance {σ μ κ τ ρ : Type} [BEq κ] [Mount τ ρ σ μ] : Mount (Switch σ
 
 structure RowSwitch (σ τ : Type) where
   arm   : σ → Nat
-  arms  : Array τ
-  blank : τ
+  arms  : Array (BaseIO τ)
+  blank : BaseIO τ
 
-structure RowShown (ρ : Type) where
+structure RowShown (τ ρ : Type) where
   arm  : Nat
+  tpl  : τ
   inst : ρ
   slot : Nat
   tag  : Nat
@@ -361,40 +416,48 @@ structure RowShown (ρ : Type) where
 namespace RowSwitch
 variable {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ]
 
-@[noinline] private def armAt (w : @& RowSwitch σ τ) (arm : Nat) : τ :=
+@[noinline] private def armAt (w : @& RowSwitch σ τ) (arm : Nat) : BaseIO τ :=
   if h : arm < w.arms.size then w.arms[arm] else w.blank
 
 @[nospecialize] private def mount (w : @& RowSwitch σ τ) (s : σ) (place : NodeId) (slot tag : Nat) :
-    BaseIO (RowShown ρ) := do
+    BaseIO (RowShown τ ρ) := do
   let arm := w.arm s
-  return { arm, slot, tag, inst := ← Mount.mount (w.armAt arm) s place slot tag }
+  let tpl ← w.armAt arm
+  return { arm, tpl, slot, tag, inst := ← Mount.mount tpl s place slot tag }
 
-@[nospecialize] private def update (w : @& RowSwitch σ τ) (sh : RowShown ρ) (s : σ) : BaseIO (RowShown ρ) := do
+@[nospecialize] private def update (w : @& RowSwitch σ τ) (sh : RowShown τ ρ) (s : σ) : BaseIO (RowShown τ ρ) := do
+  let { arm := oldArm, tpl, inst, slot, tag } := sh
   let arm := w.arm s
-  if arm == sh.arm then return { sh with inst := ← Mount.update (w.armAt arm) sh.inst s }
-  let inst ← Mount.mount (w.armAt arm) s ⟨(Rooted.first sh.inst).raw ||| SIB⟩ sh.slot sh.tag
-  Mount.dispose (w.armAt sh.arm) sh.inst true
-  return { sh with arm, inst }
+  if arm == oldArm then return { arm := oldArm, tpl, inst := ← Mount.update tpl inst s, slot, tag }
+  let tpl' ← w.armAt arm
+  let next ← Mount.mount tpl' s ⟨(Rooted.first inst).raw ||| SIB⟩ slot tag
+  Mount.dispose tpl inst true
+  return { arm, tpl := tpl', inst := next, slot, tag }
 
-@[nospecialize] private def dispatch (w : @& RowSwitch σ τ) (sh : @& RowShown ρ) (slot : Nat) (ev : Ev) :
+@[nospecialize] private def dispatch (_ : @& RowSwitch σ τ) (sh : @& RowShown τ ρ) (slot : Nat) (ev : Ev) :
     BaseIO (Option μ) :=
-  Mount.dispatch (w.armAt sh.arm) sh.inst slot ev
+  Mount.dispatch sh.tpl sh.inst slot ev
 
-@[nospecialize] private def dispose (w : @& RowSwitch σ τ) (sh : @& RowShown ρ) (detach : Bool) : BaseIO Unit :=
-  Mount.dispose (w.armAt sh.arm) sh.inst detach
+@[nospecialize] private def dispose (_ : @& RowSwitch σ τ) (sh : @& RowShown τ ρ) (detach : Bool) : BaseIO Unit :=
+  Mount.dispose sh.tpl sh.inst detach
 
 end RowSwitch
 
-instance {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ] : Mount (RowSwitch σ τ) (RowShown ρ) σ μ :=
+instance {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ] : Mount (RowSwitch σ τ) (RowShown τ ρ) σ μ :=
   ⟨RowSwitch.mount, RowSwitch.update, RowSwitch.dispatch, RowSwitch.dispose⟩
 
-instance {ρ : Type} [Rooted ρ] : Rooted (RowShown ρ) := ⟨fun sh => Rooted.first sh.inst, RowShown.slot⟩
+instance {τ ρ : Type} [Rooted ρ] : Rooted (RowShown τ ρ) := ⟨fun sh => Rooted.first sh.inst, RowShown.slot⟩
 
 @[nospecialize] def rowSwitch {σ μ τ : Type} (arm : σ → Nat) (arms : Array (Spec σ μ τ)) (blank : Spec σ μ τ) :
     Spec σ μ (RowSwitch σ τ) :=
-  show BaseIO _ from return { arm, arms := ← arms.mapM (show BaseIO τ from ·), blank := ← show BaseIO τ from blank }
+  show BaseIO _ from return {
+    arm
+    arms := ← arms.mapM fun a => once (show BaseIO τ from a)
+    blank := ← once (show BaseIO τ from blank)
+  }
 
-private def move (node before : NodeId) : BaseIO Unit := do op 4; u32 node.raw.toUInt32; u32 before.raw.toUInt32
+@[inline] private def move (node before : NodeId) : BaseIO Unit :=
+  OpBuf.wireMove node.raw.toUInt32 before.raw.toUInt32
 
 @[extern "shief_array_erase_range"] private opaque eraseRange {β : Type} (rows : Array β) (lo hi : UInt32) : Array β
 
@@ -406,6 +469,13 @@ private def move (node before : NodeId) : BaseIO Unit := do op 4; u32 node.raw.t
 
 @[nospecialize] private partial def pushSlice {β : Type} (dst : Array β) (src : @& Array β) (i hi : Nat) : Array β :=
   if h : i < hi ∧ i < src.size then pushSlice (dst.push src[i]) src (i + 1) hi else dst
+
+/-- `rows` with `mid` inserted at `a`, in order (`splice` takes its `mid` reversed) -/
+@[nospecialize] private def spliceFwd {β : Type} (rows : Array β) (a : Nat) (mid : @& Array β) : Array β :=
+  if a ≥ rows.size then pushSlice rows mid 0 mid.size
+  else
+    let out := pushSlice (.mkEmpty (rows.size + mid.size)) rows 0 a
+    pushSlice (pushSlice out mid 0 mid.size) rows a rows.size
 
 @[nospecialize] private def splice {β : Type} (rows : Array β) (a ol : Nat) (mid : @& Array β) : Array β :=
   let tail := a + ol
@@ -499,39 +569,38 @@ structure Rows (σ ω α ρ τ : Type) where
 section
 variable {ω α β μ τ ρ : Type} [PropsEq α] [Mount τ ρ β μ] [Rooted ρ]
 
-@[nospecialize] private partial def updateOuter (t : @& τ) (make : @& (α → β)) (samePart : @& (α → α → Bool))
-    (items : @& Array α) (rows : Array ρ) (i : Nat) : BaseIO (Array ρ) := do
+@[nospecialize] private partial def updateOuter (t : @& τ) (make : @& (ω → α → β)) (samePart : @& (ω → ω → α → α → Bool))
+    (ov v : @& ω) (items : @& Array α) (rows : Array ρ) (i : Nat) : BaseIO (Array ρ) := do
   if h : i < items.size ∧ i < rows.size then
     let x := items[i]
-    let rows ← if samePart x x then pure rows else rows.modifyM i (Mount.update t · (make x))
-    updateOuter t make samePart items rows (i + 1)
+    let rows ← if samePart ov v x x then pure rows else rows.modifyM i (Mount.update t · (make v x))
+    updateOuter t make samePart ov v items rows (i + 1)
   else return rows
 
-@[nospecialize] private partial def showWhile (t : @& τ) (eqKey : @& Option (α → α → Bool)) (make : @& (α → β))
-    (samePart : @& (α → α → Bool)) (still : Bool) (oldItems items : @& Array α) (rows : Array ρ)
-    (o i : Nat) (back : Bool) (n : Nat) (acc : Nat := 0) : BaseIO (Array ρ × Nat) := do
+@[nospecialize] private partial def showWhile (t : @& τ) (eqKey : @& Option (α → α → Bool))
+    (make : @& (ω → α → β)) (samePart : @& (ω → ω → α → α → Bool)) (ov v : @& ω) (still : Bool)
+    (oldItems items : @& Array α) (rows : Array ρ) (o i : Nat) (back : Bool) (n : Nat) (acc : Nat := 0) : BaseIO (Array ρ × Nat) := do
   if h : acc < n ∧ o < oldItems.size ∧ i < items.size ∧ o < rows.size then
     let ox := oldItems[o]
     let nx := items[i]
     let rows ←
       if same ox nx then
-        if still || samePart ox nx then pure rows
-        else rows.modifyM o (Mount.update t · (make nx))
+        if still || samePart ov v ox nx then pure rows
+        else rows.modifyM o (Mount.update t · (make v nx))
       else
         if let some eq := eqKey then
           if !eq ox nx then return (rows, acc)
-        if PropsEq.eq ox nx && (still || samePart ox nx) then pure rows
-        else rows.modifyM o (Mount.update t · (make nx))
-    if back then showWhile t eqKey make samePart still oldItems items rows (o - 1) (i - 1) back n (acc + 1)
-    else showWhile t eqKey make samePart still oldItems items rows (o + 1) (i + 1) back n (acc + 1)
+        if PropsEq.eq ox nx && (still || samePart ov v ox nx) then pure rows
+        else rows.modifyM o (Mount.update t · (make v nx))
+    if back then showWhile t eqKey make samePart ov v still oldItems items rows (o - 1) (i - 1) back n (acc + 1)
+    else showWhile t eqKey make samePart ov v still oldItems items rows (o + 1) (i + 1) back n (acc + 1)
   else return (rows, acc)
 
-@[nospecialize] private partial def mountRun (t : @& τ) (make : @& (α → β)) (items : @& Array α) (lo hi : Nat)
+@[nospecialize] private partial def mountRun (t : @& τ) (make : @& (ω → α → β)) (v : @& ω) (items : @& Array α) (i hi : Nat)
     (before : NodeId) (slot tag : Nat) (out : Array ρ) : BaseIO (Array ρ) := do
-  if h : lo < hi ∧ hi - 1 < items.size then
-    let x := items[hi - 1]
-    let r ← Mount.mount t (make x) before (slot + (hi - 1 - lo)) tag
-    mountRun t make items lo (hi - 1) ((Rooted.first r).like before) slot tag (out.push r)
+  if h : i < hi ∧ i < items.size then
+    let r ← Mount.mount t (make v items[i]) before slot tag
+    mountRun t make v items (i + 1) hi before (slot + 1) tag (out.push r)
   else return out
 
 @[nospecialize] private partial def disposeRun (t : @& τ) (old : @& Array ρ) (lo hi : Nat) (detach : Bool) : BaseIO Unit := do
@@ -566,34 +635,48 @@ variable {ω α β μ τ ρ : Type} [PropsEq α] [Mount τ ρ β μ] [Rooted ρ]
       if let some r := old[a + k.toNat]? then Mount.dispose t r true
     dropRest t old a taken (k + 1)
 
-@[nospecialize] private partial def place (t : @& τ) (make : @& (α → β)) (samePart : @& (α → α → Bool)) (still : Bool) (tag : Nat)
-    (src keep : @& UInt32Array) (oldItems : @& Array α) (old : @& Array ρ) (items : @& Array α)
-    (a : Nat) (p : UInt32) (before : NodeId) (slot : Nat) (out : Array ρ) : BaseIO (Array ρ × Nat) := do
-  if p == 0 then return (out, slot)
+private unsafe def takeAtImpl {α : Type} (xs : Array α) (i : Nat) (h : i < xs.size) : α × Array α :=
+  let a := xs[i]
+  (a, xs.set i (unsafeCast (0 : Nat)))
+
+/-- `xs[i]`, taken out of `xs` so the row is no longer shared and updates in place. `place` takes each
+  old row at most once (`pair` matches it once), and only from the range `splice` then replaces, so
+  the placeholder left behind is never read as a row -/
+@[implemented_by takeAtImpl, inline]
+private def takeAt {α : Type} (xs : Array α) (i : Nat) (h : i < xs.size) : α × Array α :=
+  (xs[i], xs)
+
+@[nospecialize] private partial def place (t : @& τ) (make : @& (ω → α → β)) (samePart : @& (ω → ω → α → α → Bool))
+    (ov v : @& ω) (still : Bool) (tag : Nat)
+    (src keep : @& UInt32Array) (oldItems : @& Array α) (old : Array ρ) (items : @& Array α)
+    (a : Nat) (p : UInt32) (before : NodeId) (slot : Nat) (out : Array ρ) : BaseIO (Array ρ × Array ρ × Nat) := do
+  if p == 0 then return (out, old, slot)
   let p := p - 1
-  let some nx := items[a + p.toNat]? | return (out, slot)
+  let some nx := items[a + p.toNat]? | return (out, old, slot)
   let si := (src.uget p).toNat
-  match old[a + si]?, oldItems[a + si]? with
-  | some r, some ox =>
-    let r ← if (same ox nx || PropsEq.eq ox nx) && (still || samePart ox nx) then pure r else Mount.update t r (make nx)
+  let oi := a + si
+  if h : oi < old.size ∧ oi < oldItems.size then
+    let (r, old) := takeAt old oi h.1
+    let ox := oldItems[oi]'h.2
+    let r ← if (same ox nx || PropsEq.eq ox nx) && (still || samePart ov v ox nx) then pure r else Mount.update t r (make v nx)
     if keep.uget p == 0 then move (Rooted.first r) before
-    place t make samePart still tag src keep oldItems old items a p ((Rooted.first r).like before) slot (out.push r)
-  | _, _ =>
-    let r ← Mount.mount t (make nx) before slot tag
-    place t make samePart still tag src keep oldItems old items a p ((Rooted.first r).like before) (slot + 1) (out.push r)
+    place t make samePart ov v still tag src keep oldItems old items a p ((Rooted.first r).like before) slot (out.push r)
+  else
+    let r ← Mount.mount t (make v nx) before slot tag
+    place t make samePart ov v still tag src keep oldItems old items a p ((Rooted.first r).like before) (slot + 1) (out.push r)
 
 @[nospecialize] private partial def keysMatch (eqKey : @& (α → α → Bool)) (oldItems items : @& Array α) (i hi : Nat) : Bool :=
   if h : i < hi ∧ i < oldItems.size ∧ i < items.size then
     (same oldItems[i] items[i] || eqKey oldItems[i] items[i]) && keysMatch eqKey oldItems items (i + 1) hi
   else true
 
-@[nospecialize] private def updateOne (t : @& τ) (make : @& (α → β)) (samePart : @& (α → α → Bool)) (still : Bool)
-    (rows : Array ρ) (idx : Nat) (ox nx : @& α) : BaseIO (Array ρ) :=
-  if (same ox nx || PropsEq.eq ox nx) && (still || samePart ox nx) then pure rows
-  else rows.modifyM idx (Mount.update t · (make nx))
+@[nospecialize] private def updateOne (t : @& τ) (make : @& (ω → α → β)) (samePart : @& (ω → ω → α → α → Bool))
+    (ov v : @& ω) (still : Bool) (rows : Array ρ) (idx : Nat) (ox nx : @& α) : BaseIO (Array ρ) :=
+  if (same ox nx || PropsEq.eq ox nx) && (still || samePart ov v ox nx) then pure rows
+  else rows.modifyM idx (Mount.update t · (make v nx))
 
 @[nospecialize] private def reconcileMiddle (t : @& τ) (eqKey : @& (α → α → Bool)) (hashKey : @& (α → Nat))
-    (make : @& (α → β)) (samePart : @& (α → α → Bool)) (still : Bool) (tag : Nat)
+    (make : @& (ω → α → β)) (samePart : @& (ω → ω → α → α → Bool)) (ov v : @& ω) (still : Bool) (tag : Nat)
     (oldItems items : @& Array α) (rows : Array ρ) (a ol nl : Nat) (before : NodeId) (next : Nat) :
     BaseIO (Array ρ × Nat) := do
   let z := a + ol - 1
@@ -602,9 +685,9 @@ variable {ω α β μ τ ρ : Type} [PropsEq α] [Mount τ ρ β μ] [Rooted ρ]
     | some oz, some na, some oa, some nz =>
       if (same oz na || eqKey oz na) && (same oa nz || eqKey oa nz) && keysMatch eqKey oldItems items (a + 1) z then
         let rs := rows.swapIfInBounds a z
-        let rs ← updateOne t make samePart still rs a oz na
-        let rs ← updateOne t make samePart still rs z oa nz
-        let (rs, _) ← if ol > 2 then showWhile t none make samePart still oldItems items rs (a + 1) (a + 1) false (ol - 2) else pure (rs, 0)
+        let rs ← updateOne t make samePart ov v still rs a oz na
+        let rs ← updateOne t make samePart ov v still rs z oa nz
+        let (rs, _) ← if ol > 2 then showWhile t none make samePart ov v still oldItems items rs (a + 1) (a + 1) false (ol - 2) else pure (rs, 0)
         if let (some ra, some rz) := (rs[a]?, rs[z]?) then
           move (Rooted.first ra) (Rooted.first rz)
           move (Rooted.first rz) before
@@ -613,48 +696,44 @@ variable {ω α β μ τ ρ : Type} [PropsEq α] [Mount τ ρ β μ] [Rooted ρ]
   let src := pairKeys eqKey hashKey oldItems items a ol nl
   if ol == rows.size && allInvalid src then
     clearRun t rows before
-    return ((← mountRun t make items 0 nl before next tag (.mkEmpty nl)).reverse, next + nl)
+    return (← mountRun t make v items 0 nl before next tag (.mkEmpty nl), next + nl)
   dropRest t rows a (named src 0 (fill ol.toUInt32 0 (.mkEmpty ol.toUInt32))) 0
-  let (out, next) ← place t make samePart still tag src (lis src) oldItems rows items a nl.toUInt32 before next (.mkEmpty nl)
+  let (out, rows, next) ← place t make samePart ov v still tag src (lis src) oldItems rows items a nl.toUInt32 before next (.mkEmpty nl)
   return (splice rows a ol out, next)
 
 @[nospecialize] private def Rows.update {σ : Type} (l : @& Each σ ω α β τ) (st : Rows σ ω α ρ τ)
     (s : σ) (items : Array α) (v : ω) (still : Bool) : BaseIO (Rows σ ω α ρ τ) := do
-  let t := st.row
-  let anchor := st.place
-  let tag := st.tag
-  let oldItems := st.seen
-  let old := st.rows
-  let next := st.next
-  let make := l.make v
-  let sp := l.samePart st.outer v
+  let { row := t, place := anchor, tag, seen := oldItems, outer := ov, rows := old, next, .. } := st
+  let make := l.make
+  let sp := l.samePart
   if same oldItems items then
-    let rows ← updateOuter t make sp items old 0
-    return { st with last := s, outer := v, rows }
+    let rows ← updateOuter t make sp ov v items old 0
+    return { row := t, place := anchor, tag, last := s, seen := oldItems, outer := v, rows, next }
   let n := items.size
   let m := old.size
   let ends := min n m
   let (rows, next) ← match l.key with
     | none =>
-      let (rows, _) ← if ends == 0 then pure (old, 0) else showWhile t none make sp still oldItems items old 0 0 false ends
-      if n > m then pure (splice rows m 0 (← mountRun t make items m n anchor next tag (.mkEmpty (n - m))), next + (n - m))
+      let (rows, _) ← if ends == 0 then pure (old, 0) else showWhile t none make sp ov v still oldItems items old 0 0 false ends
+      if n > m then pure (← mountRun t make v items m n anchor next tag rows, next + (n - m))
       else if n < m then pure (← removeRun t rows n (m - n) anchor, if n == 0 then 0 else next)
       else pure (rows, next)
     | some (eqKey, hashKey) =>
       let eq? := some eqKey
-      let (rows, a) ← if ends == 0 then pure (old, 0) else showWhile t eq? make sp still oldItems items old 0 0 false ends
+      let (rows, a) ← if ends == 0 then pure (old, 0) else showWhile t eq? make sp ov v still oldItems items old 0 0 false ends
       if a == n && a == m then pure (rows, next)
       else do
-        let (rows, e) ← if a == ends then pure (rows, 0) else showWhile t eq? make sp still oldItems items rows (m - 1) (n - 1) true (ends - a)
+        let (rows, e) ← if a == ends then pure (rows, 0) else showWhile t eq? make sp ov v still oldItems items rows (m - 1) (n - 1) true (ends - a)
         let (ol, nl) := (m - e - a, n - e - a)
         let before := if e > 0 then (rows[m - e]?.map (Rooted.first · |>.like anchor)).getD anchor else anchor
         if ol == 0 then
-          pure (splice rows a 0 (← mountRun t make items a (a + nl) before next tag (.mkEmpty nl)), next + nl)
+          if a == m then pure (← mountRun t make v items a (a + nl) before next tag rows, next + nl)
+          else pure (spliceFwd rows a (← mountRun t make v items a (a + nl) before next tag (.mkEmpty nl)), next + nl)
         else if nl == 0 then
           pure (← removeRun t rows a ol anchor, if n == 0 then 0 else next)
         else
-          reconcileMiddle t eqKey hashKey make sp still tag oldItems items rows a ol nl before next
-  return { st with last := s, seen := items, outer := v, rows, next }
+          reconcileMiddle t eqKey hashKey make sp ov v still tag oldItems items rows a ol nl before next
+  return { row := t, place := anchor, tag, last := s, seen := items, outer := v, rows, next }
 
 end
 
@@ -692,8 +771,8 @@ variable {σ ω α β τ ρ μ : Type} [PropsEq ω] [PropsEq α] [Mount τ ρ β
   let row ← l.row
   let xs := l.items s
   let v := l.outer s
-  let rows ← mountRun row (l.make v) xs 0 xs.size place 0 tag (.mkEmpty xs.size)
-  return { row, place, tag, last := s, seen := xs, outer := v, rows := rows.reverse, next := xs.size }
+  let rows ← mountRun row l.make v xs 0 xs.size place 0 tag (.mkEmpty xs.size)
+  return { row, place, tag, last := s, seen := xs, outer := v, rows, next := xs.size }
 
 @[nospecialize] private def update (l : @& Each σ ω α β τ) (st : Rows σ ω α ρ τ) (s : σ) :
     BaseIO (Rows σ ω α ρ τ) :=
@@ -727,7 +806,8 @@ instance {σ ω α β τ ρ μ : Type} [PropsEq ω] [PropsEq α] [Mount τ ρ β
     Spec σ μ (Erased σ μ) := show BaseIO _ from do
   let l : Each σ Unit α α τ := {
     items, outer := fun _ => (), key, make := fun _ x => x, samePart := fun _ _ _ _ => true, row := ← once row }
-  return fun place tag s => Live.of l place tag s
+  let box := Live.boxer (σ := σ) (μ := μ) l
+  return fun place tag s => return box (← Mount.mount l s place 0 tag)
 
 @[nospecialize] def listWith {σ μ ω α β τ ρ : Type} [PropsEq ω] [PropsEq α]
     [Mount τ ρ β μ] [Rooted ρ]
@@ -735,7 +815,8 @@ instance {σ ω α β τ ρ μ : Type} [PropsEq ω] [PropsEq α] [Mount τ ρ β
     (make : ω → α → β) (samePart : ω → ω → α → α → Bool) (row : Spec β μ τ) :
     Spec σ μ (Erased σ μ) := show BaseIO _ from do
   let l : Each σ ω α β τ := { items, outer, key, make, samePart, row := ← once row }
-  return fun place tag s => Live.of l place tag s
+  let box := Live.boxer (σ := σ) (μ := μ) l
+  return fun place tag s => return box (← Mount.mount l s place 0 tag)
 
 initialize nextCall : IO.Ref Nat ← IO.mkRef 1
 
@@ -826,7 +907,9 @@ variable {π χ ν μ : Type} (cell : @& IO.Ref (Cell χ ν))
   let base := st.inst.base.raw
   let outer ← ambient.swap st.env
   for h in hooks do if let .around before _ := h then before new
-  modifyRef cell fun st => return { st with inst := ← st.inst.update t new }
+  modifyRef cell fun st => do
+    let { inst, hooks, env } := st
+    return { inst := ← inst.update t new, hooks, env }
   for h in hooks do
     match h with
     | .around _ after => after
