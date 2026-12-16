@@ -1,6 +1,6 @@
 namespace Shief.Runtime
 
-def INVALID_ID : UInt32 := 0xFFFF_FFFF
+abbrev INVALID_ID : UInt32 := 0xFFFF_FFFF
 
 structure NodeId where
   raw : Nat

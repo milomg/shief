@@ -20,7 +20,7 @@ structure Toolchain where
   lld     : String
 
 structure Options where
-  optLevel : String := "-Os"
+  optLevel : String := "-Oz"
   dev      : Bool   := false
   names    : Bool   := false
 
@@ -105,8 +105,8 @@ def findToolchain : IO Toolchain := do
     | throw <| IO.userError s!"lld not found in the Lean toolchain at {sysroot / "bin"}"
   return { sysroot, clang, lld }
 
-private def cFlags (opts : Options) (tc : Toolchain) (rcHeader : System.FilePath) : Array String :=
-  #[ "--target=wasm32-unknown-unknown", "-std=c11", opts.optLevel ] ++
+private def cFlags (opts : Options) (tc : Toolchain) (rcHeader : System.FilePath) (optLevel : String := opts.optLevel) : Array String :=
+  #[ "--target=wasm32-unknown-unknown", "-std=c11", optLevel ] ++
   (if opts.dev then #[] else #["-flto"]) ++ #[
     "-ffunction-sections", "-fdata-sections", "-fno-exceptions", "-fno-stack-protector",
     "-DNDEBUG", "-DLEAN_EMSCRIPTEN",
@@ -241,14 +241,14 @@ private def coreSymbolIndex (sysroot : System.FilePath) : IO (Std.HashMap String
   unless ← cache.pathExists do
     let srcRoot := sysroot / "src" / "lean"
     let mut byInit : Std.HashMap String String := {}
-    for top in #["Init", "Std", "Lean"] do
+    for top in #["Init", "Std"] do
       for p in ← (srcRoot / top).walkDir do
         if p.extension == some "lean" then
           let rel := ((p.withExtension "").toString.drop (srcRoot.toString.length + 1)).toString
           let m := ".".intercalate (rel.splitOn "/")
           let mangled := "_".intercalate ((m.splitOn ".").map (·.replace "_" "__"))
           byInit := byInit.insert ("initialize_" ++ mangled) m
-    let libs := #["libInit.a", "libStd.a", "libLean.a"].map fun (l : String) => (sysroot / "lib" / "lean" / l).toString
+    let libs := #["libInit.a", "libStd.a"].map fun (l : String) => (sysroot / "lib" / "lean" / l).toString
     let out ← IO.Process.output { cmd := "nm", args := #["-A", "-g", "--defined-only"] ++ libs }
     if out.exitCode != 0 then
       throw <| IO.userError s!"`nm` failed on the toolchain's archives: {out.stderr}"
@@ -392,12 +392,15 @@ private def buildTargetWith (env : BuildEnv) (opts : Options) (t : Target) : IO 
   IO.FS.writeFile stubC (stubSource infos)
 
   let cflags := cFlags opts env.tc env.rcHeader
+  let hotFlags := if opts.dev then cflags else cFlags opts env.tc env.rcHeader (if opts.optLevel == "-Oz" then "-Os" else opts.optLevel)
   let units : Array (System.FilePath × System.FilePath × Array String) :=
-    #[(env.shiefRoot / "c" / "src" / "libleanrt_web.c", objDir / "libleanrt_web.o", cflags)] ++
-    (infos.filter (!·.compileTime)).map (fun i => (i.path, objDir / (i.mod ++ ".o"), cflags)) ++ #[
+    #[(env.shiefRoot / "c" / "src" / "libleanrt_web.c", objDir / "libleanrt_web.o", hotFlags)] ++
+    (infos.filter (!·.compileTime)).map (fun i =>
+      let f := if i.mod == "Shief.App" || i.mod == "Shief.Context" then hotFlags else cflags
+      (i.path, objDir / (i.mod ++ ".o"), f)) ++ #[
       (stubC, objDir / s!"stubs_{t.appMod}.o", cflags),
       (env.shiefRoot / "c" / "src" / "shief_bridge.c", objDir / s!"bridge_{t.appMod}.o",
-        cflags ++ #[s!"-DSHIEF_APP_INIT={initSym}"]) ]
+        hotFlags ++ #[s!"-DSHIEF_APP_INIT={initSym}"]) ]
 
   let mut objs : Array String := #[]
   let mut objKeys : Array String := #[]

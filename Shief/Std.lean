@@ -76,10 +76,8 @@ def getLocation (k : Location → μ) : Call μ := { fn := "getLocation", reply 
 
 def onPopState (k : Location → μ) : Call μ := { fn := "onPopState", reply := some fun e => some (k e.location) }
 
-def send (m : μ) : Call μ := { fn := "send", reply := some fun _ => some m }
-
-def after (ms : UInt32) (m : μ) : Call μ := { fn := "after", args := #[.num ms.toFloat], reply := some fun _ => some m }
-def every (ms : UInt32) (m : μ) : Call μ := { fn := "every", args := #[.num ms.toFloat], reply := some fun _ => some m }
+def after (ms : UInt32) (m : μ) : Call μ := { fn := "after", args := #[ms], reply := some fun _ => some m }
+def every (ms : UInt32) (m : μ) : Call μ := { fn := "every", args := #[ms], reply := some fun _ => some m }
 
 def onFrame (k : Float → μ) : Call μ := { fn := "onFrame", reply := some fun e => some (k e.time) }
 def nextFrame (k : Float → μ) : Call μ := { fn := "nextFrame", reply := some fun e => some (k e.time) }
@@ -90,9 +88,9 @@ def focus (sel : String) : Call μ := { fn := "focus", args := #[sel] }
 def measure (sel : String) (k : Size → μ) : Call μ :=
   { fn := "measure", args := #[sel], reply := some fun e => some (k e.size) }
 def readText (f : FileInfo) (k : String → μ) : Call μ :=
-  { fn := "readText", args := #[.num f.handle.toFloat], reply := some fun e => some (k (e.str 0)) }
+  { fn := "readText", args := #[f.handle], reply := some fun e => some (k (e.str 0)) }
 
-def capturePointer (sel : String) (id : UInt32) : Call μ := { fn := "capturePointer", args := #[sel, .num id.toFloat] }
+def capturePointer (sel : String) (id : UInt32) : Call μ := { fn := "capturePointer", args := #[sel, id] }
 
 end
 

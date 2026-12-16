@@ -64,45 +64,38 @@ static void wire_flush_raw(void) {
     }
 }
 
-static void grow_u32(uint32_t needed) {
-    uint32_t cap = g_u32_cap;
-    while (cap < needed) cap *= 2u;
-    uint32_t * next = (uint32_t*)shief_walloc((size_t)cap * sizeof(uint32_t));
-    if (g_u32_pos > 0) __builtin_memcpy(next, g_u32_args, (size_t)g_u32_pos * sizeof(uint32_t));
-    if (g_u32_args != g_u32_inline) shief_wfree(g_u32_args);
-    g_u32_args = next; g_u32_cap = cap;
+static __attribute__((noinline)) void grow_buf(
+    void ** ptr, uint32_t * cap, void * inline_buf,
+    uint32_t used, uint32_t needed, uint32_t init_cap, size_t elem_sz
+) {
+    uint32_t c = *cap ? *cap : init_cap;
+    while (c < needed) c *= 2u;
+    void * next = shief_walloc((size_t)c * elem_sz);
+    if (used > 0) __builtin_memcpy(next, *ptr, (size_t)used * elem_sz);
+    if (*ptr && *ptr != inline_buf) shief_wfree(*ptr);
+    *ptr = next;
+    *cap = c;
 }
 
-static void grow_f64(uint32_t needed) {
-    uint32_t cap = g_f64_cap;
-    while (cap < needed) cap *= 2u;
-    double * next = (double*)shief_walloc((size_t)cap * sizeof(double));
-    if (g_f64_pos > 0) __builtin_memcpy(next, g_f64_args, (size_t)g_f64_pos * sizeof(double));
-    if (g_f64_args != g_f64_inline) shief_wfree(g_f64_args);
-    g_f64_args = next; g_f64_cap = cap;
+static inline void reserve_u32(uint32_t n) {
+    if (LEAN_UNLIKELY(g_u32_pos + n > g_u32_cap))
+        grow_buf((void**)&g_u32_args, &g_u32_cap, g_u32_inline, g_u32_pos, g_u32_pos + n, U32_INLINE_CAP, sizeof(uint32_t));
+}
+static inline void reserve_f64(uint32_t n) {
+    if (LEAN_UNLIKELY(g_f64_pos + n > g_f64_cap))
+        grow_buf((void**)&g_f64_args, &g_f64_cap, g_f64_inline, g_f64_pos, g_f64_pos + n, F64_INLINE_CAP, sizeof(double));
 }
 
-static void grow_str(uint32_t needed) {
-    uint32_t cap = g_str_cap;
-    while (cap < needed) cap *= 2u;
-    uint8_t * next = (uint8_t*)shief_walloc((size_t)cap);
-    if (g_str_pos > 0) __builtin_memcpy(next, g_str_buf, (size_t)g_str_pos);
-    if (g_str_buf != g_str_inline) shief_wfree(g_str_buf);
-    g_str_buf = next; g_str_cap = cap;
-}
-
-static inline void reserve_u32(uint32_t n) { if (LEAN_UNLIKELY(g_u32_pos + n > g_u32_cap)) grow_u32(g_u32_pos + n); }
-static inline void reserve_f64(uint32_t n) { if (LEAN_UNLIKELY(g_f64_pos + n > g_f64_cap)) grow_f64(g_f64_pos + n); }
-
-static inline uint32_t append_str(b_lean_obj_arg s, uint32_t * out_ascii, uint32_t * out_len) {
+static __attribute__((noinline)) void append_str_pair(b_lean_obj_arg s, uint32_t * dst) {
     uint32_t byte_len = (uint32_t)(lean_string_size(s) - 1u);
     uint32_t is_ascii = (byte_len == (uint32_t)lean_string_len(s)) ? 1u : 0u;
-    *out_ascii = is_ascii; *out_len = byte_len;
-    if (LEAN_UNLIKELY(g_str_pos + byte_len > g_str_cap)) grow_str(g_str_pos + byte_len);
+    if (LEAN_UNLIKELY(g_str_pos + byte_len > g_str_cap))
+        grow_buf((void**)&g_str_buf, &g_str_cap, g_str_inline, g_str_pos, g_str_pos + byte_len, STR_INLINE_CAP, 1u);
     uint32_t off = g_str_pos;
     shief_copy(g_str_buf + off, lean_string_cstr(s), byte_len);
     g_str_pos = off + byte_len;
-    return off;
+    dst[0] = off;
+    dst[1] = (is_ascii << 31) | (byte_len & 0x7FFFFFFFu);
 }
 
 static uint32_t g_node_top = 1;
@@ -139,13 +132,8 @@ static uint32_t   g_freed_cap = 0;
 
 LEAN_EXPORT lean_obj_res shief_nodes_release(uint32_t base, uint32_t count) {
     if (count == 0) return lean_box(0);
-    if (g_freed_len + 2u > g_freed_cap) {
-        uint32_t cap = g_freed_cap ? g_freed_cap * 2u : 256u;
-        uint32_t * next = (uint32_t*)shief_walloc((size_t)cap * sizeof(uint32_t));
-        if (g_freed_len > 0) __builtin_memcpy(next, g_freed, (size_t)g_freed_len * sizeof(uint32_t));
-        if (g_freed) shief_wfree(g_freed);
-        g_freed = next; g_freed_cap = cap;
-    }
+    if (LEAN_UNLIKELY(g_freed_len + 2u > g_freed_cap))
+        grow_buf((void**)&g_freed, &g_freed_cap, NULL, g_freed_len, g_freed_len + 2u, 256u, sizeof(uint32_t));
     g_freed[g_freed_len++] = base;
     g_freed[g_freed_len++] = count;
     return lean_box(0);
@@ -154,22 +142,12 @@ LEAN_EXPORT lean_obj_res shief_nodes_release(uint32_t base, uint32_t count) {
 static void recycle(uint32_t base, uint32_t count) {
     if (base + count == g_node_top) { g_node_top = base; return; }
     if (count < FREE_BUCKETS) {
-        if (g_fl_len[count] == g_fl_cap[count]) {
-            uint32_t cap = g_fl_cap[count] ? g_fl_cap[count] * 2u : 16u;
-            uint32_t * next = (uint32_t*)shief_walloc((size_t)cap * sizeof(uint32_t));
-            if (g_fl_len[count] > 0) __builtin_memcpy(next, g_fl_data[count], (size_t)g_fl_len[count] * sizeof(uint32_t));
-            if (g_fl_data[count]) shief_wfree(g_fl_data[count]);
-            g_fl_data[count] = next; g_fl_cap[count] = cap;
-        }
+        if (LEAN_UNLIKELY(g_fl_len[count] == g_fl_cap[count]))
+            grow_buf((void**)&g_fl_data[count], &g_fl_cap[count], NULL, g_fl_len[count], g_fl_len[count] + 1u, 16u, sizeof(uint32_t));
         g_fl_data[count][g_fl_len[count]++] = base;
     } else {
-        if (g_fl_big_len == g_fl_big_cap) {
-            uint32_t cap = g_fl_big_cap ? g_fl_big_cap * 2u : 16u;
-            shief_big_block * next = (shief_big_block*)shief_walloc((size_t)cap * sizeof(shief_big_block));
-            if (g_fl_big_len > 0) __builtin_memcpy(next, g_fl_big, (size_t)g_fl_big_len * sizeof(shief_big_block));
-            if (g_fl_big) shief_wfree(g_fl_big);
-            g_fl_big = next; g_fl_big_cap = cap;
-        }
+        if (LEAN_UNLIKELY(g_fl_big_len == g_fl_big_cap))
+            grow_buf((void**)&g_fl_big, &g_fl_big_cap, NULL, g_fl_big_len, g_fl_big_len + 1u, 16u, sizeof(shief_big_block));
         g_fl_big[g_fl_big_len++] = (shief_big_block){ base, count };
     }
 }
@@ -219,6 +197,15 @@ static inline void put_op(uint8_t op) {
     if (sh == 0) g_op_words[w] = (uint32_t)op; else g_op_words[w] |= ((uint32_t)op << sh);
 }
 
+static inline uint32_t * wire_begin(uint8_t op, uint32_t u32s) {
+    reserve_ops(1);
+    reserve_u32(u32s);
+    put_op(op);
+    uint32_t * p = g_u32_args + g_u32_pos;
+    g_u32_pos += u32s;
+    return p;
+}
+
 LEAN_EXPORT lean_obj_res shief_wire_flush(void) { wire_flush_raw(); return lean_box(0); }
 
 LEAN_EXPORT lean_obj_res shief_wire_reserve(uint32_t ops, uint32_t u32s, uint32_t f64s) {
@@ -234,53 +221,40 @@ LEAN_EXPORT lean_obj_res shief_wire_u32(uint32_t v) { reserve_u32(1); g_u32_args
 
 LEAN_EXPORT lean_obj_res shief_wire_str_tagged(b_lean_obj_arg s) {
     reserve_u32(2);
-    uint32_t is_ascii = 0, byte_len = 0;
-    uint32_t off = append_str(s, &is_ascii, &byte_len);
-    g_u32_args[g_u32_pos++] = off;
-    g_u32_args[g_u32_pos++] = (is_ascii << 31) | (byte_len & 0x7FFFFFFFu);
-    return lean_box(0);
-}
-
-LEAN_EXPORT lean_obj_res shief_wire_mount(uint32_t tid, uint32_t base, uint32_t place, uint32_t slot, uint32_t tag) {
-    reserve_ops(1); reserve_u32(5);
-    put_op(2);
-    uint32_t * p = g_u32_args + g_u32_pos;
-    p[0] = tid; p[1] = base; p[2] = place; p[3] = slot; p[4] = tag;
-    g_u32_pos += 5u;
-    return lean_box(0);
-}
-
-LEAN_EXPORT lean_obj_res shief_wire_set(uint32_t tid, uint32_t base, uint32_t bind) {
-    reserve_ops(1); reserve_u32(3);
-    put_op(5);
-    uint32_t * p = g_u32_args + g_u32_pos;
-    p[0] = tid; p[1] = base; p[2] = bind;
-    g_u32_pos += 3u;
-    return lean_box(0);
-}
-
-LEAN_EXPORT lean_obj_res shief_wire_move(uint32_t node, uint32_t before) {
-    reserve_ops(1); reserve_u32(2);
-    put_op(4);
-    uint32_t * p = g_u32_args + g_u32_pos;
-    p[0] = node; p[1] = before;
+    append_str_pair(s, g_u32_args + g_u32_pos);
     g_u32_pos += 2u;
     return lean_box(0);
 }
 
+LEAN_EXPORT lean_obj_res shief_wire_mount(uint32_t tid, uint32_t base, uint32_t place, uint32_t slot, uint32_t tag) {
+    uint32_t * p = wire_begin(2, 5);
+    p[0] = tid; p[1] = base; p[2] = place; p[3] = slot; p[4] = tag;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_set(uint32_t tid, uint32_t base, uint32_t bind) {
+    uint32_t * p = wire_begin(5, 3);
+    p[0] = tid; p[1] = base; p[2] = bind;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_move(uint32_t node, uint32_t before) {
+    uint32_t * p = wire_begin(4, 2);
+    p[0] = node; p[1] = before;
+    return lean_box(0);
+}
+
 LEAN_EXPORT lean_obj_res shief_wire_detach(uint32_t base) {
-    reserve_ops(1); reserve_u32(1);
-    put_op(3);
-    g_u32_args[g_u32_pos++] = base;
+    uint32_t * p = wire_begin(3, 1);
+    p[0] = base;
     return lean_box(0);
 }
 
 LEAN_EXPORT lean_obj_res shief_wire_val_str(b_lean_obj_arg s) {
     reserve_u32(3);
-    uint32_t is_ascii = 0, byte_len = 0;
-    uint32_t off = append_str(s, &is_ascii, &byte_len);
     uint32_t * p = g_u32_args + g_u32_pos;
-    p[0] = 0u; p[1] = off; p[2] = (is_ascii << 31) | (byte_len & 0x7FFFFFFFu);
+    p[0] = 0u;
+    append_str_pair(s, p + 1);
     g_u32_pos += 3u;
     return lean_box(0);
 }
@@ -308,14 +282,8 @@ uint32_t shief_ingress_cap(void) { return g_ingress_cap; }
 
 __attribute__((export_name("shief_ingress_ensure")))
 uint32_t shief_ingress_ensure(uint32_t needed) {
-    if (needed > g_ingress_cap) {
-        uint32_t cap = g_ingress_cap;
-        while (cap < needed) cap *= 2u;
-        uint8_t * next = (uint8_t*)shief_walloc((size_t)cap);
-        __builtin_memcpy(next, g_ingress_buf, g_ingress_cap); /* keep what the host wrote so far */
-        if (g_ingress_buf != g_ingress_inline) shief_wfree(g_ingress_buf);
-        g_ingress_buf = next; g_ingress_cap = cap;
-    }
+    if (LEAN_UNLIKELY(needed > g_ingress_cap))
+        grow_buf((void**)&g_ingress_buf, &g_ingress_cap, g_ingress_inline, g_ingress_cap, needed, INGRESS_INIT_CAP, 1u);
     return (uint32_t)(uintptr_t)g_ingress_buf;
 }
 
@@ -329,6 +297,16 @@ static inline uint32_t in_u32(uint32_t * pos) {
     return v;
 }
 
+static lean_object * ex_read_str(uint32_t * pos) {
+    uint32_t raw_len = in_u32(pos), is_ascii = raw_len >> 31, len = raw_len & 0x7FFFFFFFu;
+    uint32_t off = *pos > g_ingress_cap ? g_ingress_cap : *pos;
+    if (len > g_ingress_cap - off) len = g_ingress_cap - off;
+    *pos = off + len;
+    return is_ascii
+        ? lean_mk_string_unchecked((const char*)g_ingress_buf + off, (size_t)len, (size_t)len)
+        : lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
+}
+
 LEAN_EXPORT lean_obj_res shief_ev_read(b_lean_obj_arg tok, b_lean_obj_arg name) {
     if (g_ev_cur == 0 || tok != lean_box(g_ev_cur)) return lean_mk_empty_array();
     uint32_t n = host_shief_read((const uint8_t*)lean_string_cstr(name), (uint32_t)(lean_string_size(name) - 1u));
@@ -338,13 +316,7 @@ LEAN_EXPORT lean_obj_res shief_ev_read(b_lean_obj_arg tok, b_lean_obj_arg name) 
         lean_object * a;
         switch (in_u32(&pos)) {
             case 0: {
-                uint32_t raw_len = in_u32(&pos), is_ascii = raw_len >> 31, len = raw_len & 0x7FFFFFFFu;
-                uint32_t off = pos > g_ingress_cap ? g_ingress_cap : pos;
-                if (len > g_ingress_cap - off) len = g_ingress_cap - off;
-                pos = off + len;
-                lean_object * s = is_ascii
-                    ? lean_mk_string_unchecked((const char*)g_ingress_buf + off, (size_t)len, (size_t)len)
-                    : lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
+                lean_object * s = ex_read_str(&pos);
                 a = lean_alloc_ctor(0, 1, 0);
                 lean_ctor_set(a, 0, s);
                 break;
@@ -422,16 +394,6 @@ static void ex_write_jsval(uint32_t * pos, b_lean_obj_arg v) {
         case 5: ex_u32(pos, 7u); ex_u32(pos, shief_js_ref_id(lean_ctor_get(v, 0))); break;
         default: ex_u32(pos, 8u); break;
     }
-}
-
-static lean_object * ex_read_str(uint32_t * pos) {
-    uint32_t raw_len = in_u32(pos), is_ascii = raw_len >> 31, len = raw_len & 0x7FFFFFFFu;
-    uint32_t off = *pos > g_ingress_cap ? g_ingress_cap : *pos;
-    if (len > g_ingress_cap - off) len = g_ingress_cap - off;
-    *pos = off + len;
-    return is_ascii
-        ? lean_mk_string_unchecked((const char*)g_ingress_buf + off, (size_t)len, (size_t)len)
-        : lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
 }
 
 static lean_object * ex_read_jsval(uint32_t * pos) {

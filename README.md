@@ -42,15 +42,14 @@ end Counter
 - **Contexts:** Provide a value with `on := theme.provide (·.theme)` and read it anywhere below with `on := theme.read fun t s => { s with theme := t }`. Only readers re-render when the value changes.
 - **Keyed subscriptions & tables:** Read a single key from a context with `selected.take (·.id) fun on s => { s with active := on }`. Only the affected keys update—changing a selection wakes just the old and new items. `Shief.Table` provides structurally shared `Map` and `ZSet` tables whose diff cost is proportional to what changed.
 - **Wires:** Contexts and effects are libraries built on `Wire`, the lifecycle hook mechanism attached to a component's `on` field. Combine multiple wires with `++`.
-- **Effects:** The `on!` macro declares host calls. Arms triggered by `mount`, `unmount`, a message (`msg pat`) or a changed value start each call once. Calls in a `while c` arm stay active while `c` holds and cancel automatically when `c` turns false or the component unmounts; there, `.as k` keys a call so it restarts when `k` changes. Replies arrive as events on the component that started the call:
+- **Effects:** Host calls attach through `Wire` combinators (`Wire.onMount`, `Wire.onUnmount`, `Wire.onMsg`, `Wire.onChange`, `Wire.keep`, `Wire.when`, `Wire.watch`, `Wire.each`). `Wire.keep`, `Wire.when`, `Wire.watch`, and `Wire.each` cancel automatically when their condition turns false, their key changes, or the component unmounts; `Wire.before` transforms state in `BaseIO` before patching. Replies arrive as events on the component that started the call:
 
   ```lean
-  on := on! (p, s) =>
-    | mount, p.id     => storageSet "lastOpened" (toString p.id)
-    | msg (.rename t) => storageSet "title" t
-    | while s.saved   => after 1500 .settled
-    | while true      => (fetch (.get s!"/api/items/{p.id}") .loaded).as (toString p.id)
-    | unmount         => storageSet "lastClosed" (toString p.id)
+  on := Wire.onChange (·.1.id) (fun (p, _) => storageSet "lastOpened" (toString p.id)) (init := true)
+    ++ Wire.onMsg (fun | .rename t, _ => some (storageSet "title" t) | _, _ => none)
+    ++ Wire.when (·.2.saved) (after 1500 .settled)
+    ++ Wire.watch (fun (p, _) => some p.id) (fun id _ => fetch (.get s!"/api/items/{id}") .loaded)
+    ++ Wire.onUnmount (fun (p, _) => storageSet "lastClosed" (toString p.id))
   ```
 
 ### js interop
@@ -58,7 +57,7 @@ end Counter
 - **Host functions:** Built-in calls (`fetch`, storage, history, timers, focus, frames) are plain JS functions in [`web/shief-std.js`](web/shief-std.js). Pass custom functions through `mount`'s `fns` option.
 - **Directives:** `use:d={v}` attaches a lifecycle hook to a DOM element. It starts on mount, updates when `v` changes, and cleans up on removal. Built-ins include `use:focus` and `use:measure`; register custom directives via `mount`'s `uses` option. Directives send data back as DOM events handled with `on:` and `ev.detail`.
 - **Event readers & modifiers:** Event data crosses from JS to Lean lazily by name, so handlers pay only for what they read. Standard readers (`ev.value`, `ev.checked`, `ev.key`, `ev.x`/`ev.y`, `ev.dataId`, `ev.detail`, `ev.files`, `ev.text`, `ev.scroll`, `ev.selection`) live in [`web/shief-std.js`](web/shief-std.js); add custom ones via `mount`'s `reads` option and read them with `ev.read "name"`. Supported modifiers are `.stop`, `.prevent`, and single-key filters like `on:keydown.enter`.
-- **Dynamic `JsRef`:** For imperative JS APIs that don't fit declarative views or `on!` calls, [`Shief/Js.lean`](Shief/Js.lean) provides reference-counted `JsRef` handles (`get`, `set`, `call`, `new`) with automatic host cleanup.
+- **Dynamic `JsRef`:** For imperative JS APIs that don't fit declarative views or host calls, [`Shief/Js.lean`](Shief/Js.lean) provides reference-counted `JsRef` handles (`get`, `set`, `call`, `new`) with automatic host cleanup.
 
 ### usage
 
@@ -86,11 +85,11 @@ await mount("/dist/bench.wasm", document.getElementById("main"));
 
 ### layout
 
-- [`Shief/App.lean`](Shief/App.lean): views, lists, components, `Mount`/`Wire`/`Hook` core, and app loop
+- [`Shief/App.lean`](Shief/App.lean): views, lists, components, `Mount`/`Wire`/`Hooks` core, and app loop
 - [`Shief/Effect.lean`](Shief/Effect.lean): host calls and subscriptions built on `Wire`
 - [`Shief/Context.lean`](Shief/Context.lean), [`Shief/Table.lean`](Shief/Table.lean): contexts and structurally shared `Map`/`ZSet` tables
 - [`Shief/Js.lean`](Shief/Js.lean): dynamic `JsRef`/`JsVal` bridge
-- [`Shief/Html.lean`](Shief/Html.lean), [`Shief/On.lean`](Shief/On.lean): compile-time `html!` and `on!` macros
+- [`Shief/Html.lean`](Shief/Html.lean): compile-time `html!` macro
 - [`Shief/Std.lean`](Shief/Std.lean): standard host calls, directives, and event readers
 - [`ShiefTools/`](ShiefTools/): WASM builder (`shief build`) and embeddable dev server (`shief dev`)
 - [`web/`](web/): js browser runtime ([`shief-host.js`](web/shief-host.js), [`shief-std.js`](web/shief-std.js), [`shief-dev-client.js`](web/shief-dev-client.js))

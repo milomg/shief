@@ -3,6 +3,14 @@
 __attribute__((import_module("env"), import_name("shief_panic")))
 extern void host_shief_panic(const char * ptr, uint32_t len);
 
+LEAN_EXPORT __attribute__((noinline)) void shief_copy(void * dst, const void * src, size_t n) {
+    if (n > 64u) { __builtin_memcpy(dst, src, n); return; }
+    unsigned char * d = (unsigned char *)dst;
+    const unsigned char * s = (const unsigned char *)src;
+    while (n >= 8u) { uint64_t x; __builtin_memcpy(&x, s, 8); __builtin_memcpy(d, &x, 8); d += 8; s += 8; n -= 8u; }
+    while (n > 0u) { *d++ = *s++; n--; }
+}
+
 __attribute__((no_builtin("memcpy", "memset", "memmove")))
 void * memcpy(void * dst, const void * src, size_t n) {
     uint8_t * d = (uint8_t*)dst;

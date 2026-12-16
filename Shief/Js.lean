@@ -93,19 +93,6 @@ def currentElement : BaseIO (Option JsRef) := do
 def newObject : BaseIO JsRef := unwrapRef (rawOp 0 5 #[])
 def newArray (items : Array JsVal := #[]) : BaseIO JsRef := unwrapRef (rawOp 0 6 items)
 
-def wire {χ ν : Type} (f : Option ν → Option χ → Option χ → BaseIO (Option (χ → χ))) : Wire χ ν :=
-  .one fun _ wake (x, hs) => do
-    let pending ← IO.mkRef (none : Option (χ → χ))
-    let pull : Hook χ ν := .pull (fun s => do
-      match ← pending.swap none with
-      | some g => return g s
-      | none => return s) (pure ())
-    let eff : Hook χ ν := .effect (fun _ m o n => do
-      if let some g ← f m o n then
-        pending.set (some g)
-        wake) (fun _ _ => pure none)
-    return (x, hs.push pull |>.push eff)
-
 end Js
 
 namespace JsRef

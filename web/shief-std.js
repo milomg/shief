@@ -36,8 +36,6 @@ export const onPopState = (_, done, o) => {
   return () => target.removeEventListener("popstate", fn);
 };
 
-export const send = () => null;
-
 const timer = (set, clear) => ([ms], done, o) => {
   const h = (o[set] ?? globalThis[set])(() => done(null), ms);
   return () => (o[clear] ?? globalThis[clear])(h);

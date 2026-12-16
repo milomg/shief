@@ -103,11 +103,5 @@ static inline bool lean_string_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) { return
 
 static inline uint8_t shief_ptr_eq(b_lean_obj_arg a, b_lean_obj_arg b) { return a == b; }
 
-static inline __attribute__((always_inline)) void shief_copy(void * dst, const void * src, size_t n) {
-    if (n > 64u) { __builtin_memcpy(dst, src, n); return; }
-    unsigned char * d = (unsigned char *)dst;
-    const unsigned char * s = (const unsigned char *)src;
-    while (n >= 8u) { uint64_t x; __builtin_memcpy(&x, s, 8); __builtin_memcpy(d, &x, 8); d += 8; s += 8; n -= 8u; }
-    while (n > 0u) { *d++ = *s++; n--; }
-}
+LEAN_EXPORT __attribute__((noinline)) void shief_copy(void * dst, const void * src, size_t n);
 

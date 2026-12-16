@@ -24,7 +24,7 @@ private def runBuild (args : List String) : IO UInt32 := do
   | .ok (apps, outOpt, skipLake, optArg) =>
     let envOpt ← IO.getEnv "SHIEF_OPT"
     let names := (← IO.getEnv "SHIEF_NAMES").isSome
-    let opts : Shief.Build.Options := { optLevel := optArg.getD (envOpt.getD "-Os"), names }
+    let opts : Shief.Build.Options := { optLevel := optArg.getD (envOpt.getD "-Oz"), names }
     let targets ← Shief.Build.selectTargets apps outOpt
     Shief.Build.printSummary (← Shief.Build.run targets opts skipLake)
     return 0

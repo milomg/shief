@@ -109,7 +109,7 @@ def filter (p : κ → Bool) (z : ZSet κ) : ZSet κ := Trie.fold (fun z' k _ =>
 
 instance : Table (ZSet κ) κ Bool where
   get := has
-  diff a b := Trie.diff (· == ·) (· == ·) a b #[]
+  diff a b := Trie.diff (· == ·) (fun x y => (x > 0) == (y > 0)) a b #[]
 
 end ZSet
 

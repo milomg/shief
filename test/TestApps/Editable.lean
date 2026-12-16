@@ -39,8 +39,7 @@ def component {π μ : Type} (text : π → String) (save : π → String → μ
     | .save, p, s => s.draft.map (save p)
     | _, _, _ => none
   view := view
-  on := on! (_, s) =>
-    | while s.saved => after 1500 .settled
+  on := Wire.when (·.2.saved) (after 1500 .settled)
 
 end TestApps.Editable
 

@@ -71,7 +71,7 @@ structure Model where
   deriving Inhabited
 
 inductive Msg where
-  | loaded (r : Response) | reset | back
+  | loaded (r : Response) | back
 
 def loaded (s : Model) (r : Response) : Model :=
   let s := { s with reqId := (r.header? "x-req-id").getD "" }
@@ -84,16 +84,15 @@ def page : Component (UInt32 × String) Model Msg FullApp.Msg where
   init _ := {}
   update
     | .loaded r, _, s => loaded s r
-    | .reset, _, s => { s with status := "loading", reqId := "", body := "" }
     | .back, _, s => s
   emit
     | .back, _, _ => some (.go .home "/")
     | _, _, _ => none
-  on := session.read (fun se s => { s with token := se.token }) ++ on! ((id, _), s) =>
-    | mount, id  => storageSet "lastOpenedItem" (toString id)
-    | id         => send .reset
-    | while true => (fetch ((Request.get s!"/api/items/{id}").withBearer s.token) .loaded).as s!"item/{id}"
-    | unmount    => storageSet "lastClosedItem" (toString id)
+  on := session.read (fun se s => { s with token := se.token })
+    ++ Wire.before (fun _ o n => pure (if o.1.1 != n.1.1 then (n.1, { n.2 with status := "loading", reqId := "", body := "" }) else n))
+    ++ Wire.onChange (·.1.1) (fun ((id, _), _) => storageSet "lastOpenedItem" (toString id)) (init := true)
+    ++ Wire.watch (fun ((id, _), _) => some id) (fun id (_, s) => fetch ((Request.get s!"/api/items/{id}").withBearer s.token) .loaded)
+    ++ Wire.onUnmount (fun ((id, _), _) => storageSet "lastClosedItem" (toString id))
   view := html! ((id, title), s) =>
     <section id="item-detail">
       <h2 id="item-title">{title}</h2>
@@ -166,12 +165,12 @@ def view : View Model Msg := html! s =>
 
 initialize App.run {
   init := {}, update, view
-  on := session.provide (·.session) ++ on! s =>
-    | mount            => #[getLocation .located, storageGet "role" .storedRole]
-    | msg (.go _ url)  => pushState url
-    | msg (.setRole r) => storageSet "role" r
-    | while true       => onPopState .located
-    | s.locked         => storageSet "locked" (if s.locked then "yes" else "no")
+  on := session.provide (·.session)
+    ++ Wire.onMount (fun _ => getLocation .located)
+    ++ Wire.onMount (fun _ => storageGet "role" .storedRole)
+    ++ Wire.onMsg (fun | .go _ url, _ => some (pushState url) | .setRole r, _ => some (storageSet "role" r) | _, _ => none)
+    ++ Wire.keep (onPopState .located)
+    ++ Wire.onChange (·.locked) (fun s => storageSet "locked" (if s.locked then "yes" else "no"))
   : App Model Msg } (css := ".full-app { display: grid; }\n.badge { font-weight: bold; }")
 
 end TestApps.FullApp

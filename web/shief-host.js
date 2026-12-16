@@ -49,7 +49,7 @@ export async function mount(wasmSource, rootEl, options = {}) {
   const rd = () => u32[ap++];
   const rs = () => {
     const off = u32[ap++], tagged = u32[ap++], len = tagged & 0x7FFFFFFF, p = sPtr + off;
-    if ((tagged & 0x80000000) !== 0 && len <= 24) {
+    if ((tagged & 0x80000000) !== 0 && len <= 64) {
       let s = "", i = p;
       for (const end = p + len - 8; i <= end; i += 8)
         s += String.fromCharCode(u8[i], u8[i + 1], u8[i + 2], u8[i + 3], u8[i + 4], u8[i + 5], u8[i + 6], u8[i + 7]);
@@ -139,7 +139,9 @@ export async function mount(wasmSource, rootEl, options = {}) {
   const collect = (root, t, base) => {
     let n = root;
     if (t.root) nodes[base++] = n;
-    for (const step of t.steps) {
+    const steps = t.steps;
+    for (let i = 0, len = steps.length; i < len; i++) {
+      const step = steps[i];
       if (step & 2) n = n.firstChild;
       else {
         for (let up = step >> 2; up > 0; up--) n = n.parentNode;
@@ -211,10 +213,14 @@ export async function mount(wasmSource, rootEl, options = {}) {
             collect(first, t, base);
             for (let i = 0; i < evs.length; i += 3) nodes[base + evs[i]][evs[i + 1]] = evs[i + 2];
             let later = null;
-            for (let i = 0; i < binds.length; i += 3) {
-              const n = nodes[base + binds[i]], kind = binds[i + 1];
-              if (kind === 5) (later ??= []).push(n, binds[i + 2], val());
-              else apply(n, kind, binds[i + 2], val());
+            if (t.uses.length === 0) {
+              for (let i = 0; i < binds.length; i += 3) apply(nodes[base + binds[i]], binds[i + 1], binds[i + 2], val());
+            } else {
+              for (let i = 0; i < binds.length; i += 3) {
+                const n = nodes[base + binds[i]], kind = binds[i + 1];
+                if (kind === 5) (later ??= []).push(n, binds[i + 2], val());
+                else apply(n, kind, binds[i + 2], val());
+              }
             }
             if (t.multi) {
               for (let c = first; c !== null; c = c.nextSibling) { c.__i = slot; c.__l = tag; if (up !== undefined) c.__up = up; }
@@ -308,30 +314,33 @@ export async function mount(wasmSource, rootEl, options = {}) {
     else if (typeof x === "number" || typeof x === "boolean") { wU32(5); wF64(Number(x)); }
     else wU32(4);
   };
-  const routeTo = (el) => {
-    const path = [];
+  const routeTmp = [];
+  const writeRoute = (el, fallbackEmpty) => {
+    let n = 0;
     for (let c = el; c !== rootEl; ) {
-      if (c == null) return null;
+      if (c == null) {
+        if (!fallbackEmpty) return false;
+        sync();
+        u32[routeOff] = 0;
+        return true;
+      }
       const p = c.parentNode;
       if (c.__i !== undefined) {
-        path.push(c.__i, c.__l);
+        routeTmp[n++] = c.__i;
+        routeTmp[n++] = c.__l;
         if (c.__up !== undefined && p !== null) { c = c.__up; continue; }
       }
       c = p;
     }
-    return path.reverse();
-  };
-  const setRoute = (path) => {
     sync();
-    u32[routeOff] = path.length >>> 1;
-    for (let i = 0; i < path.length; i++) u32[routeOff + 1 + i] = path[i];
+    u32[routeOff] = n >>> 1;
+    for (let i = 0; i < n; i++) u32[routeOff + 1 + i] = routeTmp[n - 1 - i];
+    return true;
   };
   const NONE = Object.freeze({});
   let curE = NONE, curEl = null, curDetail;
   const fire = (h, el, e, detail, more) => {
-    const path = routeTo(el) ?? ((h & REPLY) !== 0 ? [] : null);
-    if (path === null) return;
-    setRoute(path);
+    if (!writeRoute(el, (h & REPLY) !== 0)) return;
     curE = e ?? NONE; curEl = el; curDetail = detail;
     busy = true;
     try { wasm.shief_dispatch_event(h, more ? 1 : 0); } finally { busy = false; curE = NONE; curEl = null; curDetail = undefined; }

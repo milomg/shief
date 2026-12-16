@@ -300,9 +300,8 @@ def view : View Model Msg := html! s =>
 
 initialize App.run {
   init := {}, update, view
-  on := on! _ =>
-    | msg (.down _ e) => capturePointer "#canvas" e.pointer
-    | while true      => onKeyDown .key
+  on := Wire.onMsg (fun | .down _ e, _ => some (capturePointer "#canvas" e.pointer) | _, _ => none)
+    ++ Wire.keep (onKeyDown .key)
   : App Model Msg } (css := css)
 
 end Examples.Whiteboard

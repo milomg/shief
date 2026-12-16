@@ -5,21 +5,21 @@ syntax "section" : shiefTagName
 syntax "open" : shiefTagName
 syntax "variable" : shiefTagName
 
+declare_syntax_cat shiefAttrSeg
+syntax ident : shiefAttrSeg
+syntax "class" : shiefAttrSeg
+syntax "for" : shiefAttrSeg
+syntax "action" : shiefAttrSeg
+syntax "open" : shiefAttrSeg
+syntax "from" : shiefAttrSeg
+syntax "in" : shiefAttrSeg
+syntax "end" : shiefAttrSeg
+syntax "match" : shiefAttrSeg
+syntax "table" : shiefAttrSeg
+syntax "section" : shiefAttrSeg
+
 declare_syntax_cat shiefAttrName
-syntax ident : shiefAttrName
-syntax ident "-" ident : shiefAttrName
-syntax ident "-" ident "-" ident : shiefAttrName
-syntax ident "-" ident "-" ident "-" ident : shiefAttrName
-syntax "class" : shiefAttrName
-syntax "for" : shiefAttrName
-syntax "action" : shiefAttrName
-syntax "open" : shiefAttrName
-syntax "from" : shiefAttrName
-syntax "in" : shiefAttrName
-syntax "end" : shiefAttrName
-syntax "match" : shiefAttrName
-syntax "table" : shiefAttrName
-syntax "section" : shiefAttrName
+syntax sepBy1(shiefAttrSeg, "-") : shiefAttrName
 
 declare_syntax_cat shiefViewAttr
 syntax shiefAttrName "=" str : shiefViewAttr

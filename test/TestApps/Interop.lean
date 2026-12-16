@@ -141,8 +141,7 @@ def pinger : Component UInt32 Bool PingMsg Msg where
     | .start, _, _ => none
   view := html! (_, started) =>
     <li class="pinger" class:on={started}><button type="button" on:click={.start}>"start"</button></li>
-  on := on! (_, started) =>
-    | while started => every 500 .ping
+  on := Wire.when (·.2) (every 500 .ping)
 
 inductive BoxMsg where
   | go | hit
@@ -152,8 +151,7 @@ def focusBox : Component String UInt32 BoxMsg Msg where
   update
     | .go, _, n => n
     | .hit, _, n => n + 1
-  on := on! _ =>
-    | msg .go => focus ".box-in"
+  on := Wire.onMsg fun | .go, _ => some (focus ".box-in") | _, _ => none
   view := html! (id, n) =>
     <div id={id} class="fbox">
       <input class="box-in" type="text" on:focus={.hit} />
@@ -190,8 +188,7 @@ def ticker : Component UInt32 Ticks TickMsg Msg where
     | .tick, _, t => { t with n := t.n + 1 }
   view := html! (_, t) =>
     "ticks " <span class="tk-n">{t.n}</span> <button class="tk-go" type="button" on:click={.start}>"go"</button>
-  on := on! (_, t) =>
-    | while t.on => every 100 .tick
+  on := Wire.when (·.2.on) (every 100 .tick)
 
 def keyedFrag : View Model Msg := html! s =>
   <span class="kf">{s.fragKey}</span> <span class="kf2" on:click={.hit s!"kf {s.fragKey}"}>"two"</span>
@@ -315,7 +312,7 @@ def css : String := "
 .interop .tall { height: 400px; }
 .interop .drop { padding: 16px; border: 2px dashed #bbb; }"
 
-def jsWire : Wire Model Msg := Js.wire fun m _ _ => do
+def jsWire : Wire Model Msg := Wire.before fun m _ s => do
   match m with
   | some .jsRun =>
     let g ← Js.global
@@ -353,16 +350,17 @@ def jsWire : Wire Model Msg := Js.wire fun m _ _ => do
     let held ← Js.newObject
     held.set "tag" "from-lean"
     let summary := s!"{mx}|{jsStr}|{hasA}/{deleted}|{second}|{mv}/{isMap}/{tp}/{sameObj}|{errTag}|{btnTag}/{evType}/{curElSame}"
-    return some fun s => { s with jsOut := summary, jsHeld := held }
-  | _ => return none
+    return { s with jsOut := summary, jsHeld := held }
+  | _ => return s
 
 initialize App.run {
   init := {}, update, view
-  on := (on! s =>
-    | msg (.enter _)    => focus ".name"
-    | msg .measure      => measure ".box" .measured
-    | msg (.dropped fs) => fs.map fun f => (readText f (.read f.name)).as f.name
-    | while true        => s.timers.map fun t => (every 1000 (.tick t.id)).as s!"tick/{t.id}")
+  on := Wire.onMsg (fun
+      | .enter _, _ => some (focus ".name")
+      | .measure, _ => some (measure ".box" .measured)
+      | _, _        => none)
+    ++ Wire.onMsgs (fun | .dropped fs, _ => fs.map fun f => readText f (.read f.name) | _, _ => #[])
+    ++ Wire.each (·.timers) (·.id) (fun t => every 1000 (.tick t.id))
     ++ jsWire
   : App Model Msg } (css := css)
 

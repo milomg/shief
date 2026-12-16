@@ -1080,7 +1080,7 @@ suites.push(() => {
       assert(text($("#item-status")) === "ready" && text($("#item-body")) === "Loaded item one", "loaded one");
       const f0 = app.stats.flushes;
       click($("#nav-item2"));
-      assert(app.stats.flushes === f0 + 2, "the click, then the message its change sent");
+      assert(app.stats.flushes === f0 + 1, "the click and its state reset in one flush");
       await settle();
       assert(text($("#item-title")) === "Two" && fetches[0].aborted === true && fetches[1].url === "/api/items/2", "fetch2");
       assert(text($("#item-status")) === "loading" && text($("#item-body")) === "" && storageMap.get("lastOpenedItem") === "2", "started over");

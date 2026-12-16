@@ -85,7 +85,7 @@ end TodoList
 section
 variable {σ μ : Type}
 
-def card (title : σ → String) (isOpen : σ → Bool) (fold : σ → μ) (actions body : View σ μ) : View σ μ := html! s =>
+@[nospecialize] def card (title : σ → String) (isOpen : σ → Bool) (fold : σ → μ) (actions body : View σ μ) : View σ μ := html! s =>
   <div class="card">
     <header>
       <h3>{title s}</h3>
@@ -97,11 +97,11 @@ def card (title : σ → String) (isOpen : σ → Bool) (fold : σ → μ) (acti
     </Show>
   </div>
 
-def panel (heading : σ → String) (isOpen : σ → Bool) (fold : σ → μ) (tools body : View σ μ) : View σ μ :=
+@[nospecialize] def panel (heading : σ → String) (isOpen : σ → Bool) (fold : σ → μ) (tools body : View σ μ) : View σ μ :=
   let inner : View σ μ := html! s => <span><p class="intro">"Panel"</p><Mount view={body}/></span>
   html! s => <div class="panel"><Mount view={card heading isOpen fold tools inner}/></div>
 
-def dataList {α δ κ : Type} [BEq κ] [Hashable κ] [PropsEq α] [PropsEq δ]
+@[nospecialize] def dataList {α δ κ : Type} [BEq κ] [Hashable κ] [PropsEq α] [PropsEq δ]
     (items : σ → Array α) (key : α → κ) (part : σ → α → δ) (empty : σ → String) (item : View (α × δ) μ) :
     View σ μ := html! s =>
   <div class="data-list">
@@ -114,13 +114,13 @@ def dataList {α δ κ : Type} [BEq κ] [Hashable κ] [PropsEq α] [PropsEq δ]
     </ul>
   </div>
 
-def each {α κ : Type} [BEq κ] [Hashable κ] (items : σ → Array α) (key : α → κ) (item : View α μ) :
+@[nospecialize] def each {α κ : Type} [BEq κ] [Hashable κ] (items : σ → Array α) (key : α → κ) (item : View α μ) :
     View σ μ := html! s =>
   <div class="each">
     <For each={items s} key={key x} as=x><Mount view={item} state={x}/></For>
   </div>
 
-def chips {α κ : Type} [BEq κ] [Hashable κ] (items : σ → Array α) (key : α → κ) (name : α → String)
+@[nospecialize] def chips {α κ : Type} [BEq κ] [Hashable κ] (items : σ → Array α) (key : α → κ) (name : α → String)
     (chosen : κ → μ) : View σ μ := html! s =>
   <div class="chips">
     <For each={items s} key={key c} as=c>
