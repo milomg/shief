@@ -20,10 +20,7 @@ structure H where
   sinkKind : Nat := 0
   sinkName : String := ""
   body : Term := ⟨.missing⟩
-  /-- A lone `<Mount>` as a list row, given the row's variable: its spec, and whether it is a plain
-  template (a view of the row's own state) -/
   row   : Option (Option Name → Wrap → MacroM (Term × Bool)) := none
-  /-- The region as a list row of its own (`<Show>`, `<Match>`), given the row's variable: a `RowSwitch` -/
   rooted : Option (Option Name → Wrap → MacroM Term) := none
 
 instance : Inhabited H := ⟨{ kind := .bind, make := fun _ => Macro.throwUnsupported }⟩
@@ -165,8 +162,6 @@ def emit (kids : Array (Node H)) (wrap : Wrap) (inSvg : Bool := false) : MacroM 
   let patchFn ← if patches.isEmpty then `(fun _ _ _ _ => pure ()) else `(fun o n tid base => $(← seq patches))
   `(Shief.View.mk $(quote spec) $nodes $(quote hasUses) $(quote (!mounts.isEmpty)) $mountFn $patchFn #[$handlers,*] #[$lists,*])
 
-/-- An arm of a `RowSwitch`: a lone `<Mount>` as it is, anything else in a template; and whether it
-  is a plain template, so the arms need no `rootedHole` -/
 def rootedArm (kids : Array (Node H)) (plainVar : Option Name) (w : Wrap) (inSvg : Bool) : MacroM (Term × Bool) := do
   match lone kids with
   | some { row := some mk, .. } => mk plainVar w

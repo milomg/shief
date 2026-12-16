@@ -68,19 +68,10 @@ end Ev
   OpBuf.wireSet tid base bind; Value.write v
 
 private opaque LivePointed (σ μ : Type) : NonemptyType
-/-- A mounted instance whose type is erased: the instance and a table of its template's `Mount`
-  functions, one table per template (see `Live.Table`), so an instance needs no `IO.Ref` or closures.
-  Safety of the `unsafeCast`s below: `Live` is abstract (with no `Inhabited` instance, so no scalar
-  `default` can exist) and is only built by `Live.pack` from a `Live.Table ρ σ μ` and a matching
-  `r : ρ`. `Live.Table ρ σ μ` is only built by `Live.mkTable` from a `Mount τ ρ σ μ` instance and
-  `t : τ`. In Lean's ABI, polymorphic `τ`/`ρ` parameters in `Mount` dictionary fields are always
-  passed and returned boxed as `lean_object*`, matching `VTable`'s `NonScalar` fields (which also
-  use scalar-safe `lean_inc`/`lean_dec`). -/
 def Live (σ μ : Type) : Type := (LivePointed σ μ).type
 instance {σ μ : Type} : Nonempty (Live σ μ) := (LivePointed σ μ).property
 
 private opaque LiveTablePointed (ρ σ μ : Type) : NonemptyType
-/-- A template's `Mount` table, built once per template and shared by every `Live` mounted from it. -/
 private def Live.Table (ρ σ μ : Type) : Type := (LiveTablePointed ρ σ μ).type
 private instance {ρ σ μ : Type} : Nonempty (Live.Table ρ σ μ) := (LiveTablePointed ρ σ μ).property
 
@@ -262,8 +253,6 @@ private unsafe def Live.mkTableImpl {τ ρ σ μ : Type} [m : Mount τ ρ σ μ]
 private unsafe def Live.packImpl {ρ σ μ : Type} (vt : Live.Table ρ σ μ) (r : ρ) : Live σ μ :=
   unsafeCast (LiveImpl.mk (σ := σ) (μ := μ) (unsafeCast vt) (unsafeCast r))
 
-/-- Builds a template's shared `VTable` once (in `BaseIO` so the compiler does not float it into
-  per-mount closures). -/
 @[implemented_by Live.mkTableImpl, nospecialize]
 private opaque Live.mkTable {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) : BaseIO (Live.Table ρ σ μ)
 
@@ -292,17 +281,13 @@ instance {σ μ : Type} : Mount (Erased σ μ) (Live σ μ) σ μ where
 @[nospecialize] def Tpl.lazy {σ μ : Type} (v : Unit → View σ μ) : Spec σ μ (Tpl σ μ) :=
   compile (v ())
 
-/-- A lone comment: what a `RowSwitch` shows when no arm matches, so the row keeps a node -/
 @[nospecialize] def Tpl.blank {σ μ : Type} : Spec σ μ (Tpl σ μ) := compile default
 
-/-- A `Live` that is a list row: where its nodes start (fixed for the rows `rootedHole` takes) and
-  its slot -/
 structure LiveRow (σ μ : Type) where
   live  : Live σ μ
   first : NodeId
   slot  : Nat
 
-/-- A row whose type is erased, so a `RowSwitch` can hold arms of different types -/
 def RErased (σ μ : Type) := NodeId → Nat → Nat → σ → BaseIO (LiveRow σ μ)
 
 @[nospecialize] def rootedHole {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ] (d : Spec σ μ τ) :
@@ -420,11 +405,6 @@ instance {σ μ κ τ ρ : Type} [BEq κ] [Mount τ ρ σ μ] : Mount (Switch σ
 @[nospecialize] def showing {σ μ τ : Type} (cond : σ → Bool) (body : Spec σ μ τ) : Spec σ μ (Switch σ Nat τ) :=
   switch (fun s => if cond s then 0 else 1) id #[body]
 
-/-! A switch that is a whole list row (`<For>` around a lone `<Match>` or `<Show>`). It has no
-  anchor or wrapper of its own: the row is the arm it shows, mounted with the row's slot so events
-  route to it, and a new arm goes where the old one was. When `arm` gives no arm it shows `blank`
-  (a lone comment), so a row always has a node. -/
-
 structure RowSwitch (σ τ : Type) where
   arm   : σ → Nat
   arms  : Array (BaseIO τ)
@@ -494,7 +474,6 @@ instance {τ ρ : Type} [Rooted ρ] : Rooted (RowShown τ ρ) := ⟨fun sh => Ro
 @[nospecialize] private partial def pushSlice {β : Type} (dst : Array β) (src : @& Array β) (i hi : Nat) : Array β :=
   if h : i < hi ∧ i < src.size then pushSlice (dst.push src[i]) src (i + 1) hi else dst
 
-/-- `rows` with `mid` inserted at `a`, in order (`splice` takes its `mid` reversed) -/
 @[nospecialize] private def spliceFwd {β : Type} (rows : Array β) (a : Nat) (mid : @& Array β) : Array β :=
   if a ≥ rows.size then pushSlice rows mid 0 mid.size
   else
@@ -663,9 +642,6 @@ private unsafe def takeAtImpl {α : Type} (xs : Array α) (i : Nat) (h : i < xs.
   let a := xs[i]
   (a, xs.set i (unsafeCast (0 : Nat)))
 
-/-- `xs[i]`, taken out of `xs` so the row is no longer shared and updates in place. `place` takes each
-  old row at most once (`pair` matches it once), and only from the range `splice` then replaces, so
-  the placeholder left behind is never read as a row -/
 @[implemented_by takeAtImpl, inline]
 private def takeAt {α : Type} (xs : Array α) (i : Nat) (h : i < xs.size) : α × Array α :=
   (xs[i], xs)

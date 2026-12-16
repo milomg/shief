@@ -79,8 +79,6 @@ variable {χ α μ : Type}
 
 @[noinline] def append (acc calls : Array (Call μ)) : Array (Call μ) := if acc.isEmpty then calls else acc ++ calls
 
-/-- Arms other than `while` start each call once. A key keeps a call only while every update
-emits it again, which only a `while` arm does, so these arms drop it. -/
 @[noinline] def add (acc : Array (Call μ)) (c : Call μ) : Array (Call μ) :=
   acc.push (if c.key.isEmpty then c else { c with key := "" })
 

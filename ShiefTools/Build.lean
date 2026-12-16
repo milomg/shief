@@ -14,8 +14,6 @@ structure BuildResult where
   rawBytes  : Nat
   gzipBytes : Nat
 
-/-- The Lean toolchain carries everything the wasm build needs: its clang has the wasm32
-target, and its lld (one binary under several names) links wasm under `-flavor wasm`. -/
 structure Toolchain where
   sysroot : System.FilePath
   clang   : String
@@ -27,8 +25,6 @@ structure Options where
   names    : Bool   := false
 
 def Options.devDefault : Options := { optLevel := "-O1", dev := true }
-
-/-! ## Utilities -/
 
 private def hasSubstr (haystack needle : String) : Bool :=
   (haystack.splitOn needle).length > 1
@@ -87,8 +83,6 @@ private def upToDate (out : System.FilePath) (key : UInt64) : IO Bool := do
   unless ← out.pathExists do return false
   return (← readFile? (keyPath out)).map (·.trimAscii.toString) == some (toString key)
 
-/-! ## Toolchain & Flags -/
-
 def findToolchain : IO Toolchain := do
   let sysroot : System.FilePath ← match ← IO.getEnv "LEAN_SYSROOT" with
     | some p => pure p
@@ -128,8 +122,6 @@ private def ldFlags (opts : Options) (outWasm : System.FilePath) : Array String 
     "-z", "stack-size=65536", "--initial-memory=524288", "--max-memory=67108864",
     "--export-memory", "-o", outWasm.toString ]
 
-/-! ## Workspace & Target Discovery -/
-
 def findShiefRoot : IO System.FilePath := do
   if let some p ← IO.getEnv "SHIEF_ROOT" then return p
   let mut candidates : Array System.FilePath := #["."]
@@ -144,8 +136,6 @@ def findShiefRoot : IO System.FilePath := do
     if ← (r / "c" / "src" / "shief_bridge.c").pathExists then return r
   throw <| IO.userError "Could not locate `shief` package root (c/src/shief_bridge.c); set SHIEF_ROOT or require `shief` in your lakefile"
 
-/-- The `lean_lib`s (name, srcDir) of a package, by a line scan of its `lakefile.lean` (where a
-library runs from `lean_lib X` to the next unindented line) or else its `lakefile.toml`. -/
 def lakeLibs (pkgRoot : System.FilePath) : IO (Array (String × System.FilePath)) := do
   let leanCfg ← readFile? (pkgRoot / "lakefile.lean")
   let txt := leanCfg.getD ((← readFile? (pkgRoot / "lakefile.toml")).getD "")
@@ -191,8 +181,6 @@ def selectTargets (apps : Array String) (out : Option String) : IO (Array Target
           mods := mods.push s!"{name}.{e.path.fileStem.getD ""}"
   return (mods.qsort (· < ·)).map (target ·)
 
-/-! ## IR Graph & Compile-Time Stubs -/
-
 private structure IrInfo where
   mod         : String
   path        : System.FilePath
@@ -201,8 +189,6 @@ private structure IrInfo where
   compileTime : Bool
   deriving Inhabited
 
-/-- Read Lake's `.setup.json` for `appMod` to get the exact transitive closure of
-non-toolchain modules and their generated `.c` IR paths across all packages. -/
 private def appIrModules (appMod : String) : IO (Array (String × System.FilePath)) := do
   let rel := String.intercalate "/" (appMod.splitOn ".")
   let setupPath : System.FilePath := s!".lake/build/ir/{rel}.setup.json"
@@ -246,8 +232,6 @@ private def stubSource (infos : Array IrInfo) : String := Id.run do
           lines := lines.push s!"    lean_dec_ref({d}(builtin));"
       lines := lines ++ #["    return lean_io_result_mk_ok(lean_box(0));", "}"]
   return "\n".intercalate lines.toList ++ "\n"
-
-/-! ## On-Demand Toolchain Core Modules -/
 
 private def coreCacheDir (sysroot : System.FilePath) : System.FilePath :=
   ".lake/build/wasm_core" / (sysroot.fileName.getD "toolchain")
@@ -314,8 +298,6 @@ private def undefinedSymbols (log : String) : Array String := Id.run do
     if let [_, sym] := line.splitOn "undefined symbol: " then
       out := pushUnique out sym.trimAscii.toString
   return out
-
-/-! ## Compilation & Linking -/
 
 private structure BuildEnv where
   tc           : Toolchain
@@ -443,8 +425,6 @@ private def buildTargetWith (env : BuildEnv) (opts : Options) (t : Target) : IO 
 
 def buildTarget (t : Target) (opts : Options) (tc : Toolchain) : IO BuildResult := do
   buildTargetWith (← BuildEnv.discover opts tc) opts t
-
-/-! ## Orchestration -/
 
 def lakeBuild (targets : Array Target) (opts : Options) : IO Unit := do
   let mods := targets.foldl (fun acc t => pushUnique acc t.appMod) #[]

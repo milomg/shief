@@ -4,8 +4,6 @@ open Lake DSL System
 package shief where
   version := v!"0.1.0"
 
-/-- The bridge built for this machine (`native.c` includes `shief_bridge.c`). It is linked into
-Shief's precompiled library so `#preview` can run apps in the Lean server. -/
 target native pkg : FilePath := do
   let src := pkg.dir / "c" / "src"
   let bridge ← computeTrace (TextFilePath.mk (src / "shief_bridge.c"))

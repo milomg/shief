@@ -291,7 +291,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
       sync();
     }
   };
-  // A string's byte count, with the top bit set when it is ASCII (the WASM then skips checking its UTF-8)
   const wStr = (s) => {
     const len = s.length, max = len * 3;
     ensure(4 + max);
