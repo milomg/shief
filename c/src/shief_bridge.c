@@ -27,6 +27,9 @@ static uint32_t   g_op_count    = 0;
 static uint32_t   g_u32_pos     = 0;
 static uint32_t   g_f64_pos     = 0;
 static uint32_t   g_str_pos     = 0;
+static uint32_t   g_patch_tid   = 0;
+static uint32_t   g_patch_base  = 0;
+static uint32_t   g_next_call   = 1u;
 
 __attribute__((import_module("env"), import_name("shief_read")))
 extern uint32_t host_shief_read(const uint8_t * name, uint32_t nameLen);
@@ -232,9 +235,15 @@ LEAN_EXPORT lean_obj_res shief_wire_mount(uint32_t tid, uint32_t base, uint32_t 
     return lean_box(0);
 }
 
-LEAN_EXPORT lean_obj_res shief_wire_set(uint32_t tid, uint32_t base, uint32_t bind) {
+LEAN_EXPORT lean_obj_res shief_patch_target(uint32_t tid, uint32_t base) {
+    g_patch_tid = tid;
+    g_patch_base = base;
+    return lean_box(0);
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_set(uint32_t bind) {
     uint32_t * p = wire_begin(5, 3);
-    p[0] = tid; p[1] = base; p[2] = bind;
+    p[0] = g_patch_tid; p[1] = g_patch_base; p[2] = bind;
     return lean_box(0);
 }
 
@@ -247,6 +256,24 @@ LEAN_EXPORT lean_obj_res shief_wire_move(uint32_t node, uint32_t before) {
 LEAN_EXPORT lean_obj_res shief_wire_detach(uint32_t base) {
     uint32_t * p = wire_begin(3, 1);
     p[0] = base;
+    return lean_box(0);
+}
+
+LEAN_EXPORT uint32_t shief_wire_call(uint32_t base, uint32_t flags, b_lean_obj_arg fn, uint32_t argc) {
+    uint32_t id = (flags == 1u) ? 0u : g_next_call++;
+    uint32_t * p = wire_begin(9, 7);
+    p[0] = id;
+    p[1] = base;
+    p[2] = flags;
+    append_str_pair(fn, p + 3);
+    p[5] = 6u;
+    p[6] = argc;
+    return id;
+}
+
+LEAN_EXPORT lean_obj_res shief_wire_cancel(uint32_t id) {
+    uint32_t * p = wire_begin(10, 1);
+    p[0] = id;
     return lean_box(0);
 }
 
@@ -307,9 +334,30 @@ static lean_object * ex_read_str(uint32_t * pos) {
         : lean_mk_string_from_bytes((const char*)g_ingress_buf + off, (size_t)len);
 }
 
+static inline uint32_t ev_begin_read(b_lean_obj_arg tok, b_lean_obj_arg name) {
+    if (g_ev_cur == 0 || tok != lean_box(g_ev_cur)) return 0;
+    return host_shief_read((const uint8_t*)lean_string_cstr(name), (uint32_t)(lean_string_size(name) - 1u));
+}
+
+LEAN_EXPORT lean_obj_res shief_ev_read_str(b_lean_obj_arg tok, b_lean_obj_arg name) {
+    if (ev_begin_read(tok, name) == 0) return lean_mk_string_unchecked("", 0, 0);
+    uint32_t pos = 0;
+    if (in_u32(&pos) != 0) return lean_mk_string_unchecked("", 0, 0);
+    return ex_read_str(&pos);
+}
+
+LEAN_EXPORT double shief_ev_read_num(b_lean_obj_arg tok, b_lean_obj_arg name) {
+    if (ev_begin_read(tok, name) == 0) return 0.0;
+    uint32_t pos = 0;
+    if (in_u32(&pos) != 5) return 0.0;
+    double v = 0.0;
+    if (LEAN_LIKELY(pos + 8u <= g_ingress_cap)) __builtin_memcpy(&v, g_ingress_buf + pos, 8);
+    return v;
+}
+
 LEAN_EXPORT lean_obj_res shief_ev_read(b_lean_obj_arg tok, b_lean_obj_arg name) {
-    if (g_ev_cur == 0 || tok != lean_box(g_ev_cur)) return lean_mk_empty_array();
-    uint32_t n = host_shief_read((const uint8_t*)lean_string_cstr(name), (uint32_t)(lean_string_size(name) - 1u));
+    uint32_t n = ev_begin_read(tok, name);
+    if (n == 0) return lean_mk_empty_array();
     lean_object * out = lean_alloc_array(n, n);
     uint32_t pos = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -452,6 +500,122 @@ LEAN_EXPORT lean_obj_res shief_js_call_op(uint32_t op, uint32_t target, b_lean_o
     lean_object * ok = lean_alloc_ctor(1, 1, 0);
     lean_ctor_set(ok, 0, val);
     return ok;
+}
+
+LEAN_EXPORT lean_obj_res shief_array_splice(lean_obj_arg rows, uint32_t a, uint32_t ol, lean_obj_arg mid, uint8_t rev) {
+    size_t rsz = lean_array_size(rows);
+    size_t msz = lean_array_size(mid);
+    if (a > rsz) a = (uint32_t)rsz;
+    size_t tail = (size_t)a + (size_t)ol;
+    if (tail > rsz) tail = rsz;
+    size_t rem = rsz - tail;
+    size_t nsz = (size_t)a + msz + rem;
+    lean_object ** mp = lean_array_cptr(mid);
+    bool mid_excl = lean_is_exclusive(mid);
+    if (lean_is_exclusive(rows) && nsz <= lean_array_capacity(rows)) {
+        lean_object ** rp = lean_array_cptr(rows);
+        for (size_t i = a; i < tail; i++) lean_dec(rp[i]);
+        if (rem > 0 && a + msz != tail) __builtin_memmove(rp + a + msz, rp + tail, rem * sizeof(lean_object *));
+        for (size_t i = 0; i < msz; i++) {
+            lean_object * v = mp[rev ? (msz - 1u - i) : i];
+            if (!mid_excl) lean_inc(v);
+            rp[a + i] = v;
+        }
+        lean_to_array(rows)->m_size = nsz;
+        if (mid_excl) lean_free_object(mid); else lean_dec_ref(mid);
+        return rows;
+    }
+    lean_object * out = lean_alloc_array(nsz, nsz);
+    lean_object ** op = lean_array_cptr(out);
+    lean_object ** rp = lean_array_cptr(rows);
+    bool rows_excl = lean_is_exclusive(rows);
+    for (size_t i = 0; i < a; i++) {
+        lean_object * v = rp[i];
+        if (!rows_excl) lean_inc(v);
+        op[i] = v;
+    }
+    if (rows_excl) {
+        for (size_t i = a; i < tail; i++) lean_dec(rp[i]);
+    }
+    for (size_t i = 0; i < msz; i++) {
+        lean_object * v = mp[rev ? (msz - 1u - i) : i];
+        if (!mid_excl) lean_inc(v);
+        op[a + i] = v;
+    }
+    for (size_t i = 0; i < rem; i++) {
+        lean_object * v = rp[tail + i];
+        if (!rows_excl) lean_inc(v);
+        op[a + msz + i] = v;
+    }
+    if (rows_excl) lean_free_object(rows); else lean_dec_ref(rows);
+    if (mid_excl) lean_free_object(mid); else lean_dec_ref(mid);
+    return out;
+}
+
+LEAN_EXPORT lean_obj_res shief_u32arr_index(b_lean_obj_arg old) {
+    uint32_t n = (uint32_t)lean_sarray_size(old);
+    uint32_t cap = 8u;
+    while (cap < 2u * n) cap <<= 1;
+    uint32_t mask = cap - 1u;
+    lean_object * tab_obj = lean_alloc_sarray(sizeof(uint32_t), cap, cap);
+    uint32_t * tab = (uint32_t*)lean_sarray_cptr(tab_obj);
+    __builtin_memset(tab, 0, (size_t)cap * sizeof(uint32_t));
+    const uint32_t * op = (const uint32_t*)lean_sarray_cptr(old);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t p = op[i] & mask;
+        while (tab[p] != 0u) p = (p + 1u) & mask;
+        tab[p] = i + 1u;
+    }
+    return tab_obj;
+}
+
+LEAN_EXPORT lean_obj_res shief_u32arr_taken(b_lean_obj_arg src, uint32_t ol) {
+    uint32_t n = (uint32_t)lean_sarray_size(src);
+    const uint32_t * sp = (const uint32_t*)lean_sarray_cptr(src);
+    uint32_t any = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        if (sp[i] != 0xFFFFFFFFu) { any = 1u; break; }
+    }
+    if (!any) return lean_alloc_sarray(sizeof(uint32_t), 0, 0);
+    lean_object * out_obj = lean_alloc_sarray(sizeof(uint32_t), ol, ol);
+    uint32_t * out = (uint32_t*)lean_sarray_cptr(out_obj);
+    __builtin_memset(out, 0, (size_t)ol * sizeof(uint32_t));
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = sp[i];
+        if (v < ol) out[v] = 1u;
+    }
+    return out_obj;
+}
+
+LEAN_EXPORT lean_obj_res shief_u32arr_lis(b_lean_obj_arg src) {
+    uint32_t n = (uint32_t)lean_sarray_size(src);
+    const uint32_t * sp = (const uint32_t*)lean_sarray_cptr(src);
+    lean_object * keep_obj = lean_alloc_sarray(sizeof(uint32_t), n, n);
+    uint32_t * keep = (uint32_t*)lean_sarray_cptr(keep_obj);
+    __builtin_memset(keep, 0, (size_t)n * sizeof(uint32_t));
+    if (n == 0u) return keep_obj;
+    uint32_t stack_buf[512];
+    uint32_t * tmp = (2u * n <= 512u) ? stack_buf : (uint32_t*)shief_walloc((size_t)(2u * n) * sizeof(uint32_t));
+    uint32_t * tails = tmp;
+    uint32_t * prev = tmp + n;
+    uint32_t tlen = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = sp[i];
+        if (v == 0xFFFFFFFFu) continue;
+        uint32_t lo = 0u, hi = tlen;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi) >> 1;
+            if (sp[tails[mid]] < v) lo = mid + 1u; else hi = mid;
+        }
+        prev[i] = lo > 0u ? tails[lo - 1u] : 0xFFFFFFFFu;
+        tails[lo] = i;
+        if (lo == tlen) tlen++;
+    }
+    if (tlen > 0u) {
+        for (uint32_t j = tails[tlen - 1u]; j != 0xFFFFFFFFu; j = prev[j]) keep[j] = 1u;
+    }
+    if (tmp != stack_buf) shief_wfree(tmp);
+    return keep_obj;
 }
 
 extern lean_obj_res SHIEF_APP_INIT(uint8_t builtin);

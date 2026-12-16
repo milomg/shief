@@ -42,19 +42,6 @@ LEAN_EXPORT lean_obj_res shief_u32arr_push(lean_obj_arg a, uint32_t v) {
     return r;
 }
 
-LEAN_EXPORT lean_obj_res shief_array_erase_range(lean_obj_arg a, uint32_t lo, uint32_t hi) {
-    size_t sz = lean_array_size(a);
-    if (hi > sz) hi = (uint32_t)sz;
-    if (lo >= hi) return a;
-    if (!lean_is_exclusive(a)) a = lean_copy_expand_array(a, false);
-    lean_object ** p = lean_array_cptr(a);
-    for (uint32_t i = lo; i < hi; i++) lean_dec(p[i]);
-    memmove(p + lo, p + hi, (sz - hi) * sizeof(lean_object *));
-    lean_to_array(a)->m_size = sz - (hi - lo);
-    return a;
-}
-
-
 static uint8_t * g_cap = NULL;
 static size_t    g_cap_len = 0, g_cap_size = 0;
 

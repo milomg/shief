@@ -1148,18 +1148,6 @@ LEAN_EXPORT lean_obj_res shief_u32arr_push(lean_obj_arg a, uint32_t v) {
     return r;
 }
 
-LEAN_EXPORT lean_obj_res shief_array_erase_range(lean_obj_arg a, uint32_t lo, uint32_t hi) {
-    size_t sz = lean_array_size(a);
-    if (hi > sz) hi = (uint32_t)sz;
-    if (lo >= hi) return a;
-    if (!lean_is_exclusive(a)) a = lean_copy_expand_array(a, false);
-    lean_object ** p = lean_array_cptr(a);
-    for (uint32_t i = lo; i < hi; i++) lean_dec(p[i]);
-    __builtin_memmove(p + lo, p + hi, (sz - hi) * sizeof(lean_object *));
-    lean_to_array(a)->m_size = sz - (hi - lo);
-    return a;
-}
-
 LEAN_EXPORT size_t lean_utf8_n_strlen(char const * str, size_t n) {
     size_t len = 0;
     for (size_t i = 0; i < n; i++) {
@@ -1682,11 +1670,24 @@ static size_t fmt_num(char * buf, double v) {
         buf[n++] = (char)('0' + e % 10u);
         return n;
     }
-    uint64_t scaled = (uint64_t)(v * 1000.0 + 0.5);
-    uint64_t ip = scaled / 1000u;
-    uint32_t fp = (uint32_t)(scaled % 1000u);
+    uint64_t ip;
+    uint32_t fp;
+    if (LEAN_LIKELY(v < 4000000.0)) {
+        uint32_t scaled = (uint32_t)(v * 1000.0 + 0.5);
+        ip = scaled / 1000u;
+        fp = scaled % 1000u;
+    } else {
+        uint64_t scaled = (uint64_t)(v * 1000.0 + 0.5);
+        ip = scaled / 1000u;
+        fp = (uint32_t)(scaled % 1000u);
+    }
     char tmp[24]; size_t t = 0;
-    do { tmp[t++] = (char)('0' + (ip % 10u)); ip /= 10u; } while (ip > 0);
+    if (LEAN_LIKELY(ip <= 0xFFFFFFFFULL)) {
+        uint32_t ip32 = (uint32_t)ip;
+        do { tmp[t++] = (char)('0' + (ip32 % 10u)); ip32 /= 10u; } while (ip32 > 0u);
+    } else {
+        do { tmp[t++] = (char)('0' + (ip % 10u)); ip /= 10u; } while (ip > 0u);
+    }
     if (n == 1 && t == 1 && tmp[0] == '0' && fp == 0) n = 0; /* "-0" -> "0" */
     while (t > 0) buf[n++] = tmp[--t];
     if (fp != 0) {

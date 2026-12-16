@@ -37,9 +37,21 @@ structure Response where
 
 def Response.ok (r : Response) : Bool := r.status >= 200 && r.status < 300
 
+private def lowerAscii (b : UInt8) : UInt8 :=
+  if b >= 0x41 && b <= 0x5A then b + 32 else b
+
+private partial def eqAsciiLoop (ba bb : ByteArray) (i : Nat) : Bool :=
+  if h : i < ba.size ∧ i < bb.size then
+    lowerAscii ba[i] == lowerAscii bb[i] && eqAsciiLoop ba bb (i + 1)
+  else true
+
+private def eqAsciiIgnoreCase (a b : String) : Bool :=
+  let ba := a.toUTF8
+  let bb := b.toUTF8
+  ba.size == bb.size && eqAsciiLoop ba bb 0
+
 def Response.header? (r : Response) (name : String) : Option String :=
-  let target := name.toLower
-  (r.headers.find? (fun h => h.name.toLower == target)).map (·.value)
+  (r.headers.find? (fun h => eqAsciiIgnoreCase h.name name)).map (·.value)
 
 def Response.json (r : Response) : Except String Json := Json.parse r.body
 

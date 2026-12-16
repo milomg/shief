@@ -35,13 +35,22 @@ private def renderNum (f : Float) : String :=
     let s := toString f
     if s.endsWith ".000000" then (s.dropEnd 7).toString
     else if s.contains '.' then
-      let rec trim (cs : List Char) : List Char :=
-        match cs with
-        | '0' :: rest => trim rest
-        | '.' :: rest => rest
-        | other => other
-      String.ofList (trim s.toList.reverse).reverse
+      let bs := s.toUTF8
+      let rec trim (n : Nat) : Nat :=
+        match n with
+        | 0 => 0
+        | k + 1 =>
+          let b := if h : k < bs.size then bs[k] else 0
+          if b == 0x30 then trim k else if b == 0x2E then k else k + 1
+      (String.fromUTF8? (bs.extract 0 (trim bs.size))).getD s
     else s
+
+private def joinArr {α : Type} (openS closeS : String) (xs : Array α) (f : α → String) : String :=
+  let rec go (i : Nat) (acc : String) : String :=
+    if h : i < xs.size then
+      go (i + 1) ((if i == 0 then acc else acc ++ ",") ++ f xs[i])
+    else acc ++ closeS
+  go 0 openS
 
 partial def render : Json → String
   | .null => "null"
@@ -49,12 +58,8 @@ partial def render : Json → String
   | .bool false => "false"
   | .num n => renderNum n
   | .str s => escapeStr s
-  | .arr xs =>
-    let parts := xs.toList.map render
-    "[" ++ ",".intercalate parts ++ "]"
-  | .obj fs =>
-    let parts := fs.toList.map fun (k, v) => escapeStr k ++ ":" ++ render v
-    "{" ++ ",".intercalate parts ++ "}"
+  | .arr xs => joinArr "[" "]" xs render
+  | .obj fs => joinArr "{" "}" fs fun (k, v) => escapeStr k ++ ":" ++ render v
 
 instance : ToString Json := ⟨render⟩
 
@@ -113,7 +118,7 @@ private def pow10 (n : Nat) : Float := Id.run do
     e := e / 2
   return acc
 
-private def parseNumber (bs : ByteArray) (i : Nat) : R :=
+@[noinline] private def parseNumber (bs : ByteArray) (i : Nat) : R :=
   let neg := byteAt bs i == 0x2D
   let i0 := if neg then i + 1 else i
   let i1 := skipDigits bs i0
@@ -141,7 +146,7 @@ private def parseNumber (bs : ByteArray) (i : Nat) : R :=
       else m / pow10 (fracDigits - ex)
     .ok (.num (if neg then -v else v)) stop
 
-@[inline] private def hexVal (b : UInt8) : UInt32 :=
+@[noinline] private def hexVal (b : UInt8) : UInt32 :=
   if b >= 0x30 && b <= 0x39 then (b - 0x30).toUInt32
   else if b >= 0x41 && b <= 0x46 then (b - 0x37).toUInt32
   else if b >= 0x61 && b <= 0x66 then (b - 0x57).toUInt32
@@ -162,7 +167,7 @@ private def pushUtf8 (out : ByteArray) (c : UInt32) : ByteArray :=
   else if c < 0x10000 then ((out.push ((0xE0 : UInt32) ||| (c >>> 12)).toUInt8).push (cont 6)).push (cont 0)
   else (((out.push ((0xF0 : UInt32) ||| (c >>> 18)).toUInt8).push (cont 12)).push (cont 6)).push (cont 0)
 
-private def unicodeEscape (bs : ByteArray) (i : Nat) : Option (UInt32 × Nat) :=
+@[noinline] private def unicodeEscape (bs : ByteArray) (i : Nat) : Option (UInt32 × Nat) :=
   match hex4 bs i with
   | none => none
   | some hi =>
@@ -207,9 +212,12 @@ private partial def parseStringFrom (bs : ByteArray) (i : Nat) (start : Nat) (ou
   else if i < bs.size then .err "expected '\"'"
   else .err "unexpected end of JSON"
 
-private def word (bs : ByteArray) (i : Nat) (w : String) (v : Json) : R :=
+private partial def matchBytes (bs ws : ByteArray) (i k : Nat) : Bool :=
+  if h : k < ws.size then byteAt bs (i + k) == ws[k] && matchBytes bs ws i (k + 1) else true
+
+@[noinline] private def word (bs : ByteArray) (i : Nat) (w : String) (v : Json) : R :=
   let ws := w.toUTF8
-  if (List.range ws.size).all (fun k => byteAt bs (i + k) == ws[k]!) then .ok v (i + ws.size)
+  if matchBytes bs ws i 0 then .ok v (i + ws.size)
   else .err s!"expected '{w}'"
 
 mutual

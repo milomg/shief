@@ -1,6 +1,8 @@
 import * as std from "./shief-std.js";
 
 const REPLY = 0x80000000;
+const EMPTY = Object.freeze([]);
+const noop = () => {};
 
 export async function mount(wasmSource, rootEl, options = {}) {
   const doc = options.document ?? globalThis.document;
@@ -48,7 +50,9 @@ export async function mount(wasmSource, rootEl, options = {}) {
   let ap = 0, fp = 0, sPtr = 0;
   const rd = () => u32[ap++];
   const rs = () => {
-    const off = u32[ap++], tagged = u32[ap++], len = tagged & 0x7FFFFFFF, p = sPtr + off;
+    const off = u32[ap++], tagged = u32[ap++], len = tagged & 0x7FFFFFFF;
+    if (len === 0) return "";
+    const p = sPtr + off;
     if ((tagged & 0x80000000) !== 0 && len <= 64) {
       let s = "", i = p;
       for (const end = p + len - 8; i <= end; i += 8)
@@ -65,7 +69,7 @@ export async function mount(wasmSource, rootEl, options = {}) {
       case 2: return false;
       case 3: return true;
       case 5: return f64[fp++];
-      case 6: { const a = new Array(rd()); for (let i = 0; i < a.length; i++) a[i] = val(); return a; }
+      case 6: { const n = rd(); if (n === 0) return EMPTY; const a = new Array(n); for (let i = 0; i < n; i++) a[i] = val(); return a; }
       case 7: { const id = rd(); return id === 0 ? null : refs[id]; }
       default: return null;
     }
@@ -90,16 +94,16 @@ export async function mount(wasmSource, rootEl, options = {}) {
 
   const apply = (n, kind, name, v) => {
     switch (kind) {
-      case 0: n.data = String(v); break;
+      case 0: n.data = typeof v === "string" ? v : String(v); break;
       case 1:
         if (v === null || v === false) n.removeAttribute(name);
-        else n.setAttribute(name, v === true ? "" : String(v));
+        else n.setAttribute(name, v === true ? "" : typeof v === "string" ? v : String(v));
         if (typeof v === "boolean" && typeof n[name] === "boolean") n[name] = v;
         break;
       case 2: n[name] = v; break;
-      case 3: if (v === null || v === "") n.style.removeProperty(name); else n.style.setProperty(name, String(v)); break;
+      case 3: if (v === null || v === "") n.style.removeProperty(name); else n.style.setProperty(name, typeof v === "string" ? v : String(v)); break;
       case 5: use(n, name, v); break;
-      case 6: if (n.firstChild === null) n.textContent = String(v); else n.firstChild.data = String(v); break;
+      case 6: { const s = typeof v === "string" ? v : String(v); if (n.firstChild === null) n.textContent = s; else n.firstChild.data = s; break; }
       default: n.classList.toggle(name, v === true);
     }
   };
@@ -253,15 +257,17 @@ export async function mount(wasmSource, rootEl, options = {}) {
           case 9: { // CALL id node flags fn args: a host function, called for the instance rooted at node
             const id = rd(), node = nodes[rd()], flags = rd(), name = rs(), fn = fns[name], args = val();
             if (fn === undefined) throw new Error(`shief: no host function ${name}`);
-            if (flags !== 1) calls.set(id, null);
+            if (flags === 1) { fn(args, noop, new CallCtx(node)); break; }
+            let live = true, stored = false;
             const done = (v, e) => {
-              if (!calls.has(id)) return;
-              if (flags & 1) calls.delete(id);
+              if (stored ? !calls.has(id) : !live) return;
+              if (flags & 1) { live = false; if (stored) calls.delete(id); }
               if (flags & 2) dispatch((id | REPLY) >>> 0, node, e, v);
             };
             const r = fn(args, done, new CallCtx(node));
-            if (typeof r === "function") { if (calls.has(id)) calls.set(id, r); }
+            if (typeof r === "function") { if (live) { stored = true; calls.set(id, r); } }
             else if (r !== undefined) done(r);
+            else if (live) { stored = true; calls.set(id, null); }
             break;
           }
           case 10: { const id = rd(); calls.get(id)?.(); calls.delete(id); break; } // CANCEL id
@@ -287,7 +293,7 @@ export async function mount(wasmSource, rootEl, options = {}) {
     stats.opCount += count;
   };
 
-  let busy = false;
+  let busy = false, qHead = 0;
   const queue = [];
   let routeOff = 0, inPtr = 0, inCap = 0, wp = 0;
   const ensure = (n) => {
@@ -359,14 +365,16 @@ export async function mount(wasmSource, rootEl, options = {}) {
     return v.length;
   };
   const drain = () => {
-    while (queue.length > 0 && !busy) {
-      const [h, el, e, detail] = queue.shift();
-      fire(h, el, e, detail, (h & REPLY) !== 0 && queue.length > 0 && (queue[0][0] & REPLY) !== 0);
+    while (qHead < queue.length && !busy) {
+      const h = queue[qHead], el = queue[qHead + 1], e = queue[qHead + 2], detail = queue[qHead + 3];
+      qHead += 4;
+      fire(h, el, e, detail, (h & REPLY) !== 0 && qHead < queue.length && (queue[qHead] & REPLY) !== 0);
     }
+    if (qHead >= queue.length) { queue.length = 0; qHead = 0; }
   };
   const dispatch = (h, el, e, detail) => {
     if (dead) return;
-    if (busy) { queue.push([h, el, e, detail]); return; }
+    if (busy) { queue.push(h, el, e, detail); return; }
     fire(h, el, e, detail, false);
     drain();
   };

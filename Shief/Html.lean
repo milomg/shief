@@ -19,8 +19,8 @@ structure H where
   sinkKind : Nat := 0
   sinkName : String := ""
   body : Term := ⟨.missing⟩
-  row   : Option (Option Name → Wrap → MacroM (Term × Bool)) := none
-  rooted : Option (Option Name → Wrap → MacroM Term) := none
+  row   : Option (Option Term → Wrap → MacroM (Term × Bool)) := none
+  rooted : Option (Option Term → Wrap → MacroM Term) := none
 
 instance : Inhabited H := ⟨{ kind := .bind, make := fun _ => Macro.throwUnsupported }⟩
 
@@ -52,6 +52,15 @@ partial def patVars (p : Syntax) (acc : Array Name := #[]) : Array Name :=
 def mentions (names : Array Name) (e : Syntax) : Bool :=
   (e.find? fun s => s.isIdent && names.contains s.getId.getRoot).isSome
 
+private partial def sameSyntax (a b : Syntax) : Bool :=
+  match a, b with
+  | .ident _ _ na _, .ident _ _ nb _ => na == nb
+  | .atom _ va, .atom _ vb => va == vb
+  | .node _ ka as, .node _ kb bs =>
+    ka == kb && as.size == bs.size && (as.zip bs).all fun (x, y) => sameSyntax x y
+  | .missing, .missing => true
+  | _, _ => false
+
 def partName (k : Nat) : Ident := mkIdent (Name.mkSimple s!"part✝{k}")
 def outName (k : Nat) : Ident := mkIdent (Name.mkSimple s!"out✝{k}")
 
@@ -71,9 +80,11 @@ def addPart (e : Term) : M Ident := do
   | some k => return partName k
   | none => set { lf with parts := lf.parts.push e }; return partName lf.parts.size
 
-def liftWhole (sc : Scope) (e : Term) : M Term := do
+partial def liftWhole (sc : Scope) (e : Term) : M Term := do
   if !mentions sc.outer e then return e
-  addPart (← replaceOuts sc e fun j => pure (outName j))
+  match e with
+  | `(($a, $b)) => `(($(← liftWhole sc a), $(← liftWhole sc b)))
+  | _ => addPart (← replaceOuts sc e fun j => pure (outName j))
 
 def liftNames (sc : Scope) (e : Term) : M Term := do
   if !mentions sc.outer e then return e
@@ -146,6 +157,7 @@ def emit (kids : Array (Node H)) (wrap : Wrap) (inSvg : Bool := false) : MacroM 
   let sh := Node.shape H.kind kids inSvg
   let mut binds : Array String := #[]
   let mut mounts : Array Term := #[]
+  let mut oldKeys : Array (Ident × Term) := #[]
   let mut patches : Array Term := #[]
   let mut handlers : Array Term := #[]
   let mut lists : Array Term := #[]
@@ -155,13 +167,14 @@ def emit (kids : Array (Node H)) (wrap : Wrap) (inSvg : Bool := false) : MacroM 
     | .bind =>
       if h.sinkKind == 5 then hasUses := true
       let bi := Syntax.mkNumLit (toString binds.size)
+      let oi := mkIdent (Name.mkSimple s!"old✝{binds.size}")
       binds := binds.push s!"{kNat},{h.sinkKind},{h.sinkName}"
       let (key, render) ← keyed h.body
-      let read (x : Term) : MacroM Term := wrap x key
       let make (v : Term) : MacroM Term := match render with | some r => `($r $v) | none => pure v
       mounts := mounts.push (← `(Shief.Value.write $(← make key)))
-      let (new, old, v) := (← read (← `(n)), ← read (← `(o)), ← make (← `(v)))
-      patches := patches.push (← `(do let v := $new; if !Shief.PropsEq.eq $old v then Shief.patchBind tid base $bi $v))
+      oldKeys := oldKeys.push (oi, key)
+      let v ← make (← `(v))
+      patches := patches.push (← `(do let v := $key; if !Shief.PropsEq.eq $oi v then Shief.patchBind $bi $v))
     | .on _ => handlers := handlers.push (← h.make wrap)
     | .list =>
       let t ← h.make wrap
@@ -174,22 +187,25 @@ def emit (kids : Array (Node H)) (wrap : Wrap) (inSvg : Bool := false) : MacroM 
   let bindStr := "\x1e".intercalate binds.toList
   let spec := s!"{svgStr}\x1f{needStr}\x1f{evStr}\x1f{bindStr}\x1f{sh.html}"
   let nodes := Syntax.mkNumLit (toString sh.need.size)
-  let mountFn ← if mounts.isEmpty then `(fun _ => pure ()) else `(fun s => $(← wrap (← `(s)) (← seq mounts)))
-  let patchFn ← if patches.isEmpty then `(fun _ _ _ _ => pure ()) else `(fun o n tid base => $(← seq patches))
-  `(Shief.View.mk $(quote spec) $nodes $(quote hasUses) $(quote (!mounts.isEmpty)) $mountFn $patchFn #[$handlers,*] #[$lists,*])
+  let mountFn ← if mounts.isEmpty then `(none) else `(some fun s => $(← wrap (← `(s)) (← seq mounts)))
+  let patchFn ← if patches.isEmpty then `(none) else
+    let newBody ← wrap (← `(n)) (← seq patches)
+    let fullBody ← oldKeys.foldrM (fun (oi, key) acc => `(let $oi := $key; $acc)) newBody
+    `(some fun o n => $(← wrap (← `(o)) fullBody))
+  `(Shief.View.mk $(quote spec) $nodes $(quote hasUses) $mountFn $patchFn #[$handlers,*] #[$lists,*])
 
-def rootedArm (kids : Array (Node H)) (plainVar : Option Name) (w : Wrap) (inSvg : Bool) : MacroM (Term × Bool) := do
+def rootedArm (kids : Array (Node H)) (plainPat : Option Term) (w : Wrap) (inSvg : Bool) : MacroM (Term × Bool) := do
   match lone kids with
-  | some { row := some mk, .. } => mk plainVar w
+  | some { row := some mk, .. } => mk plainPat w
   | _ => return (← `(Shief.Tpl.lazy fun _ => $(← emit kids w inSvg)), true)
 
 def rowSwitch (key pick : Term) (arms : Array (Term × Bool)) : MacroM Term := do
   if arms.all (·.2) then
     let views := arms.map (·.1)
-    `(Shief.rowSwitch $key $pick #[$views,*] Shief.Tpl.blank)
+    `(Shief.switchRooted $key $pick #[$views,*] Shief.Tpl.blank)
   else
     let views ← arms.mapM fun (a, _) => `(Shief.rootedHole $a)
-    `(Shief.rowSwitch $key $pick #[$views,*] (Shief.rootedHole Shief.Tpl.blank))
+    `(Shief.switchRooted $key $pick #[$views,*] (Shief.rootedHole Shief.Tpl.blank))
 
 def element (tag : String) (statics : Array (String × String)) (holes : Array H) (kids : Array (Node H)) : Node H :=
   match kids with
@@ -211,8 +227,8 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
       | some { row := some mk, .. } => do pure (← mk none w).1
       | some h => do h.make w
       | none => do `(Shief.Tpl.lazy fun _ => $(← emit kids w sc.inSvg))
-    let rooted (plainVar : Option Name) (w : Wrap) : MacroM Term := do
-      rowSwitch (← w.fn (← `(if $c then 0 else 1))) (← `(id)) #[← rootedArm kids plainVar w sc.inSvg]
+    let rooted (plainPat : Option Term) (w : Wrap) : MacroM Term := do
+      rowSwitch (← w.fn (← `(if $c then 0 else 1))) (← `(id)) #[← rootedArm kids plainPat w sc.inSvg]
     return .hole { kind := .list, rooted := some rooted, make := fun w => do `(Shief.hole (Shief.showing $(← w.fn c) $(← body w))) }
   | `(shiefViewNode| < For each = { $xs:term } $[key = { $key? }]? as = $r:ident > $kids:shiefViewNode* </ For >) =>
     let xs ← liftNames sc xs
@@ -223,9 +239,10 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
       | none => `(none)
     if lf.parts.isEmpty then
       let rowWrap : Wrap := fun x b => `(let $r := $x; $b)
+      let rowPat : Term := r
       let row ← match lone kids with
-        | some { row := some mk, .. } => pure (← mk (some r.getId) rowWrap).1
-        | some { rooted := some mk, .. } => mk (some r.getId) rowWrap
+        | some { row := some mk, .. } => pure (← mk (some rowPat) rowWrap).1
+        | some { rooted := some mk, .. } => mk (some rowPat) rowWrap
         | _ => do `(Shief.Tpl.lazy fun _ => $(← emit kids rowWrap sc.inSvg))
       return .hole { kind := .list, make := fun w => do `(Shief.hole (Shief.list $(← w.fn xs) $keyArg $row)) }
     else
@@ -233,9 +250,10 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
         if n == 0 then `(_) else tuple ((List.range n).toArray.map fun k => (f k : Term))
       let pat ← names lf.parts.size partName
       let rowWrap : Wrap := fun x b => `(match $x:term with | ($r, $pat) => $b)
+      let rowPat ← `(($r, $pat))
       let row ← match lone kids with
-        | some { row := some mk, .. } => pure (← mk none rowWrap).1
-        | some { rooted := some mk, .. } => mk none rowWrap
+        | some { row := some mk, .. } => pure (← mk (some rowPat) rowWrap).1
+        | some { rooted := some mk, .. } => mk (some rowPat) rowWrap
         | _ => do `(Shief.Tpl.lazy fun _ => $(← emit kids rowWrap sc.inSvg))
       let outer ← tuple (← lf.outs.mapM (liftNames sc))
       let outPat ← names lf.outs.size outName
@@ -271,10 +289,10 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
     let erase := arms.any fun (_, body) => (lone body).isSome
     let pick ← (arms.zipIdx).foldrM (fun ((p, _), k) rest => `(match $e:term with | $p => $(Syntax.mkNumLit (toString k)) | _ => $rest))
       (← `($(Syntax.mkNumLit (toString arms.size))))
-    let rooted (plainVar : Option Name) (w : Wrap) : MacroM Term := do
+    let rooted (plainPat : Option Term) (w : Wrap) : MacroM Term := do
       let mut views := #[]
       for (p, body) in arms do
-        let pv := plainVar.filter fun v => !(patVars p).contains v
+        let pv := plainPat.filter fun t => !mentions (patVars p) t.raw
         let aw : Wrap := fun x b => do w x (← `(match $e:term with | $p => $b | _ => default))
         views := views.push (← rootedArm body pv aw sc.inSvg)
       rowSwitch (← w.fn pick) (← `(id)) views
@@ -289,44 +307,42 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
         views := views.push view
       `(Shief.hole (Shief.switch $(← w.fn pick) id #[$views,*])) }
   | `(shiefViewNode| < Mount $attrs:shiefViewAttr* />) =>
-    let mut view? := none
-    let mut comp? := none
-    let mut mach? := none
+    let mut target? : Option (Term × Bool) := none
     let mut state? := none
     let mut key? := none
     let mut msg? := none
     for a in attrs do
       match a with
-      | `(shiefViewAttr| view = { $e:term }) => view? := some e
-      | `(shiefViewAttr| component = { $e:term }) => comp? := some e
-      | `(shiefViewAttr| machine = { $e:term }) => mach? := some e
-      | `(shiefViewAttr| state = { $e:term }) => state? := some (← liftWhole sc e)
-      | `(shiefViewAttr| props = { $e:term }) => state? := some (← liftNames sc e)
+      | `(shiefViewAttr| view = { $e:term }) =>
+        if target?.isSome then Macro.throwErrorAt e "html!: <Mount> takes only one of view={…}, component={…} or spec={…}"
+        target? := some (e, true)
+      | `(shiefViewAttr| component = { $e:term }) | `(shiefViewAttr| spec = { $e:term }) =>
+        if target?.isSome then Macro.throwErrorAt e "html!: <Mount> takes only one of view={…}, component={…} or spec={…}"
+        target? := some (e, false)
+      | `(shiefViewAttr| state = { $e:term }) | `(shiefViewAttr| props = { $e:term }) => state? := some (← liftWhole sc e)
       | `(shiefViewAttr| key = { $e:term }) => key? := some (← liftNames sc e)
       | `(shiefViewAttr| msg = { $e:term }) => msg? := some e
-      | _ => Macro.throwErrorAt a "html!: <Mount> takes view={…} with state={…}, or component={…}/machine={…} with props={…}; and key={…}, msg={…}"
-    let unkeyed (plainVar : Option Name) (w : Wrap) : MacroM (Term × Bool) := do
-      let isIdentityState := match plainVar, state? with
-        | some v, some e => e.raw.isIdent && e.raw.getId == v
+      | _ => Macro.throwErrorAt a "html!: <Mount> takes view={…}, component={…} or spec={…}; with state={…}/props={…}, key={…}, msg={…}"
+    let some (target, isView) := target?
+      | Macro.throwErrorAt stx "html!: <Mount> needs one of view={…}, component={…} or spec={…}"
+    let unkeyed (plainPat : Option Term) (w : Wrap) : MacroM (Term × Bool) := do
+      let isIdentityState := match plainPat, state? with
+        | some pat, some e => sameSyntax e.raw pat.raw
         | _, none => true
         | _, _ => false
       let f? ← state?.mapM w.fn
       let g := msg?.getD (← `(id))
-      let base ← match view?, comp?, mach? with
-        | some v, none, none => `(Shief.Tpl.lazy fun _ => $v)
-        | none, some c, none => `(Shief.Component.spec fun _ => $c)
-        | none, none, some m => `(Shief.Machine.spec fun _ => $m)
-        | _, _, _ => Macro.throwErrorAt stx "html!: <Mount> needs one of view={…}, component={…} or machine={…}"
-      let isPlain := view?.isSome && isIdentityState && msg?.isNone && key?.isNone
+      let base ← `(Shief.IntoSpec.toSpec fun _ => $target)
+      let isPlain := isView && isIdentityState && msg?.isNone && key?.isNone
       let spec ← if isIdentityState && msg?.isNone then pure base
         else `(Shief.mapped $(f?.getD (← `(id))) $g $base)
       return (spec, isPlain)
-    let rooted (plainVar : Option Name) (w : Wrap) : MacroM Term := do
+    let rooted (plainPat : Option Term) (w : Wrap) : MacroM Term := do
       match key? with
       | some k =>
-        let (sp, isPlain) ← unkeyed plainVar w
+        let (sp, isPlain) ← unkeyed plainPat w
         rowSwitch (← w.fn k) (← `(fun _ => 0)) #[(sp, isPlain)]
-      | none => pure (← unkeyed plainVar w).1
+      | none => pure (← unkeyed plainPat w).1
     let make (w : Wrap) : MacroM Term := do
       let (sp, _) ← unkeyed none w
       let sp ← match key? with

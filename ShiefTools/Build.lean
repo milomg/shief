@@ -118,7 +118,10 @@ private def cFlags (opts : Options) (tc : Toolchain) (rcHeader : System.FilePath
 
 private def ldFlags (opts : Options) (outWasm : System.FilePath) : Array String :=
   #[ "-flavor", "wasm", "-m", "wasm32", "--no-entry", "--gc-sections" ] ++
-  (if opts.names then #[] else #["--strip-all"]) ++ #[
+  (if opts.names then #[] else #["--strip-all"]) ++
+  (if opts.dev then #[] else
+    (if opts.names then #[] else #["--compress-relocations"]) ++
+    #["--mllvm=--enable-merge-functions", "--mllvm=--mergefunc-use-aliases"]) ++ #[
     "-z", "stack-size=65536", "--initial-memory=524288", "--max-memory=67108864",
     "--export-memory", "-o", outWasm.toString ]
 

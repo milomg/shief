@@ -50,7 +50,7 @@ variable {α : Type}
   let mut rows := rows
   if rows.foldl (· + ·.size) us.size > 8 * rows.size then
     us := if rows.isEmpty then us else rows.flatten ++ us
-    rows := Array.replicate (us.size / 4 + 1) (Array.emptyWithCapacity 8)
+    rows := Array.replicate (us.size / 4 + 1) #[]
   for r in us do
     let e ← r.get
     if e.live then rows := rows.modify (e.hash.toNat % rows.size) (·.push r)
@@ -124,11 +124,12 @@ def new (default : α) : BaseIO (Context α) := do
 @[nospecialize] def provide [Table α κ β] [Hashable κ] (k : Context α) (value : χ → α) : Wire χ ν :=
   .one fun _ _ (x, hs) => do
     let src : Source α ← IO.mkRef { value := value x }
-    ambient.modify (·.push (k.id, k.found.set (some src)))
+    ambient.modify (·.set k.id (k.found.set (some src)))
     let push x := do
       let v := value x
       modifyRef src fun st => do
         let { value := old, prev, fresh, rows } := st
+        if same old v then return { value := old, prev, fresh, rows }
         if fresh.isEmpty && rows.isEmpty then return { value := v, prev := none, fresh, rows }
         let rows ← if fresh.isEmpty then pure rows else Source.indexFresh fresh rows
         let prev := match prev with | some p => some p | none => some old

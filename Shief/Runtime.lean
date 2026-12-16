@@ -17,6 +17,9 @@ instance : Inhabited UInt32Array := ⟨UInt32Array.mkEmpty 0⟩
 @[extern "shief_u32arr_uget"] opaque UInt32Array.uget (a : @& UInt32Array) (i : UInt32) : UInt32
 @[extern "shief_u32arr_uset"] opaque UInt32Array.uset (a : UInt32Array) (i : UInt32) (v : UInt32) : UInt32Array
 @[extern "shief_u32arr_push"] opaque UInt32Array.push (a : UInt32Array) (v : UInt32) : UInt32Array
+@[extern "shief_u32arr_index"] opaque UInt32Array.index (old : @& UInt32Array) : UInt32Array
+@[extern "shief_u32arr_taken"] opaque UInt32Array.taken (src : @& UInt32Array) (ol : UInt32) : UInt32Array
+@[extern "shief_u32arr_lis"] opaque UInt32Array.lis (src : @& UInt32Array) : UInt32Array
 
 namespace OpBuf
 @[extern "shief_wire_flush"] opaque flush : BaseIO Unit
@@ -26,9 +29,12 @@ namespace OpBuf
 @[extern "shief_wire_str_tagged"] opaque wireStrTagged (s : @& String) : BaseIO Unit
 
 @[extern "shief_wire_mount"] opaque wireMount (tid base place slot tag : UInt32) : BaseIO Unit
-@[extern "shief_wire_set"] opaque wireSet (tid base bind : UInt32) : BaseIO Unit
+@[extern "shief_patch_target"] opaque patchTarget (tid base : UInt32) : BaseIO Unit
+@[extern "shief_wire_set"] opaque wireSet (bind : UInt32) : BaseIO Unit
 @[extern "shief_wire_move"] opaque wireMove (node before : UInt32) : BaseIO Unit
 @[extern "shief_wire_detach"] opaque wireDetach (base : UInt32) : BaseIO Unit
+@[extern "shief_wire_call"] opaque wireCall (base flags : UInt32) (fn : @& String) (argc : UInt32) : BaseIO UInt32
+@[extern "shief_wire_cancel"] opaque wireCancel (id : UInt32) : BaseIO Unit
 @[extern "shief_wire_val_str"] opaque wireValStr (s : @& String) : BaseIO Unit
 @[extern "shief_wire_val_u32"] opaque wireValU32 (v : UInt32) : BaseIO Unit
 @[extern "shief_wire_val_f64"] opaque wireValF64 (v : Float) : BaseIO Unit
