@@ -1,12 +1,13 @@
 import * as React from "react";
 import { useRpcSession } from "@leanprover/infoview";
 
-const ROUTE_AT = 0, NAME_AT = 2048, INGRESS_AT = 4096, INGRESS_CAP = 1 << 20, FLUSH_AT = INGRESS_AT + INGRESS_CAP;
+const NAME_AT = 2048, INGRESS_AT = 4096, INGRESS_CAP = 1 << 20, FLUSH_AT = INGRESS_AT + INGRESS_CAP;
 
 const studioBackend = (call, id, readNames, onError) => async (imports) => {
   const env = imports.env, enc = new TextEncoder();
   const { run, ops } = await call("Shief.Studio.openPreview", { id });
   const memory = { buffer: new ArrayBuffer(FLUSH_AT + (1 << 20)) };
+  let flushEnd = FLUSH_AT, routeAt = FLUSH_AT;
   const grow = (need) => {
     let size = memory.buffer.byteLength;
     if (need <= size) return;
@@ -28,7 +29,8 @@ const studioBackend = (call, id, readNames, onError) => async (imports) => {
         p += n;
       }
       p += -strLen & 7;
-      env.shief_flush(opPtr, opWords, u32Ptr, u32Len, f64Ptr, strPtr);
+      flushEnd = strPtr + strLen;
+      try { env.shief_flush(opPtr, opWords, u32Ptr, u32Len, f64Ptr, strPtr); } finally { flushEnd = FLUSH_AT; }
     }
   };
   const readAll = () => {
@@ -52,7 +54,7 @@ const studioBackend = (call, id, readNames, onError) => async (imports) => {
   let chain = Promise.resolve();
   return {
     memory,
-    shief_route_ptr: () => ROUTE_AT,
+    shief_route_ptr: (words) => { routeAt = (flushEnd + 3) & ~3; grow(routeAt + 4 * words); return routeAt; },
     shief_ingress_ptr: () => INGRESS_AT,
     shief_ingress_cap: () => INGRESS_CAP,
     shief_ingress_ensure: (n) => {
@@ -61,8 +63,8 @@ const studioBackend = (call, id, readNames, onError) => async (imports) => {
     },
     shief_init: () => apply(ops),
     shief_dispatch_event: (tag) => {
-      const n = new Uint32Array(memory.buffer)[ROUTE_AT >> 2];
-      const route = Array.from(new Uint8Array(memory.buffer, ROUTE_AT + 4, 8 * n)), reads = readAll();
+      const n = new Uint32Array(memory.buffer)[routeAt >> 2];
+      const route = Array.from(new Uint8Array(memory.buffer, routeAt + 4, 8 * n)), reads = readAll();
       chain = chain
         .then(() => call("Shief.Studio.dispatchPreview", { run, route, tag: tag >>> 0, reads }))
         .then(apply)

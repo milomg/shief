@@ -89,6 +89,7 @@ private structure VTable (σ μ : Type) where
   update   : NonScalar → NonScalar → σ → BaseIO NonScalar
   dispatch : NonScalar → NonScalar → Nat → Ev → BaseIO (Option μ)
   dispose  : NonScalar → NonScalar → Bool → BaseIO Unit
+  first    : NonScalar → NodeId
 
 private structure LiveImpl (σ μ : Type) where
   vt : VTable σ μ
@@ -107,6 +108,10 @@ private unsafe def Live.disposeImpl {σ μ : Type} (l : @& Live σ μ) (detach :
   let l : LiveImpl σ μ := unsafeCast l
   l.vt.dispose l.vt.tpl l.st detach
 
+private unsafe def Live.firstImpl {σ μ : Type} (l : @& Live σ μ) : NodeId :=
+  let l : LiveImpl σ μ := unsafeCast l
+  l.vt.first l.st
+
 @[implemented_by Live.updateImpl, inline]
 opaque Live.update {σ μ : Type} (l : Live σ μ) (s : σ) : BaseIO (Live σ μ)
 
@@ -115,6 +120,9 @@ opaque Live.dispatch {σ μ : Type} (l : @& Live σ μ) (slot : Nat) (ev : Ev) :
 
 @[implemented_by Live.disposeImpl, inline]
 opaque Live.dispose {σ μ : Type} (l : @& Live σ μ) (detach : Bool) : BaseIO Unit
+
+@[implemented_by Live.firstImpl, inline]
+private opaque Live.first {σ μ : Type} (l : @& Live σ μ) : NodeId
 
 def Erased (σ μ : Type) := NodeId → Nat → σ → BaseIO (Live σ μ)
 
@@ -289,19 +297,21 @@ instance {σ μ : Type} : Rooted (Inst σ μ) := ⟨Inst.base, Inst.slot⟩
 @[implemented_by modifyRefImpl, inline] def modifyRef {α : Type} (r : IO.Ref α) (f : α → BaseIO α) : BaseIO Unit := do
   r.set (← f (← r.get))
 
-private unsafe def Live.mkTableImpl {τ ρ σ μ : Type} [m : Mount τ ρ σ μ] (t : τ) : BaseIO (Live.Table ρ σ μ) :=
+private unsafe def Live.mkTableImpl {τ ρ σ μ : Type} [m : Mount τ ρ σ μ] (t : τ) (first : ρ → NodeId) :
+    BaseIO (Live.Table ρ σ μ) :=
   pure <| unsafeCast ({
     tpl      := unsafeCast t
     update   := unsafeCast m.update
     dispatch := unsafeCast m.dispatch
     dispose  := unsafeCast m.dispose
+    first    := unsafeCast first
   } : VTable σ μ)
 
 private unsafe def Live.packImpl {ρ σ μ : Type} (vt : Live.Table ρ σ μ) (r : ρ) : Live σ μ :=
   unsafeCast (LiveImpl.mk (σ := σ) (μ := μ) (unsafeCast vt) (unsafeCast r))
 
 @[implemented_by Live.mkTableImpl, nospecialize]
-private opaque Live.mkTable {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) : BaseIO (Live.Table ρ σ μ)
+private opaque Live.mkTable {τ ρ σ μ : Type} [Mount τ ρ σ μ] (t : τ) (first : ρ → NodeId) : BaseIO (Live.Table ρ σ μ)
 
 @[implemented_by Live.packImpl, inline]
 private opaque Live.pack {ρ σ μ : Type} (vt : Live.Table ρ σ μ) (r : ρ) : Live σ μ
@@ -313,12 +323,12 @@ private opaque Live.pack {ρ σ μ : Type} (vt : Live.Table ρ σ μ) (r : ρ) :
     | some a => pure a
     | none => do let a ← make; made.set (some a); pure a
 
-@[nospecialize] private def eraseTable {σ μ τ ρ : Type} [Mount τ ρ σ μ] (d : Spec σ μ τ) :
+@[nospecialize] private def eraseTable {σ μ τ ρ : Type} [Mount τ ρ σ μ] (d : Spec σ μ τ) (first : ρ → NodeId) :
     BaseIO (BaseIO (τ × Live.Table ρ σ μ)) :=
-  once (do let t ← show BaseIO τ from d; return (t, ← Live.mkTable (ρ := ρ) (σ := σ) (μ := μ) t))
+  once (do let t ← show BaseIO τ from d; return (t, ← Live.mkTable (ρ := ρ) (σ := σ) (μ := μ) t first))
 
 @[nospecialize] def hole {σ μ τ ρ : Type} [Mount τ ρ σ μ] (d : Spec σ μ τ) : Spec σ μ (Erased σ μ) := show BaseIO _ from do
-  let get ← eraseTable d
+  let get ← eraseTable d fun _ => NodeId.none
   return fun place tag s => do
     let (t, vt) ← get
     return Live.pack vt (← Mount.mount t s place 0 tag)
@@ -335,29 +345,27 @@ instance {σ μ : Type} : Mount (Erased σ μ) (Live σ μ) σ μ where
 @[nospecialize] def Tpl.blank {σ μ : Type} : Spec σ μ (Tpl σ μ) := compile default
 
 structure LiveRow (σ μ : Type) where
-  live  : Live σ μ
-  first : NodeId
-  slot  : Nat
+  live : Live σ μ
+  slot : Nat
 
 def RErased (σ μ : Type) := NodeId → Nat → Nat → σ → BaseIO (LiveRow σ μ)
 
 @[nospecialize] def rootedHole {σ μ τ ρ : Type} [Mount τ ρ σ μ] [Rooted ρ] (d : Spec σ μ τ) :
     Spec σ μ (RErased σ μ) := show BaseIO _ from do
-  let get ← eraseTable d
+  let get ← eraseTable d Rooted.first
   return fun place slot tag s => do
     let (t, vt) ← get
-    let r ← Mount.mount t s place slot tag
-    return { live := Live.pack vt r, first := Rooted.first r, slot }
+    return { live := Live.pack vt (← Mount.mount t s place slot tag), slot }
 
 instance {σ μ : Type} : Mount (RErased σ μ) (LiveRow σ μ) σ μ where
   mount e s place slot tag := e place slot tag s
   update _ l s := do
-    let { live, first, slot } := l
-    return { live := ← live.update s, first, slot }
+    let { live, slot } := l
+    return { live := ← live.update s, slot }
   dispatch _ l := l.live.dispatch
   dispose _ l := l.live.dispose
 
-instance {σ μ : Type} : Rooted (LiveRow σ μ) := ⟨LiveRow.first, LiveRow.slot⟩
+instance {σ μ : Type} : Rooted (LiveRow σ μ) := ⟨fun r => r.live.first, LiveRow.slot⟩
 
 structure Mapped (τ ρ σ' μ' σ μ : Type) where
   inner : τ
@@ -441,17 +449,12 @@ variable {σ μ κ τ ρ : Type}
   let key := w.key s
   return { key, cur := ← w.mountAt key s place slot tag, place, slot, tag }
 
-@[nospecialize] private def updateSame (w : @& Switch σ μ κ τ ρ) (sh : Shown κ τ ρ) (s : σ) : BaseIO (Shown κ τ ρ) := do
-  let { key, cur, place, slot, tag } := sh
-  let cur ← match cur with
-    | .mounted t i => pure (.mounted t (← w.m.update t i s))
-    | .empty => pure .empty
-  return { key, cur, place, slot, tag }
-
 @[nospecialize] private def update (w : @& Switch σ μ κ τ ρ) (sh : Shown κ τ ρ) (s : σ) : BaseIO (Shown κ τ ρ) := do
   let key := w.key s
   if w.eq key sh.key then
-    return ← match sh.cur with | .mounted .. => updateSame w sh s | .empty => pure sh
+    match sh.cur with
+    | .mounted t i => return { sh with cur := .mounted t (← w.m.update t i s) }
+    | .empty => return sh
   let { cur, place, slot, tag, .. } := sh
   match w.blank, cur with
   | some (firstOf, _), .mounted t0 i0 =>
@@ -575,17 +578,13 @@ variable {σ ω α β μ τ ρ : Type}
   if h : acc < n ∧ o < oldItems.size ∧ i < items.size ∧ o < rows.size then
     let ox := oldItems[o]
     let nx := items[i]
-    let rows ←
-      if same ox nx then
-        if still || l.samePart ov v ox nx then pure rows
-        else rows.modifyM o (l.m.update t · (l.make v nx))
-      else
-        if let some eq := eqKey then
-          if !eq ox nx then return (rows, acc)
-        if l.eqItem.eq ox nx && (still || l.samePart ov v ox nx) then pure rows
-        else rows.modifyM o (l.m.update t · (l.make v nx))
-    if back then showWhile l t eqKey ov v still oldItems items rows (o - 1) (i - 1) back n (acc + 1)
-    else showWhile l t eqKey ov v still oldItems items rows (o + 1) (i + 1) back n (acc + 1)
+    let sameObj := same ox nx
+    if !sameObj then
+      if let some eq := eqKey then
+        if !eq ox nx then return (rows, acc)
+    let skip := (sameObj || l.eqItem.eq ox nx) && (still || l.samePart ov v ox nx)
+    let rows ← if skip then pure rows else rows.modifyM o (l.m.update t · (l.make v nx))
+    showWhile l t eqKey ov v still oldItems items rows (if back then o - 1 else o + 1) (if back then i - 1 else i + 1) back n (acc + 1)
   else return (rows, acc)
 
 @[nospecialize] private partial def mountRun (l : @& Each σ μ ω α β τ ρ) (t : @& τ) (v : @& ω) (items : @& Array α)
@@ -679,7 +678,7 @@ private def takeAt {α : Type} (xs : Array α) (i : Nat) (h : i < xs.size) : α 
         let (rs, _) ← if ol > 2 then showWhile l t none ov v still oldItems items rs (a + 1) (a + 1) false (ol - 2) else pure (rs, 0)
         if let (some ra, some rz) := (rs[a]?, rs[z]?) then
           move (l.r.first ra) (l.r.first rz)
-          move (l.r.first rz) before
+          if ol > 2 then move (l.r.first rz) before
         return (rs, next)
     | _, _, _, _ => pure ()
   let src := pairKeys eqKey hashKey oldItems items a ol nl
@@ -687,7 +686,7 @@ private def takeAt {α : Type} (xs : Array α) (i : Nat) (h : i < xs.size) : α 
   if taken.size == 0 then
     if ol == rows.size then
       clearRun l t rows before
-      return (← mountRun l t v items 0 nl before next tag (.mkEmpty nl), next + nl)
+      return (← mountRun l t v items 0 nl before 0 tag (.mkEmpty nl), nl)
     disposeRun l t rows a (a + ol) true
   else
     dropRest l t rows a taken 0
@@ -820,14 +819,40 @@ instance {σ ω α β τ ρ μ : Type} :
 
 initialize nextCall : IO.Ref Nat ← IO.mkRef 1
 
-abbrev Env := Array (Nat × BaseIO Unit)
+structure Env where
+  depth : Nat := 0
+  vars  : Array (Nat × BaseIO Unit) := #[]
+  deriving Inhabited
 
 def Env.set (env : Env) (id : Nat) (put : BaseIO Unit) : Env :=
-  match env.findIdx? (·.1 == id) with
-  | some i => env.set! i (id, put)
-  | none => env.push (id, put)
+  { env with vars := match env.vars.findIdx? (·.1 == id) with
+    | some i => env.vars.set! i (id, put)
+    | none => env.vars.push (id, put) }
 
-initialize ambient : IO.Ref Env ← IO.mkRef #[]
+initialize ambient : IO.Ref Env ← IO.mkRef {}
+
+-- Pending context refreshes bucketed by component depth, drained outermost-first so each sees settled ancestors.
+initialize pending : IO.Ref (Array (Array (BaseIO Unit))) ← IO.mkRef #[]
+
+@[noinline] private def later (depth : Nat) (run : BaseIO Unit) : BaseIO Unit :=
+  pending.modify fun q =>
+    let q := if depth < q.size then q else q ++ Array.replicate (depth + 1 - q.size) #[]
+    q.modify depth (·.push run)
+
+private partial def settle (depth : Nat) : BaseIO Unit := do
+  let q ← pending.get
+  if h : depth < q.size then
+    let runs := q[depth]
+    unless runs.isEmpty do
+      modifyRef pending fun q => pure (q.setIfInBounds depth #[])
+      for run in runs do run
+    settle (depth + 1)
+  else if depth > 0 then
+    pending.set #[]
+
+@[noinline] private def finish (more : Bool) : BaseIO Unit := do
+  settle 0
+  unless more do OpBuf.flush
 
 abbrev REPLY : UInt32 := 0x8000_0000
 
@@ -925,7 +950,7 @@ structure Comp (π χ ν μ : Type) where
 structure Cell (χ ν : Type) where
   inst  : Inst χ ν
   hooks : Option (Hooks χ ν) := none
-  env   : Env := #[]
+  env   : Env := {}
 
 structure Running (π χ ν : Type) where
   base : NodeId
@@ -943,14 +968,11 @@ variable {π χ ν μ : Type} (cell : @& IO.Ref (Cell χ ν))
   let outer ← ambient.get
   let swapEnv := !same outer st.env
   if swapEnv then ambient.set st.env
-  let new ← match hooks with
-    | some h => match h.before with | some f => f m old new | none => pure new
-    | none => pure new
+  let new ← match hooks.bind (·.before) with | some f => f m old new | none => pure new
   modifyRef cell fun st => do
     let { inst, hooks, env } := st
     return { inst := ← inst.update t new, hooks, env }
-  if let some h := hooks then
-    if let some f := h.after then f base m old new
+  if let some f := hooks.bind (·.after) then f base m old new
   if swapEnv then ambient.set outer
 
 @[noinline] private def refresh (k : @& Machine π χ ν μ) (t : @& Tpl χ ν) (p : Option π) : BaseIO Unit := do
@@ -962,8 +984,7 @@ variable {π χ ν μ : Type} (cell : @& IO.Ref (Cell χ ν))
       if same x old then return
       pure x
     | none => pure old
-  if let some h := st.hooks then
-    if let some f := h.pull then x ← f x
+  if let some f := st.hooks.bind (·.pull) then x ← f x
   if same x old then return
   step cell t none old x
 
@@ -971,9 +992,7 @@ variable {π χ ν μ : Type} (cell : @& IO.Ref (Cell χ ν))
   let st ← cell.get
   let tag ← In.levelTag
   let m ← if tag &&& REPLY == 0 then st.inst.dispatch t ev
-    else match st.hooks with
-      | some h => match h.reply with | some r => r (tag ^^^ REPLY) ev | none => pure none
-      | none => pure none
+    else match st.hooks.bind (·.reply) with | some r => r (tag ^^^ REPLY) ev | none => pure none
   let some msg := m | return none
   let old := st.inst.last
   step cell t m old (k.update msg old)
@@ -982,6 +1001,8 @@ variable {π χ ν μ : Type} (cell : @& IO.Ref (Cell χ ν))
 @[noinline] private def dispose (t : @& Tpl χ ν) (detach : Bool) : BaseIO Unit := do
   let st ← cell.get
   if let some h := st.hooks then
+    -- Drop hooks before stopping so any refresh already queued in `pending` becomes a no-op.
+    cell.set { inst := st.inst }
     if let some f := h.stop then f st.inst.base.raw st.inst.last
   st.inst.dispose t detach
 
@@ -992,13 +1013,15 @@ variable {π χ ν μ : Type} (cell : @& IO.Ref (Cell χ ν))
   let outer ← ambient.get
   let (x, hooks) ← match k.on with
     | .empty => pure (x, none)
-    | w => do let (x, h) ← w.start outer (refresh cell k t none) (x, {}); pure (x, some h)
+    | w => do
+      ambient.set { outer with depth := outer.depth + 1 }
+      let (x, h) ← w.start outer (later outer.depth (refresh cell k t none)) (x, {})
+      pure (x, some h)
   let env ← ambient.get
   let inst ← Inst.mount t x place slot tag
   cell.set { inst, hooks, env }
   ambient.set outer
-  if let some h := hooks then
-    if let some f := h.mounted then f inst.base.raw x
+  if let some f := hooks.bind (·.mounted) then f inst.base.raw x
   return { base := inst.base, slot, last := p, cell }
 
 end Cell
@@ -1026,83 +1049,6 @@ instance {π σ ν μ : Type} [PropsEq π] : IntoSpec (Component π σ ν μ) π
 instance {π χ ν μ : Type} : IntoSpec (Machine π χ ν μ) π μ (Comp π χ ν μ) := ⟨Machine.spec⟩
 instance {σ μ τ : Type} : IntoSpec (Spec σ μ τ) σ μ τ := ⟨fun f => show BaseIO _ from f ()⟩
 
-@[nospecialize, noinline] def mountMapped {σ μ σ' μ' α τ ρ : Type} [PropsEq σ'] [IntoSpec α σ' μ' τ] [Mount τ ρ σ' μ']
-    (state : σ → σ') (msg : μ' → μ) (target : Unit → α) : Spec σ μ (Mapped τ ρ σ' μ' σ μ) :=
-  mapped state msg (IntoSpec.toSpec target)
-
-@[nospecialize, noinline] def mountUnitSpec {σ μ α τ ρ : Type} [IntoSpec α Unit μ τ] [Mount τ ρ Unit μ]
-    (target : Unit → α) : Spec σ μ (Mapped τ ρ Unit μ σ μ) :=
-  mapped (fun _ => ()) id (IntoSpec.toSpec target)
-
-@[nospecialize, noinline] def mountHole {σ μ σ' μ' α τ ρ : Type} [PropsEq σ'] [IntoSpec α σ' μ' τ] [Mount τ ρ σ' μ']
-    (state : σ → σ') (msg : μ' → μ) (target : Unit → α) : Spec σ μ (Erased σ μ) :=
-  hole (mapped state msg (IntoSpec.toSpec target))
-
-@[nospecialize, noinline] def mountDirect {σ μ α τ ρ : Type} [IntoSpec α σ μ τ] [Mount τ ρ σ μ]
-    (target : Unit → α) : Spec σ μ (Erased σ μ) :=
-  hole (IntoSpec.toSpec target)
-
-@[nospecialize, noinline] def mountUnit {σ μ α τ ρ : Type} [IntoSpec α Unit μ τ] [Mount τ ρ Unit μ]
-    (target : Unit → α) : Spec σ μ (Erased σ μ) :=
-  hole (mapped (fun _ => ()) id (IntoSpec.toSpec target))
-
-@[nospecialize, noinline] def viewUnit {σ μ : Type} (v : Unit → View Unit μ) : Spec σ μ (Erased σ μ) :=
-  hole (mapped (fun _ => ()) id (Tpl.lazy v))
-
-@[nospecialize, noinline] def viewDirect {σ μ : Type} (v : Unit → View σ μ) : Spec σ μ (Erased σ μ) :=
-  hole (Tpl.lazy v)
-
-@[nospecialize, noinline] def viewHole {σ μ σ' μ' : Type} [PropsEq σ']
-    (state : σ → σ') (msg : μ' → μ) (v : Unit → View σ' μ') : Spec σ μ (Erased σ μ) :=
-  hole (mapped state msg (Tpl.lazy v))
-
-@[nospecialize, noinline] def viewHoleId {σ μ σ' : Type} [PropsEq σ']
-    (state : σ → σ') (v : Unit → View σ' μ) : Spec σ μ (Erased σ μ) :=
-  hole (mapped state id (Tpl.lazy v))
-
-@[nospecialize, noinline] def viewUnitSpec {σ μ : Type} (v : Unit → View Unit μ) :
-    Spec σ μ (Mapped (Tpl Unit μ) (Inst Unit μ) Unit μ σ μ) :=
-  mapped (fun _ => ()) id (Tpl.lazy v)
-
-@[nospecialize, noinline] def viewMapped {σ μ σ' μ' : Type} [PropsEq σ']
-    (state : σ → σ') (msg : μ' → μ) (v : Unit → View σ' μ') :
-    Spec σ μ (Mapped (Tpl σ' μ') (Inst σ' μ') σ' μ' σ μ) :=
-  mapped state msg (Tpl.lazy v)
-
-@[nospecialize, noinline] def viewMappedId {σ μ σ' : Type} [PropsEq σ']
-    (state : σ → σ') (v : Unit → View σ' μ) :
-    Spec σ μ (Mapped (Tpl σ' μ) (Inst σ' μ) σ' μ σ μ) :=
-  mapped state id (Tpl.lazy v)
-
-@[nospecialize, noinline] def compUnit {σ μ σc ν : Type} (c : Unit → Component Unit σc ν μ) : Spec σ μ (Erased σ μ) :=
-  hole (mapped (fun _ => ()) id (Component.spec c))
-
-@[nospecialize, noinline] def compDirect {σ μ σc ν : Type} [PropsEq σ]
-    (c : Unit → Component σ σc ν μ) : Spec σ μ (Erased σ μ) :=
-  hole (Component.spec c)
-
-@[nospecialize, noinline] def compHole {σ μ π σc ν μ' : Type} [PropsEq π]
-    (props : σ → π) (msg : μ' → μ) (c : Unit → Component π σc ν μ') : Spec σ μ (Erased σ μ) :=
-  hole (mapped props msg (Component.spec c))
-
-@[nospecialize, noinline] def compHoleId {σ μ π σc ν : Type} [PropsEq π]
-    (props : σ → π) (c : Unit → Component π σc ν μ) : Spec σ μ (Erased σ μ) :=
-  hole (mapped props id (Component.spec c))
-
-@[nospecialize, noinline] def compUnitSpec {σ μ σc ν : Type} (c : Unit → Component Unit σc ν μ) :
-    Spec σ μ (Mapped (Comp Unit (Unit × σc) ν μ) (Running Unit (Unit × σc) ν) Unit μ σ μ) :=
-  mapped (fun _ => ()) id (Component.spec c)
-
-@[nospecialize, noinline] def compMapped {σ μ π σc ν μ' : Type} [PropsEq π]
-    (props : σ → π) (msg : μ' → μ) (c : Unit → Component π σc ν μ') :
-    Spec σ μ (Mapped (Comp π (π × σc) ν μ') (Running π (π × σc) ν) π μ' σ μ) :=
-  mapped props msg (Component.spec c)
-
-@[nospecialize, noinline] def compMappedId {σ μ π σc ν : Type} [PropsEq π]
-    (props : σ → π) (c : Unit → Component π σc ν μ) :
-    Spec σ μ (Mapped (Comp π (π × σc) ν μ) (Running π (π × σc) ν) π μ σ μ) :=
-  mapped props id (Component.spec c)
-
 initialize onInit : IO.Ref (NodeId → BaseIO Unit) ← IO.mkRef fun _ => pure ()
 initialize onEvent : IO.Ref (Ev → Bool → BaseIO Unit) ← IO.mkRef fun _ _ => pure ()
 
@@ -1112,13 +1058,13 @@ initialize onEvent : IO.Ref (Ev → Bool → BaseIO Unit) ← IO.mkRef fun _ _ =
     unless css.isEmpty do op 12; str css
     let t ← compile view
     let r ← IO.mkRef (← Inst.mount t init ⟨root.raw ||| PARENT⟩ 0 0)
-    OpBuf.flush
+    finish false
     onEvent.set fun ev more => do
       discard In.routeNext
       let m ← Inst.dispatch t (← r.get) ev
       if let some m := m then
         modifyRef r fun i => Inst.update t i (update m i.last)
-      unless more do OpBuf.flush
+      finish more
 
 @[noinline] private def App.runWired {σ μ : Type} (app : App σ μ) (css : String) : BaseIO Unit :=
   onInit.set fun root => do
@@ -1126,11 +1072,11 @@ initialize onEvent : IO.Ref (Ev → Bool → BaseIO Unit) ← IO.mkRef fun _ _ =
     let k : Machine Unit σ μ Empty := { init := fun _ => app.init, update := app.update, view := app.view, on := app.on }
     let c : Comp Unit σ μ Empty := { k, t := ← compile app.view }
     let r ← Mount.mount c () ⟨root.raw ||| PARENT⟩ 0 0
-    OpBuf.flush
+    finish false
     onEvent.set fun ev more => do
       discard In.routeNext
       discard <| Mount.dispatch c r 0 ev
-      unless more do OpBuf.flush
+      finish more
 
 @[inline] def App.run {σ μ : Type} (app : App σ μ) (css : String := "") : BaseIO Unit :=
   match app.on with

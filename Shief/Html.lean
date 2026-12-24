@@ -1,5 +1,5 @@
 import Shief.Syntax
-import Shief.Template
+import Shief.Nesting
 import Shief.App
 import Shief.Effect
 import Shief.Context
@@ -21,6 +21,7 @@ structure H where
   sinkKind : Nat := 0
   sinkName : String := ""
   body : Term := ⟨.missing⟩
+  over : Option Term := none
   row   : Option (Option Term → Wrap → MacroM (Term × Bool)) := none
   rooted : Option (Option Term → Wrap → MacroM Term) := none
 
@@ -29,6 +30,7 @@ instance : Inhabited H := ⟨{ kind := .bind }⟩
 structure Scope where
   vars  : Array Name
   outer : Array Name := #[]
+  inner : Array Name := #[]
   inSvg : Bool := false
 
 structure Lifts where
@@ -64,17 +66,24 @@ private partial def sameSyntax (a b : Syntax) : Bool :=
   | _, _ => false
 
 def partName (k : Nat) : Ident := mkIdent (Name.mkSimple s!"part✝{k}")
-def outName (k : Nat) : Ident := mkIdent (Name.mkSimple s!"out✝{k}")
+def outName (outs : Array Term) (k : Nat) : Ident :=
+  let id := outs[k]!.raw.getId
+  mkIdent (if isAtomicIdent id then id else Name.mkSimple s!"out✝{k}")
 
+-- A name that occurs whole may also be bound in e (fun s => s.x), so then it keeps its name.
 def replaceOuts (sc : Scope) (e : Term) (f : Nat → M Ident) : M Term := do
-  let e' ← replaceSyntaxM (fun s => do
-    unless s.isIdent && sc.outer.contains s.getId.getRoot do return none
+  let out (s : Syntax) : M Ident := do
     let lf ← get
-    let j ← match lf.outs.findIdx? (·.raw.getId == s.getId) with
+    f (← match lf.outs.findIdx? (·.raw.getId == s.getId) with
       | some j => pure j
-      | none => do set { lf with outs := lf.outs.push ⟨s⟩ }; pure lf.outs.size
-    return some (← f j).raw) e.raw
-  return ⟨e'⟩
+      | none => do set { lf with outs := lf.outs.push ⟨s⟩ }; pure lf.outs.size)
+  let whole := sc.outer.filter fun n => (e.raw.find? fun s => s.isIdent && s.getId == n).isSome
+  let e' ← replaceSyntaxM (fun s => do
+    unless s.isIdent && sc.outer.contains s.getId.getRoot && !whole.contains s.getId.getRoot do return none
+    return some (← out s).raw) e.raw
+  whole.foldlM (init := ⟨e'⟩) fun e n => do
+    let x ← out (mkIdent n)
+    if x.getId == n then pure e else `(let $(mkIdent n) := $x; $e)
 
 def addPart (e : Term) : M Ident := do
   let lf ← get
@@ -82,33 +91,28 @@ def addPart (e : Term) : M Ident := do
   | some k => return partName k
   | none => set { lf with parts := lf.parts.push e }; return partName lf.parts.size
 
+def liftNames (sc : Scope) (e : Term) : M Term := do
+  if !mentions sc.outer e then return e
+  replaceOuts sc e fun j => do addPart (outName (← get).outs j)
+
 partial def liftWhole (sc : Scope) (e : Term) : M Term := do
   if !mentions sc.outer e then return e
   match e with
   | `(($a, $b)) => `(($(← liftWhole sc a), $(← liftWhole sc b)))
-  | _ => addPart (← replaceOuts sc e fun j => pure (outName j))
-
-def liftNames (sc : Scope) (e : Term) : M Term := do
-  if !mentions sc.outer e then return e
-  replaceOuts sc e fun j => addPart (outName j)
+  | _ => if mentions sc.inner e then liftNames sc e else addPart (← replaceOuts sc e fun j => return outName (← get).outs j)
 
 private def atomVal? : Syntax → Option String
   | .atom _ v => some v
   | _ => none
 
-def tagName : TSyntax `shiefTagName → MacroM String
-  | `(shiefTagName| $a:ident) => return a.getId.toString
-  | stx => do
-    if stx.raw.getNumArgs == 1 then
-      if let some v := atomVal? stx.raw[0] then return v
-    Macro.throwErrorAt stx "html!: unsupported tag"
+private def identOrAtom (stx : Syntax) (err : String) : MacroM String := do
+  if stx.getNumArgs == 1 then
+    if stx[0].isIdent then return stx[0].getId.toString
+    if let some v := atomVal? stx[0] then return v
+  Macro.throwErrorAt stx err
 
-def segName : TSyntax `shiefAttrSeg → MacroM String
-  | `(shiefAttrSeg| $a:ident) => return a.getId.toString
-  | stx => do
-    if stx.raw.getNumArgs == 1 then
-      if let some v := atomVal? stx.raw[0] then return v
-    Macro.throwErrorAt stx "html!: unsupported attribute name"
+def tagName (stx : TSyntax `shiefTagName) : MacroM String := identOrAtom stx.raw "html!: unsupported tag"
+def segName (stx : TSyntax `shiefAttrSeg) : MacroM String := identOrAtom stx.raw "html!: unsupported attribute name"
 
 def attrName : TSyntax `shiefAttrName → MacroM String
   | `(shiefAttrName| $segs:shiefAttrSeg-*) => return "-".intercalate (← segs.getElems.toList.mapM segName)
@@ -161,7 +165,7 @@ def keyed (e : Term) : MacroM (Term × Option Term) := do
   return (e, none)
 
 def lone (kids : Array (Node H)) : Option H :=
-  match kids.filter (fun | .str s => !s.isEmpty | _ => true) with
+  match kids.filter (!·.isEmpty) with
   | #[.hole h@{ kind := .list, .. }] => some h
   | _ => none
 
@@ -202,11 +206,11 @@ private def specTokens : Array (String × Char) := #[
 ]
 
 private def encodeSpec (s : String) : String :=
-  if s.any (fun (c : Char) => let n := c.toNat; (n >= 1 && n <= 8) || n == 11 || n == 12 || (n >= 14 && n <= 29)) then s
-  else specTokens.foldl (fun acc (tok, ch) => acc.replace tok (String.singleton ch)) s
+  specTokens.foldl (fun acc (tok, ch) => acc.replace tok (String.singleton ch)) s
 
 def emit (kids : Array (Node H)) (wrap : Wrap) (inSvg : Bool := false) : MacroM Term := do
   let sh := Node.shape H.kind kids inSvg
+  Node.check H.kind (← getRef) sh.svg kids
   let mut binds : Array String := #[]
   let mut plans : Array BindPlan := #[]
   let mut handlers : Array Term := #[]
@@ -218,8 +222,11 @@ def emit (kids : Array (Node H)) (wrap : Wrap) (inSvg : Bool := false) : MacroM 
       if h.sinkKind == 5 then hasUses := true
       let bi := Syntax.mkNumLit (toString binds.size)
       binds := binds.push s!"{kNat},{h.sinkKind},{h.sinkName}"
-      let dynamic := mentions wrap.vars h.body
-      let (key, render) ← if dynamic then keyed h.body else pure (h.body, none)
+      let over : Option Term := h.over.filter fun o => mentions wrap.vars o.raw
+      let dynamic := mentions wrap.vars h.body || over.isSome
+      let (key, render) ← match over with
+        | some o => pure (← `(($o, $(h.body))), some (← `(fun x => x.2)))
+        | none => if dynamic then keyed h.body else pure (h.body, none)
       let cached := dynamic && render.isNone && !isCheap key
       plans := plans.push { idx := bi, key, render, dynamic, cached }
     | .on _ => handlers := handlers.push h.body
@@ -333,10 +340,10 @@ def rowSwitch (key pick : Term) (arms : Array (Term × Bool)) : MacroM Term := d
 private inductive MountKind where
   | view | comp | spec
 
-def element (tag : String) (statics : Array (String × String)) (holes : Array H) (kids : Array (Node H)) : Node H :=
-  match kids with
-  | #[.hole x@{ kind := .bind, .. }] => .el tag statics (holes.push { x with sinkKind := 6, sinkName := "" }) #[]
-  | _ => .el tag statics holes kids
+def element (ref : Syntax) (tag : String) (statics : Array (String × String)) (holes : Array H) (kids : Array (Node H)) : Node H :=
+  match kids.filter (!·.isEmpty) with
+  | #[.hole x@{ kind := .bind, .. }] => .el ref tag statics (holes.push { x with sinkKind := 6, sinkName := "" }) #[]
+  | _ => .el ref tag statics holes kids
 
 mutual
 
@@ -360,60 +367,48 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
     return .hole { kind := .list, rooted := some rooted, make }
   | `(shiefViewNode| < For each = { $xs:term } $[key = { $key? }]? as = $r:ident > $kids:shiefViewNode* </ For >) =>
     let xs ← liftNames sc xs
-    let rowScope : Scope := { vars := #[r.getId], outer := sc.outer ++ sc.vars, inSvg := sc.inSvg }
+    let rowScope : Scope := { vars := #[r.getId], outer := (sc.outer ++ sc.vars).filter (· != r.getId), inSvg := sc.inSvg }
     let (kids, lf) ← (kids.mapM (node rowScope)).run {}
     let keyArg ← match key? with
       | some k => `(some (Shief.keyBy fun $r => $k))
       | none => `(none)
-    if lf.parts.isEmpty then
-      let rowWrap : Wrap := { vars := #[r.getId], apply := fun x b => `(let $r := $x; $b) }
-      let rowPat : Term := r
-      match lone kids with
-      | some { row := some mk, .. } =>
-        let row := (← mk (some rowPat) rowWrap).1
-        return .hole { kind := .list, make := fun w => do `(Shief.listHole $(← w.fn xs) $keyArg $row) }
-      | some { rooted := some mk, .. } =>
-        let row ← mk (some rowPat) rowWrap
-        return .hole { kind := .list, make := fun w => do `(Shief.listHole $(← w.fn xs) $keyArg $row) }
-      | _ =>
-        let rowView ← `(fun _ => $(← emit kids rowWrap sc.inSvg))
-        return .hole { kind := .list, make := fun w => do `(Shief.listViewHole $(← w.fn xs) $keyArg $rowView) }
+    let (rowWrap, rowPat, listFn, listViewFn, extra) ← if lf.parts.isEmpty then
+      let w : Wrap := { vars := #[r.getId], apply := fun x b => `(let $r := $x; $b) }
+      pure (w, (r : Term), ``Shief.listHole, ``Shief.listViewHole, none)
     else
       let names (n : Nat) (f : Nat → Ident) : MacroM Term :=
         if n == 0 then `(_) else tuple ((List.range n).toArray.map fun k => (f k : Term))
       let pat ← names lf.parts.size partName
       let partVars := (List.range lf.parts.size).toArray.map fun k => (partName k).getId
-      let rowWrap : Wrap := { vars := #[r.getId] ++ partVars, apply := fun x b => `(match $x:term with | ($r, $pat) => $b) }
-      let rowPat ← `(($r, $pat))
+      let w : Wrap := { vars := #[r.getId] ++ partVars, apply := fun x b => `(match $x:term with | ($r, $pat) => $b) }
       let outer ← tuple (← lf.outs.mapM (liftNames sc))
-      let outPat ← names lf.outs.size outName
+      let outPat ← names lf.outs.size (outName lf.outs)
+      let partBody ← tuple lf.parts
+      let make ← `(fun $outPat $r => ($r, $partBody))
       let out2Name (k : Nat) : Ident := mkIdent (Name.mkSimple s!"out2✝{k}")
       let outPat2 ← names lf.outs.size out2Name
       let r2 : Ident := mkIdent (Name.mkSimple "row2✝")
-      let partBody ← tuple lf.parts
-      let subst2 (t : Term) : Term := ⟨replaceSyntaxM (m := Id) (fun s =>
+      let names2 := #[(r.getId, r2.getId)] ++ (Array.range lf.outs.size).map fun k => ((outName lf.outs k).getId, (out2Name k).getId)
+      let partBody2 : Term := ⟨replaceSyntaxM (m := Id) (fun s =>
         if !s.isIdent then none
-        else if s.getId == r.getId then some r2.raw
-        else if s.getId.getRoot == r.getId then
-          some (mkIdent (s.getId.replacePrefix r.getId r2.getId)).raw
-        else
-          let id := s.getId
-          match (List.range lf.outs.size).find? fun k => (outName k).getId == id with
-          | some k => some (out2Name k).raw
-          | none => none) t.raw⟩
-      let partBody2 := subst2 partBody
-      let make ← `(fun $outPat $r => ($r, $partBody))
+        else (names2.find? (·.1 == s.getId.getRoot)).map fun (a, b) => (mkIdent (s.getId.replacePrefix a b)).raw) partBody.raw⟩
       let samePart ← `(fun $outPat $outPat2 $r $r2 => Shief.PropsEq.eq $partBody $partBody2)
-      match lone kids with
-      | some { row := some mk, .. } =>
-        let row := (← mk (some rowPat) rowWrap).1
-        return .hole { kind := .list, make := fun w => do `(Shief.listWithHole $(← w.fn xs) $keyArg $(← w.fn outer) $make $samePart $row) }
-      | some { rooted := some mk, .. } =>
-        let row ← mk (some rowPat) rowWrap
-        return .hole { kind := .list, make := fun w => do `(Shief.listWithHole $(← w.fn xs) $keyArg $(← w.fn outer) $make $samePart $row) }
-      | _ =>
-        let rowView ← `(fun _ => $(← emit kids rowWrap sc.inSvg))
-        return .hole { kind := .list, make := fun w => do `(Shief.listWithViewHole $(← w.fn xs) $keyArg $(← w.fn outer) $make $samePart $rowView) }
+      pure (w, ← `(($r, $pat)), ``Shief.listWithHole, ``Shief.listWithViewHole, some (outer, make, samePart))
+    let build (w : Wrap) (fn : Name) (body : Term) : MacroM Term := do
+      let xsFn ← w.fn xs
+      match extra with
+      | none => `($(mkIdent fn) $xsFn $keyArg $body)
+      | some (outer, make, samePart) => `($(mkIdent fn) $xsFn $keyArg $(← w.fn outer) $make $samePart $body)
+    match lone kids with
+    | some { row := some mk, .. } =>
+      let row := (← mk (some rowPat) rowWrap).1
+      return .hole { kind := .list, make := fun w => build w listFn row }
+    | some { rooted := some mk, .. } =>
+      let row ← mk (some rowPat) rowWrap
+      return .hole { kind := .list, make := fun w => build w listFn row }
+    | _ =>
+      let rowView ← `(fun _ => $(← emit kids rowWrap sc.inSvg))
+      return .hole { kind := .list, make := fun w => build w listViewFn rowView }
   | `(shiefViewNode| < Match on = { $e:term } > $cases:shiefViewNode* </ Match >) =>
     let e ← liftNames sc e
     let mut found := #[]
@@ -421,7 +416,7 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
       match c with
       | `(shiefViewNode| < Case pat = { $p:term } > $body:shiefViewNode* </ Case >) =>
         let pvs := patVars p
-        let caseScope : Scope := { sc with vars := sc.vars ++ pvs, outer := sc.outer.filter (!pvs.contains ·) }
+        let caseScope : Scope := { sc with vars := sc.vars ++ pvs, outer := sc.outer.filter (!pvs.contains ·), inner := sc.inner ++ pvs }
         found := found.push (p, ← body.mapM (node caseScope))
       | _ => Macro.throwErrorAt c "html!: <Match> holds only <Case pat={…}>…</Case>"
     let arms := found
@@ -441,7 +436,7 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
         let aw : Wrap := { vars := w.vars ++ patVars p, apply := fun x b => do w.apply x (← `(match $e:term with | $p => $b | _ => default)) }
         let view ← match lone body, erase with
           | some h, _ => do h.make aw
-          | none, true => do `(Shief.viewDirect fun _ => $(← emit body aw sc.inSvg))
+          | none, true => do `(Shief.hole (Shief.Tpl.lazy fun _ => $(← emit body aw sc.inSvg)))
           | none, false => do `(fun _ => $(← emit body aw sc.inSvg))
         views := views.push view
       if erase then `(Shief.switchErasedHole $(← w.fn pick) #[$views,*])
@@ -451,17 +446,14 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
     let mut state? := none
     let mut key? := none
     let mut msg? := none
+    let setTarget (cur : Option (Term × MountKind)) (e : Term) (k : MountKind) : M (Option (Term × MountKind)) := do
+      if cur.isSome then Macro.throwErrorAt e "html!: <Mount> takes only one of view={…}, component={…} or spec={…}"
+      return some (e, k)
     for a in attrs do
       match a with
-      | `(shiefViewAttr| view = { $e:term }) =>
-        if target?.isSome then Macro.throwErrorAt e "html!: <Mount> takes only one of view={…}, component={…} or spec={…}"
-        target? := some (e, .view)
-      | `(shiefViewAttr| component = { $e:term }) =>
-        if target?.isSome then Macro.throwErrorAt e "html!: <Mount> takes only one of view={…}, component={…} or spec={…}"
-        target? := some (e, .comp)
-      | `(shiefViewAttr| spec = { $e:term }) =>
-        if target?.isSome then Macro.throwErrorAt e "html!: <Mount> takes only one of view={…}, component={…} or spec={…}"
-        target? := some (e, .spec)
+      | `(shiefViewAttr| view = { $e:term }) => target? ← setTarget target? e .view
+      | `(shiefViewAttr| component = { $e:term }) => target? ← setTarget target? e .comp
+      | `(shiefViewAttr| spec = { $e:term }) => target? ← setTarget target? e .spec
       | `(shiefViewAttr| state = { $e:term }) | `(shiefViewAttr| props = { $e:term }) => state? := some (← liftWhole sc e)
       | `(shiefViewAttr| key = { $e:term }) => key? := some (← liftNames sc e)
       | `(shiefViewAttr| msg = { $e:term }) => msg? := some e
@@ -478,25 +470,13 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
         | _, none => true
         | _, _ => false
       let isPlain := isView && isIdentityState && msg?.isNone && key?.isNone
-      if isIdentityState && msg?.isNone then
-        let sp ← match kind with
-          | .view => `(Shief.Tpl.lazy fun _ => $target)
-          | .comp => `(Shief.Component.spec fun _ => $target)
-          | .spec => `(Shief.IntoSpec.toSpec fun _ => $target)
-        return (sp, isPlain)
-      if isUnitState && msg?.isNone then
-        let sp ← match kind with
-          | .view => `(Shief.viewUnitSpec fun _ => $target)
-          | .comp => `(Shief.compUnitSpec fun _ => $target)
-          | .spec => `(Shief.mountUnitSpec fun _ => $target)
-        return (sp, false)
-      let f ← match state? with | some st => w.fn st | none => `(id)
-      match kind, msg? with
-      | .view, none   => return (← `(Shief.viewMappedId $f fun _ => $target), false)
-      | .view, some g => return (← `(Shief.viewMapped $f $g fun _ => $target), false)
-      | .comp, none   => return (← `(Shief.compMappedId $f fun _ => $target), false)
-      | .comp, some g => return (← `(Shief.compMapped $f $g fun _ => $target), false)
-      | .spec, _      => return (← `(Shief.mountMapped $f $(msg?.getD (← `(id))) fun _ => $target), false)
+      let sp ← match kind with
+        | .view => `(Shief.Tpl.lazy fun _ => $target)
+        | .comp => `(Shief.Component.spec fun _ => $target)
+        | .spec => `(Shief.IntoSpec.toSpec fun _ => $target)
+      if isIdentityState && msg?.isNone then return (sp, isPlain)
+      let f ← if isUnitState then `(fun _ => ()) else match state? with | some st => w.fn st | none => `(id)
+      return (← `(Shief.mapped $f $(msg?.getD (← `(id))) $sp), false)
     let rooted (plainPat : Option Term) (w : Wrap) : MacroM Term := do
       match key? with
       | some k =>
@@ -504,29 +484,10 @@ partial def node (sc : Scope) (stx : TSyntax `shiefViewNode) : M (Node H) := do
         rowSwitch (← w.fn k) (← `(fun _ => 0)) #[(sp, isPlain)]
       | none => pure (← unkeyed plainPat w).1
     let make (w : Wrap) : MacroM Term := do
+      let (sp, _) ← unkeyed none w
       match key? with
-      | some k =>
-        let (sp, _) ← unkeyed none w
-        `(Shief.keyedHole $(← w.fn k) $sp)
-      | none =>
-        if state?.isNone && msg?.isNone then
-          match kind with
-          | .view => `(Shief.viewDirect fun _ => $target)
-          | .comp => `(Shief.compDirect fun _ => $target)
-          | .spec => `(Shief.mountDirect fun _ => $target)
-        else if isUnitState && msg?.isNone then
-          match kind with
-          | .view => `(Shief.viewUnit fun _ => $target)
-          | .comp => `(Shief.compUnit fun _ => $target)
-          | .spec => `(Shief.mountUnit fun _ => $target)
-        else
-          let f ← match state? with | some st => w.fn st | none => `(id)
-          match kind, msg? with
-          | .view, none   => `(Shief.viewHoleId $f fun _ => $target)
-          | .view, some g => `(Shief.viewHole $f $g fun _ => $target)
-          | .comp, none   => `(Shief.compHoleId $f fun _ => $target)
-          | .comp, some g => `(Shief.compHole $f $g fun _ => $target)
-          | .spec, _      => `(Shief.mountHole $f $(msg?.getD (← `(id))) fun _ => $target)
+      | some k => `(Shief.keyedHole $(← w.fn k) $sp)
+      | none => `(Shief.hole $sp)
     return .hole { kind := .list, row := if key?.isSome then none else some unkeyed, rooted := if key?.isSome then some rooted else none, make }
   | `(shiefViewNode| < $t:shiefTagName $attrs:shiefViewAttr* />) => el sc t attrs #[]
   | `(shiefViewNode| < $t:shiefTagName $attrs:shiefViewAttr* > $kids:shiefViewNode* </ $t':shiefTagName >) => do
@@ -562,11 +523,17 @@ partial def el (sc : Scope) (t : TSyntax `shiefTagName) (attrs : Array (TSyntax 
       let e ← if space == "class" then `(($e : Bool)) else pure e
       holes := holes.push (bind sk n e)
     | _ => Macro.throwErrorAt a "html!: unsupported attribute"
+  -- class={…} overwrites every class:x={…}, so it goes first and a change of it sends them again; so does style.
+  let over (h : H) : Option Term := do
+    let n ← if h.sinkKind == 4 then some "className" else if h.sinkKind == 3 then some "style" else none
+    (·.body) <$> holes.find? fun w => (w.sinkKind == 1 || w.sinkKind == 2) && w.sinkName == n
+  let (parts, rest) := holes.partition (over · |>.isSome)
+  holes := rest ++ parts.map fun h => { h with over := over h }
   let tag ← tagName t
   let kidScope := if tag == "svg" then { sc with inSvg := true }
     else if tag == "foreignObject" then { sc with inSvg := false }
     else sc
-  return element tag statics holes (← kids.mapM (node kidScope))
+  return element t tag statics holes (← kids.mapM (node kidScope))
 
 end
 

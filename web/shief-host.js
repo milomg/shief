@@ -122,16 +122,13 @@ export async function mount(wasmSource, rootEl, options = {}) {
     if (at & PARENT) nodes[at & ~PARENT].appendChild(n);
     else { const a = nodes[at]; a.parentNode.insertBefore(n, a); }
   };
-  const move = (n, at) => {
+  const eachNode = (n, fn) => {
     const e = n.__e;
-    if (e === undefined) { place(n, at); return; }
-    for (let x = n; ; ) { const nx = x.nextSibling; place(x, at); if (x === e) break; x = nx; }
+    if (e === undefined) { fn(n); return; }
+    for (let x = n; ; ) { const nx = x.nextSibling; fn(x); if (x === e) break; x = nx; }
   };
-  const detach = (n) => {
-    const e = n.__e;
-    if (e === undefined) { n.remove(); return; }
-    for (let x = n; ; ) { const nx = x.nextSibling; x.remove(); if (x === e) break; x = nx; }
-  };
+  const move = (n, at) => eachNode(n, (x) => place(x, at));
+  const detach = (n) => eachNode(n, (x) => x.remove());
 
   const plan = (root, need) => {
     const size = (n) => { let s = 1; for (let c = n.firstChild; c !== null; c = c.nextSibling) s += size(c); return s; };
@@ -307,7 +304,7 @@ export async function mount(wasmSource, rootEl, options = {}) {
 
   let busy = false, qHead = 0;
   const queue = [];
-  let routeOff = 0, inPtr = 0, inCap = 0, wp = 0;
+  let inPtr = 0, inCap = 0, wp = 0;
   const ensure = (n) => {
     if (wp + n > inCap) {
       inPtr = wasm.shief_ingress_ensure(wp + n) >>> 0;
@@ -338,9 +335,8 @@ export async function mount(wasmSource, rootEl, options = {}) {
     for (let c = el; c !== rootEl; ) {
       if (c == null) {
         if (!fallbackEmpty) return false;
-        sync();
-        u32[routeOff] = 0;
-        return true;
+        n = 0;
+        break;
       }
       const p = c.parentNode;
       if (c.__i !== undefined) {
@@ -350,9 +346,10 @@ export async function mount(wasmSource, rootEl, options = {}) {
       }
       c = p;
     }
+    const at = wasm.shief_route_ptr(n + 1) >>> 2;
     sync();
-    u32[routeOff] = n >>> 1;
-    for (let i = 0; i < n; i++) u32[routeOff + 1 + i] = routeTmp[n - 1 - i];
+    u32[at] = n >>> 1;
+    for (let i = 0; i < n; i++) u32[at + 1 + i] = routeTmp[n - 1 - i];
     return true;
   };
   const NONE = Object.freeze({});
@@ -449,7 +446,7 @@ export async function mount(wasmSource, rootEl, options = {}) {
     rp = 0;
     const args = new Array(argc >>> 0);
     for (let i = 0; i < args.length; i++) args[i] = rJsVal();
-    let res;
+    let res, errMsg = null;
     try {
       const obj = target === 0 ? undefined : refs[target >>> 0];
       switch (op >>> 0) {
@@ -477,17 +474,13 @@ export async function mount(wasmSource, rootEl, options = {}) {
         default: throw new Error(`unknown js op ${op}`);
       }
     } catch (err) {
-      inPtr = wasm.shief_ingress_ptr() >>> 0;
-      inCap = wasm.shief_ingress_cap() >>> 0;
-      sync();
-      wp = 0;
-      wStr(String(err?.message ?? err));
-      return 1;
+      errMsg = String(err?.message ?? err);
     }
     inPtr = wasm.shief_ingress_ptr() >>> 0;
     inCap = wasm.shief_ingress_cap() >>> 0;
     sync();
     wp = 0;
+    if (errMsg !== null) { wStr(errMsg); return 1; }
     wJsVal(res);
     return 0;
   };
@@ -497,6 +490,7 @@ export async function mount(wasmSource, rootEl, options = {}) {
       shief_flush: flush,
       shief_read: read,
       shief_js_op: jsOp,
+      shief_num_str: (v, ptr) => { sync(); const p = ptr >>> 0; return enc.encodeInto(String(v), u8.subarray(p, p + 32)).written; },
       shief_js_drop: dropRef,
       shief_panic: (ptr, len) => {
         sync();
@@ -513,7 +507,6 @@ export async function mount(wasmSource, rootEl, options = {}) {
   }
   memory = wasm.memory;
   sync();
-  routeOff = (wasm.shief_route_ptr() >>> 0) >>> 2;
   inPtr = wasm.shief_ingress_ptr() >>> 0;
   inCap = wasm.shief_ingress_cap() >>> 0;
   busy = true;

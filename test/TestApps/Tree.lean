@@ -95,6 +95,11 @@ def pinned : Component Node Bool Unit Msg where
   on := selected.take (·.id) fun on _ => on
   view := html! (node, on) => <span id="pinned" class:active={on}>{node.name}</span>
 
+def tally : Component Unit (ZSet UInt32) Unit Msg where
+  init _ := ∅
+  on := selected.read fun z _ => z
+  view := html! (_, z) => <output id="tally">{toString (z.count 6).toInt}</output>
+
 def view : View Model Msg := html! s =>
   <main id="tree">
     <p id="last">{s.last}</p>
@@ -106,6 +111,7 @@ def view : View Model Msg := html! s =>
     <button id="touch" type="button" on:click={.touch}>"Touch"</button>
     <button id="save" type="button" on:click={.save}>"Save"</button>
     <Mount component={pinned} props={s.roots[s.pin % s.roots.size]?.getD default}/>
+    <Mount component={tally} props={()}/>
     <ul class="tree">
       <For each={s.roots} key={r.id} as=r>
         <Mount component={item ()} props={r}/>

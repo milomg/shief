@@ -34,6 +34,10 @@ static uint32_t   g_next_call   = 1u;
 __attribute__((import_module("env"), import_name("shief_read")))
 extern uint32_t host_shief_read(const uint8_t * name, uint32_t nameLen);
 
+#define NUM_STR_CAP 32u
+__attribute__((import_module("env"), import_name("shief_num_str")))
+extern uint32_t host_shief_num_str(double v, char * out);
+
 __attribute__((import_module("env"), import_name("shief_flush")))
 extern void host_shief_flush(
     const uint32_t * opPtr,  uint32_t opWordLen,
@@ -50,15 +54,12 @@ extern uint32_t host_shief_js_op(
     const uint8_t * inPtr, uint32_t inCap
 );
 
-static void hand_over_freed(void);
-
 #ifndef SHIEF_FLUSH_LENS
 #define SHIEF_FLUSH_LENS(f64s, strBytes)
 #endif
 
 static void wire_flush_raw(void) {
-    if (g_op_count > 0) {
-        hand_over_freed();
+    if (g_op_count > 0 || g_u32_pos > 0) {
         uint32_t op_words  = (g_op_count + 3u) >> 2;
         uint32_t u32_len   = g_u32_pos;
         SHIEF_FLUSH_LENS(g_f64_pos, g_str_pos);
@@ -170,25 +171,31 @@ static void hand_over_freed(void) {
     g_freed_len = 0;
 }
 
-#define ROUTE_MAX 128u
-static uint32_t g_route[1u + 2u * ROUTE_MAX];
+#define ROUTE_INLINE_CAP 256u
+static uint32_t   g_route_inline[ROUTE_INLINE_CAP];
+static uint32_t * g_route        = g_route_inline;
+static uint32_t   g_route_cap    = ROUTE_INLINE_CAP;
 static uint32_t g_route_cursor = 0;
 static uint32_t g_handler_tag = 0;
 
 LEAN_EXPORT uint32_t shief_route_next(void) {
     uint32_t c = g_route_cursor;
-    if (c < g_route[0] && c < ROUTE_MAX) { g_route_cursor = c + 1u; return g_route[2u + 2u * c]; }
+    if (c < g_route[0]) { g_route_cursor = c + 1u; return g_route[2u + 2u * c]; }
     return 0xFFFFFFFFu;
 }
 
 LEAN_EXPORT uint32_t shief_level_tag(void) {
     uint32_t c = g_route_cursor;
-    if (c < g_route[0] && c < ROUTE_MAX) return g_route[1u + 2u * c];
+    if (c < g_route[0]) return g_route[1u + 2u * c];
     return g_handler_tag;
 }
 
 __attribute__((export_name("shief_route_ptr")))
-uint32_t shief_route_ptr(void) { return (uint32_t)(uintptr_t)g_route; }
+uint32_t shief_route_ptr(uint32_t words) {
+    if (LEAN_UNLIKELY(words > g_route_cap))
+        grow_buf((void**)&g_route, &g_route_cap, g_route_inline, 0, words, ROUTE_INLINE_CAP, sizeof(uint32_t));
+    return (uint32_t)(uintptr_t)g_route;
+}
 
 static inline void reserve_ops(uint32_t ops) {
     if (LEAN_UNLIKELY(((g_op_count + ops + 3u) >> 2) > OP_WORDS_CAP)) wire_flush_raw();
@@ -209,7 +216,14 @@ static inline uint32_t * wire_begin(uint8_t op, uint32_t u32s) {
     return p;
 }
 
-LEAN_EXPORT lean_obj_res shief_wire_flush(void) { wire_flush_raw(); return lean_box(0); }
+/* Freed ids go to the host only here: after a flush in the middle of an update, later ops may still name them. */
+LEAN_EXPORT lean_obj_res shief_wire_flush(void) {
+    if (g_op_count > 0 || g_freed_len > 0) {
+        hand_over_freed();
+        wire_flush_raw();
+    }
+    return lean_box(0);
+}
 
 LEAN_EXPORT lean_obj_res shief_wire_reserve(uint32_t ops, uint32_t u32s, uint32_t f64s) {
     reserve_ops(ops);
@@ -384,6 +398,12 @@ LEAN_EXPORT lean_obj_res shief_ev_read(b_lean_obj_arg tok, b_lean_obj_arg name) 
     return out;
 }
 
+LEAN_EXPORT lean_obj_res shief_float_repr(double v) {
+    char buf[NUM_STR_CAP];
+    uint32_t n = host_shief_num_str(v, buf);
+    return lean_mk_string_unchecked(buf, n, n);
+}
+
 static lean_external_class * g_js_ref_class = NULL;
 
 static void js_ref_finalize(void * data) {
@@ -445,21 +465,17 @@ static void ex_write_jsval(uint32_t * pos, b_lean_obj_arg v) {
 }
 
 static lean_object * ex_read_jsval(uint32_t * pos) {
-    switch (in_u32(pos)) {
+    uint32_t tag = in_u32(pos);
+    switch (tag) {
         case 0: {
             lean_object * s = ex_read_str(pos);
             lean_object * v = lean_alloc_ctor(4, 1, 0);
             lean_ctor_set(v, 0, s);
             return v;
         }
-        case 2: {
+        case 2: case 3: {
             lean_object * v = lean_alloc_ctor(2, 0, 1);
-            lean_ctor_set_uint8(v, 0, 0);
-            return v;
-        }
-        case 3: {
-            lean_object * v = lean_alloc_ctor(2, 0, 1);
-            lean_ctor_set_uint8(v, 0, 1);
+            lean_ctor_set_uint8(v, 0, tag == 3);
             return v;
         }
         case 4: return lean_box(0);

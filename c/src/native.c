@@ -1,4 +1,5 @@
 #include <lean/lean.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -110,7 +111,7 @@ uint32_t host_shief_read(const uint8_t * name, uint32_t nameLen) {
 
 LEAN_EXPORT lean_obj_res shief_studio_begin(b_lean_obj_arg route, uint32_t tag) {
     size_t words = lean_sarray_size(route) / 4u;
-    if (words > 2u * ROUTE_MAX) words = 2u * ROUTE_MAX;
+    shief_route_ptr((uint32_t)words + 1u);
     g_route[0] = (uint32_t)(words / 2u);
     memcpy(g_route + 1, lean_sarray_cptr(route), words * 4u);
     g_route_cursor = 0;
@@ -121,6 +122,16 @@ LEAN_EXPORT lean_obj_res shief_studio_begin(b_lean_obj_arg route, uint32_t tag) 
 }
 
 LEAN_EXPORT lean_obj_res shief_studio_end(void) { g_ev_cur = 0; return lean_box(0); }
+
+uint32_t host_shief_num_str(double v, char * out) {
+    if (v == 0.0) v = 0.0;
+    int n = 0;
+    for (int digits = 1; digits <= 17; digits++) {
+        n = snprintf(out, NUM_STR_CAP, "%.*g", digits, v);
+        if (strtod(out, NULL) == v) break;
+    }
+    return (uint32_t)n;
+}
 
 void host_shief_js_drop(uint32_t id) { (void)id; }
 

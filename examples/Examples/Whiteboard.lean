@@ -91,7 +91,6 @@ structure Model where
   shapes  : Array Shape := #[]
   nextId  : UInt32 := 1
   seed    : UInt32 := 2463534242
-  marquee : Bool := false
   mx      : Float := 0
   my      : Float := 0
   mw      : Float := 0
@@ -130,7 +129,19 @@ def Model.selectInRect (s : Model) (x0 y0 x1 y1 : Float) : Model :=
       let inside := x < x1 && x + sh.w > x0 && y < y1 && y + sh.h > y0
       if inside != sh.selected then { sh with selected := inside } else sh }
 
+def up (s : Model) : Model :=
+  let (m, id) := (s.mode, s.active)
+  let s := { s with mode := .idle, active := 0 }
+  if m == .draw then { s with shapes := s.shapes.filter fun sh => sh.id != id || sh.d != "M0 0" }
+  else if m == .create then
+    match s.shapes.find? (·.id == id) with
+    | some sh => if sh.w < 2 && sh.h < 2 then { s with shapes := s.shapes.filter (·.id != id) }
+      else { s.select id true with tool := Tool.select }
+    | none => s
+  else s
+
 def down (hit : Option UInt32) (e : Ev) (s : Model) : Model :=
+  let s := up s
   let wx := (e.x - s.camX) / s.zoom
   let wy := (e.y - s.camY) / s.zoom
   let s := { s with startX := wx, startY := wy, lastX := wx, lastY := wy }
@@ -143,7 +154,7 @@ def down (hit : Option UInt32) (e : Ev) (s : Model) : Model :=
       { s with mode := .move }
     | none =>
       let s := if e.shift then s else s.clearSelection
-      { s with mode := .marquee, marquee := true, mx := e.x, my := e.y, mw := 0, mh := 0 }
+      { s with mode := .marquee, mx := e.x, my := e.y, mw := 0, mh := 0 }
   else
     let s := s.clearSelection
     let t := s.tool
@@ -183,17 +194,6 @@ def move (e : Ev) (s : Model) : Model :=
     s.mapShapes (·.id == s.active) fun sh =>
       { sh with d := sh.d ++ s!"L{px} {py}", ox := s.minX, oy := s.minY
                 w := s.maxX - s.minX, h := s.maxY - s.minY }
-
-def up (s : Model) : Model :=
-  let (m, id) := (s.mode, s.active)
-  let s := { s with mode := .idle, active := 0 }
-  if m == .marquee then { s with marquee := false }
-  else if m == .create then
-    match s.shapes.find? (·.id == id) with
-    | some sh => if sh.w < 2 && sh.h < 2 then { s with shapes := s.shapes.filter (·.id != id) }
-      else { s.select id true with tool := Tool.select }
-    | none => s
-  else s
 
 def wheel (e : Ev) (s : Model) : Model :=
   if e.ctrlOrMeta then
@@ -275,7 +275,7 @@ def view : View Model Msg := html! s =>
       </span>
     </nav>
     <svg class="canvas" id="canvas" on:pointerdown={.down (hit ev) ev} on:pointermove={.move ev}
-         on:pointerup={.up} on:wheel.prevent={.wheel ev}>
+         on:pointerup={.up} on:pointercancel={.up} on:wheel.prevent={.wheel ev}>
       <g id="camera" transform={s!"translate({s.camX} {s.camY}) scale({s.zoom})"}>
         <g class="shapes">
           <For each={s.shapes} key={sh.id} as=sh>
@@ -287,7 +287,7 @@ def view : View Model Msg := html! s =>
           </For>
         </g>
       </g>
-      <Show when={s.marquee}>
+      <Show when={s.mode == .marquee}>
         <rect class="marquee" x={s.mx} y={s.my} width={s.mw} height={s.mh} />
       </Show>
     </svg>

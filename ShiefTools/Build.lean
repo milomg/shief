@@ -122,7 +122,7 @@ private def ldFlags (opts : Options) (outWasm : System.FilePath) : Array String 
   (if opts.dev then #[] else
     (if opts.names then #[] else #["--compress-relocations"]) ++
     #["--mllvm=--enable-merge-functions", "--mllvm=--mergefunc-use-aliases"]) ++ #[
-    "-z", "stack-size=65536", "--initial-memory=524288", "--max-memory=67108864",
+    "-z", "stack-size=1048576", "--initial-memory=2097152", "--max-memory=67108864",
     "--export-memory", "-o", outWasm.toString ]
 
 def findShiefRoot : IO System.FilePath := do
@@ -347,16 +347,16 @@ private def hexU64 (x : UInt64) : String := Id.run do
     out := out.push digits[nib]!
   return out
 
-private def emitRcRun (out : Array String) (orig shiefFn : String) (args : Array String) (maxK : Nat := 6) : Array String := Id.run do
+private def emitCallRun (out : Array String) (orig shiefFn : String) (pfx : Nat → String) (args : Array String) (maxK : Nat := 6) : Array String := Id.run do
   let mut acc := out
   let mut i := 0
   while i < args.size do
     let k := min (args.size - i) maxK
     if k >= 2 then
-      acc := acc.push s!"{shiefFn}{k}({", ".intercalate (args.extract i (i + k)).toList});"
+      acc := acc.push s!"{shiefFn}{k}({pfx i}{", ".intercalate (args.extract i (i + k)).toList});"
       i := i + k
     else
-      acc := acc.push s!"{orig}({args[i]!});"
+      acc := acc.push s!"{orig}({pfx i}{args[i]!});"
       i := i + 1
   return acc
 
@@ -373,19 +373,6 @@ private def parseAnySetLine? (line fn : String) : Option (String × Nat × Strin
   let idx ← idxS.toNat?
   return (var, idx, val)
 
-private def emitSetRun (out : Array String) (orig shiefFn var : String) (off : Nat) (args : Array String) : Array String := Id.run do
-  let mut acc := out
-  let mut i := 0
-  while i < args.size do
-    let k := min (args.size - i) 6
-    if k >= 2 then
-      acc := acc.push s!"{shiefFn}{k}({var}, {off + i}, {", ".intercalate (args.extract i (i + k)).toList});"
-      i := i + k
-    else
-      acc := acc.push s!"{orig}({var}, {off + i}, {args[i]!});"
-      i := i + 1
-  return acc
-
 private def parsePushLine? (line : String) : Option (String × String × String) := do
   let [lhs, rhs] := line.splitOn " = lean_array_push(" | none
   let inner ← stripSuffix? rhs ");"
@@ -399,6 +386,16 @@ private def isIdentStart (b : UInt8) : Bool :=
 private def isIdentCont (b : UInt8) : Bool :=
   isIdentStart b || (b >= 48 && b <= 57)
 
+private def skipCString (bs : ByteArray) (i : Nat) : Nat := Id.run do
+  let n := bs.size
+  let mut j := i + 1
+  while j < n do
+    let c := bs[j]!
+    j := j + 1
+    if c == 92 && j < n then j := j + 1
+    else if c == 34 then break
+  return j
+
 private def forEachIdent (s : String) (f : String → α → α) (init : α) : α := Id.run do
   let bs := s.toUTF8
   let n := bs.size
@@ -406,21 +403,13 @@ private def forEachIdent (s : String) (f : String → α → α) (init : α) : �
   let mut i := 0
   while i < n do
     let b := bs[i]!
-    if b == 34 then -- skip C string literal "..."
-      i := i + 1
-      while i < n do
-        let c := bs[i]!
-        i := i + 1
-        if c == 92 && i < n then i := i + 1 -- escape
-        else if c == 34 then break
+    if b == 34 then i := skipCString bs i
     else if isIdentStart b then
       let start := i
       i := i + 1
       while i < n && isIdentCont bs[i]! do i := i + 1
-      let tok := String.fromUTF8! (bs.extract start i)
-      acc := f tok acc
-    else
-      i := i + 1
+      acc := f (String.fromUTF8! (bs.extract start i)) acc
+    else i := i + 1
   return acc
 
 private def braceDelta (s : String) : Int := Id.run do
@@ -430,13 +419,7 @@ private def braceDelta (s : String) : Int := Id.run do
   let mut i := 0
   while i < n do
     let b := bs[i]!
-    if b == 34 then
-      i := i + 1
-      while i < n do
-        let c := bs[i]!
-        i := i + 1
-        if c == 92 && i < n then i := i + 1
-        else if c == 34 then break
+    if b == 34 then i := skipCString bs i
     else
       if b == 123 then delta := delta + 1
       else if b == 125 then delta := delta - 1
@@ -822,8 +805,8 @@ private def compactLeanC (text : String) : String := Id.run do
             else break
           | none => break
         if args.size >= 2 then
-          if isClos then out := emitSetRun out "lean_closure_set" "shief_cset" var0 idx0 args
-          else out := emitSetRun out "lean_ctor_set" "shief_set" var0 idx0 args
+          let (orig, shiefFn) := if isClos then ("lean_closure_set", "shief_cset") else ("lean_ctor_set", "shief_set")
+          out := emitCallRun out orig shiefFn (fun i => s!"{var0}, {idx0 + i}, ") args 6
           i := j
           handled := true
     -- 3. Fuse consecutive SSA `a1 = lean_array_push(a0, x0); a2 = lean_array_push(a1, x1); ...`
@@ -877,8 +860,8 @@ private def compactLeanC (text : String) : String := Id.run do
             | none => break
           if args.size < 2 then return none
           let out' :=
-            if allRef && args.size <= 4 then emitRcRun out s!"lean_{opName}_ref" s!"shief_{opName}_ref" args 4
-            else emitRcRun out s!"lean_{opName}" s!"shief_{opName}" args 6
+            if allRef && args.size <= 4 then emitCallRun out s!"lean_{opName}_ref" s!"shief_{opName}_ref" (fun _ => "") args 4
+            else emitCallRun out s!"lean_{opName}" s!"shief_{opName}" (fun _ => "") args 6
           return some (out', j)
       if let some (out', j) := fuseRc dec? "dec" <|> fuseRc inc? "inc" then
         out := out'; i := j; handled := true
@@ -924,8 +907,21 @@ private def compileC (env : BuildEnv) (flags : Array String) (src obj : System.F
   IO.FS.writeFile (keyPath obj) (toString key)
   return (toString key, true)
 
+/-- Index of `LEAN_EXPORT` symbols in stubbed compile-time modules, built lazily when linking
+    encounters a specialization that Lean reused from a macro module. -/
+private def buildStubIndex (infos : Array IrInfo) : IO (Std.HashMap String String) := do
+  let mut idx : Std.HashMap String String := {}
+  for i in infos do
+    if i.compileTime then
+      for line in (← IO.FS.readFile i.path).splitOn "\n" do
+        if line.startsWith "LEAN_EXPORT" then
+          if let some head := (line.splitOn "(").head? then
+            let sym := (head.splitOn " ").getLastD "" |>.trimAscii.toString
+            unless sym.isEmpty do idx := idx.insert sym i.mod
+  return idx
+
 private def linkWasm (env : BuildEnv) (opts : Options) (objDir : System.FilePath) (cflags : Array String)
-    (t : Target) (objs objKeys : Array String) : IO Bool := do
+    (t : Target) (infos : Array IrInfo) (objs objKeys : Array String) : IO Bool := do
   let ldflags := ldFlags opts t.outWasm
   let linkFlags := ldflags ++ #[toString opts.dev, env.wasmOpt?.getD ""]
   let coreFile : System.FilePath := ⟨t.outWasm.toString ++ ".core"⟩
@@ -933,9 +929,13 @@ private def linkWasm (env : BuildEnv) (opts : Options) (objDir : System.FilePath
   IO.FS.createDirAll coreObjDir
   let compileCore (m : String) : IO (String × String) := do
     let obj := coreObjDir / (m ++ ".o")
-    let (key, _) ← compileC env cflags (← coreModuleC env.tc.sysroot m) obj true (!opts.dev)
+    let (flags, src) ← match infos.find? (·.mod == m) with
+      | some i => pure (cflags.push s!"-D{i.initSym}={i.initSym}_unused", i.path)
+      | none => pure (cflags, ← coreModuleC env.tc.sysroot m)
+    let (key, _) ← compileC env flags src obj true (!opts.dev)
     return (obj.toString, key)
-  let mut coreMods := ((← readFile? coreFile).getD "").splitOn "\n" |>.toArray.filter (· != "")
+  let mut coreMods := ((← readFile? coreFile).getD "").splitOn "\n" |>.toArray.filter fun m =>
+    m.startsWith "Init" || m.startsWith "Std" || infos.any fun i => i.mod == m && i.compileTime
   let mut coreObjs : Array String := #[]
   let mut coreKeys : Array String := #[]
   for m in coreMods do
@@ -944,6 +944,7 @@ private def linkWasm (env : BuildEnv) (opts : Options) (objDir : System.FilePath
   if ← upToDate t.outWasm (stepKey (objKeys ++ coreKeys) linkFlags) then return false
   unless opts.dev do
     IO.println s!"+ {env.tc.lld} {String.intercalate " " (ldflags ++ objs).toList}"
+  let mut stubIdx? : Option (Std.HashMap String String) := none
   repeat do
     let r ← IO.Process.output { cmd := env.tc.lld, args := ldflags ++ objs ++ coreObjs }
     if r.exitCode == 0 then break
@@ -953,14 +954,21 @@ private def linkWasm (env : BuildEnv) (opts : Options) (objDir : System.FilePath
     let idx ← env.coreIndex
     let mut added : Array String := #[]
     for sym in undef do
-      if let some m := idx.get? sym then
+      let mod? ← match idx.get? sym with
+        | some m => pure (some m)
+        | none =>
+          let sidx ← match stubIdx? with
+            | some m => pure m
+            | none => do let m ← buildStubIndex infos; stubIdx? := some m; pure m
+          pure (sidx.get? sym)
+      if let some m := mod? then
         unless coreMods.contains m do added := pushUnique added m
     if added.isEmpty then
       let missing := undef.filter (!idx.contains ·)
       throw <| IO.userError <|
         s!"link failed: undefined symbols {missing.toList}\n" ++
         "`lean_*` functions are runtime primitives that c/src/libleanrt_web.c does not implement.\n" ++ log
-    unless opts.dev do IO.println s!"  {t.appMod}: linking toolchain modules {added.toList}"
+    unless opts.dev do IO.println s!"  {t.appMod}: linking modules {added.toList}"
     for m in added do
       let (o, k) ← compileCore m
       coreMods := coreMods.push m; coreObjs := coreObjs.push o; coreKeys := coreKeys.push k
@@ -1003,7 +1011,7 @@ private def buildTargetWith (env : BuildEnv) (opts : Options) (t : Target) : IO 
     objs := objs.push obj.toString; objKeys := objKeys.push key
     if ran then compiled := compiled + 1
 
-  let relinked ← linkWasm env opts objDir cflags t objs objKeys
+  let relinked ← linkWasm env opts objDir cflags t infos objs objKeys
   let rawBytes := (← t.outWasm.metadata).byteSize.toNat
   if opts.dev then
     let what := if relinked then s!"{compiled} C unit(s) compiled, relinked" else "up to date"

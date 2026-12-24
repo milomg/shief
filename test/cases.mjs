@@ -518,6 +518,16 @@ suites.push(() => {
       click(nameEl("a.lean")); click($("#mark")); click(nameEl("src"));
       assert(actives() === "src", actives());
     }],
+    ["a whole reader sees a count that stays above zero", ({ $ }) => {
+      const tally = () => text($("#tally"));
+      assert(tally() === "0", tally());
+      click(nameEl("README.md"));
+      assert(tally() === "1", tally());
+      click($("#mark"));
+      assert(tally() === "2", `marked: ${tally()}`);
+      click($("#mark"));
+      assert(tally() === "1", `unmarked: ${tally()}`);
+    }],
     ["a note reaches the item it is for", ({ app, $, $$ }) => {
       const noted = () => $$(".node").filter((e) => text($(".note", e)) !== "").map((e) => `${text($(".name", e))}:${text($(".note", e))}`).join("|");
       assert(noted() === "", noted());
@@ -996,6 +1006,24 @@ suites.push(() => {
       assert(body.getAttribute("d") === "M0 0L10 5L20 -10" && body.getAttribute("stroke") === "#e03131", body.getAttribute("d"));
       key("v");
     }],
+    ["a press without a release", ({ $ }) => {
+      const n = shapes().length;
+      pointer(canvas(), "pointerdown", 700, 600);
+      assert($(".marquee") != null, "marquee");
+      pointer($(".body", shapes()[0]), "pointerdown", 20, 20);
+      assert($(".marquee") == null && text($("#selcount")) === "1", "a press on a shape ends the marquee");
+      pointer(canvas(), "pointerup", 20, 20);
+      key("r");
+      pointer(canvas(), "pointerdown", 10, 10);
+      pointer(canvas(), "pointerdown", 20, 20);
+      pointer(canvas(), "pointercancel", 20, 20);
+      pointer(canvas(), "pointermove", 90, 90);
+      key("d");
+      pointer(canvas(), "pointerdown", 10, 10);
+      pointer(canvas(), "pointerup", 10, 10);
+      assert(shapes().length === n, `${shapes().length - n} empty shapes left`);
+      key("v");
+    }],
     ["+5,000 shapes, select all, move, clear", ({ app, $ }) => {
       const t0 = performance.now();
       click($("#add5k"));
@@ -1112,3 +1140,106 @@ suites.push(() => {
   ]);
 });
 
+
+suites.push(() => {
+  let marked = 0;
+  const mark = () => { marked++; return () => { marked--; }; };
+  const hitDeepest = ($, $$, levels) => {
+    typeInput($("#nest"), String(levels));
+    const buttons = $$(".nest");
+    assert(buttons.length === levels + 1, `${buttons.length} levels`);
+    click(buttons.at(-1));
+    assert(text($("#hit")) === "0", `the click reached level ${text($("#hit"))}`);
+    click(buttons[0]);
+    assert(text($("#hit")) === String(levels), "outermost");
+  };
+  return suite("Limits", "limits.wasm", () => ({ uses: { mark } }), [
+    ["JSON numbers keep every digit", ({ $ }) => {
+      const json = JSON.stringify([0, 0.1, 0.0001, -37.774929, 1.23456789, 4294967295, 9007199254740991, 1e-7, 1e21]);
+      typeInput($("#json-in"), json);
+      assert(text($("#json-out")) === json, text($("#json-out")));
+    }],
+    ["whole numbers decode exactly or not at all", ({ $ }) => {
+      for (const [n, ...want] of [[0, 1, 1, 1], [2147483647, 1, 1, 1], [-2147483648, 0, 0, 1], [2147483648, 1, 1, 0], [4294967295, 1, 1, 0],
+        [4294967296, 1, 0, 0], [9007199254740991, 1, 0, 0], [9007199254740992, 1, 0, 0], [9007199254740994, 0, 0, 0],
+        [-1, 0, 0, 1], [-2147483649, 0, 0, 0], [1.5, 0, 0, 0], [-0.5, 0, 0, 0], [1e300, 0, 0, 0], ["1", 0, 0, 0]]) {
+        typeInput($("#ints-in"), JSON.stringify([n]));
+        assert(text($("#ints-out")) === want.map((ok) => (ok ? `[${n}]` : "-")).join(" "), `${n}: ${text($("#ints-out"))}`);
+      }
+    }],
+    ["code Lean compiled for a macro links into the app", ({ $ }) => {
+      typeInput($("#json-in"), "[0,1]");
+      assert(text($("#reused")) === "[[zero, 1]]", text($("#reused")));
+    }],
+    ["clear more rows than one op buffer holds", ({ $ }) => {
+      for (let round = 0; round < 2; round++) {
+        click($("#fill"));
+        assert(count($("#rows")) === 20000 && marked === 20000, "filled");
+        click($("#clear"));
+        assert(count($("#rows")) === 0 && marked === 0, `${count($("#rows"))} rows, ${marked} directives left`);
+      }
+    }],
+    ["a click 200 levels deep", ({ $, $$ }) => hitDeepest($, $$, 200)],
+    ["a click 500 levels deep", ({ $, $$ }) => hitDeepest($, $$, 500)],
+  ]);
+});
+
+suites.push(() => {
+  const log = [];
+  const inc = ($) => { log.length = 0; click($("#inc")); };
+  const saw = (name, ...want) => {
+    const got = log.filter((a) => a[0] === name).map((a) => a.slice(1).join());
+    assert(got.join("|") === want.join("|"), `${name} saw ${got.join("|")}`);
+  };
+  return suite("Contexts", "contexts.wasm", () => ({ fns: { record: (a) => { log.push([...a]); } } }), [
+    ["a context derived from another", ({ $ }) => { inc($); saw("diamond", "0,2,20,0"); }],
+    ["two derived at different depths", () => saw("nested", "0,0,20,200")],
+    ["one provided again below itself", () => saw("again", "0,4,20,0")],
+    ["a context that also came as a prop", () => saw("passed", "2,2,0,0")],
+    ["a reader dropped, then mounted, by the same change", ({ app, $ }) => {
+      assert(kids($("#odd")).length === 0, "dropped");
+      saw("odd");
+      inc($);
+      assert(kids($("#odd")).length === 1, "mounted");
+      saw("odd"); saw("diamond", "0,3,30,0"); saw("nested", "0,0,30,300"); saw("again", "0,5,30,0"); saw("passed", "3,3,0,0");
+      app.destroy();
+    }],
+  ]);
+});
+
+suites.push(() => {
+  const names = ($, id) => [...$(id).childNodes].map((n) => n.textContent).join("");
+  return suite("Patches", "patches.wasm", () => ({}), [
+    ["a row named like the state shows the row", ({ $ }) => {
+      assert(names($, "#same-name") === "abcd", names($, "#same-name"));
+    }],
+    ["a binder named like the state is the binder", ({ $ }) => {
+      assert(names($, "#binder") === "abcd", names($, "#binder"));
+    }],
+    ["a case variable next to the state", ({ $ }) => {
+      assert(names($, "#case") === "11121314", names($, "#case"));
+      click($("#rename"));
+      assert(names($, "#case") === "12131415", names($, "#case"));
+    }],
+    ["a row that swapped its root still moves and leaves", ({ $ }) => {
+      for (const [id, want] of [["#flip", "abcd"], ["#rotate", "bcda"], ["#flip", "bcda"], ["#far", "acdb"], ["#near", "adcb"]]) {
+        click($(id));
+        assert(names($, "#faces") === want && names($, "#keyed") === want, `${id}: ${names($, "#faces")}`);
+      }
+    }],
+    ["neighbours swap in one move, others in two", ({ $, app }) => {
+      const ops = (id) => { const o0 = app.stats.opCount; click($(id)); return app.stats.opCount - o0; };
+      const near = ops("#near"), far = ops("#far");
+      assert(names($, "#keyed") === "bcda" && far - near === 2, `${names($, "#keyed")}: ${near} and ${far} ops`);
+    }],
+    ["a new class keeps class:x", ({ $ }) => {
+      click($("#cls"));
+      for (const id of ["#first", "#last"])
+        assert($(id).classList.contains("ab") && $(id).classList.contains("done"), `${id}: ${$(id).className}`);
+    }],
+    ["a click on a row that is gone does not reach the new one", ({ $ }) => {
+      click($("#page").querySelector("button"));
+      assert(text($("#hits")) === "", `hit ${text($("#hits"))}`);
+    }],
+  ]);
+});

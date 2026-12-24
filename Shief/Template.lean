@@ -6,7 +6,7 @@ inductive Kind where
   | list
 
 inductive Node (h : Type) where
-  | el (tag : String) (attrs : Array (String × String)) (holes : Array h) (kids : Array (Node h))
+  | el (ref : Lean.Syntax) (tag : String) (attrs : Array (String × String)) (holes : Array h) (kids : Array (Node h))
   | str (s : String)
   | hole (h : h)
 
@@ -25,7 +25,8 @@ structure Shape (h : Type) where
 
 def esc (s : String) : String :=
   s.foldl (init := "") fun acc c => match c with
-    | '&' => acc ++ "&amp;" | '<' => acc ++ "&lt;" | '"' => acc ++ "&quot;" | c => acc.push c
+    | '&' => acc ++ "&amp;" | '<' => acc ++ "&lt;" | '"' => acc ++ "&quot;"
+    | c => if c < ' ' && c != '\n' && c != '\t' then acc ++ s!"&#{c.toNat};" else acc.push c
 
 def voidTags : List String :=
   ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
@@ -33,6 +34,10 @@ def voidTags : List String :=
 def svgTags : List String :=
   ["g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "defs", "use",
    "marker", "foreignObject", "clipPath", "linearGradient", "radialGradient", "stop", "pattern", "mask", "symbol", "image"]
+
+def Node.isEmpty {h : Type} : Node h → Bool
+  | .str s => s.isEmpty
+  | _ => false
 
 namespace Shape
 variable {h : Type} (kind : h → Kind)
@@ -67,15 +72,17 @@ partial def walk (first top : Bool) : Node h → Shape h → Shape h
       let a := if top then { a with links := a.links.push k } else a
       (a.add kind a.pre x).node "<!---->" false
     | .on _ => a
-  | .el tag attrs holes kids, a => Id.run do
+  | .el _ tag attrs holes kids, a => Id.run do
     let me := a.pre
     let mut a := a.node ("<" ++ tag) false
     if first then a := (a.slot me).1
     for (k, v) in attrs do a := { a with html := a.html ++ " " ++ k ++ "=\"" ++ esc v ++ "\"" }
     for x in holes do a := a.add kind me x
     a := { a with html := a.html ++ ">" }
-    if voidTags.contains tag then return a
-    let kids := kids.filter (fun | .str s => !s.isEmpty | _ => true)
+    if voidTags.contains tag.toLower then return a
+    let kids := kids.filter (!·.isEmpty)
+    if ["pre", "listing", "textarea"].contains tag.toLower then
+      if let some (Node.str s) := kids[0]? then if s.startsWith "\n" then a := { a with html := a.html ++ "\n" }
     let tailList : Option h := match kids.back? with
       | some (.hole x) => match kind x with | .list => some x | _ => none
       | _ => none
@@ -96,14 +103,14 @@ def Node.isRegion {h : Type} (kind : h → Kind) : Node h → Bool
   | _ => false
 
 def Node.shape {h : Type} (kind : h → Kind) (kids : Array (Node h)) (inSvg : Bool := false) : Shape h :=
-  let kids := kids.filter (fun | .str s => !s.isEmpty | _ => true)
+  let kids := kids.filter (!·.isEmpty)
   match kids with
-  | #[n@(.el tag ..)] => { Shape.walk kind true false n {} with svg := (inSvg && tag != "svg") || svgTags.contains tag }
+  | #[n@(.el _ tag ..)] => { Shape.walk kind true false n {} with svg := (inSvg && tag != "svg") || svgTags.contains tag }
   | _ =>
     let lead := (kids[0]?.map (·.isRegion kind)).getD true
     let a : Shape h := if lead then (({} : Shape h).slot 0).1.node "<!---->" false else {}
     let a := kids.zipIdx.foldl (init := a) fun a (n, i) => Shape.walk kind (i == 0 && !lead) true n a
-    { a with svg := inSvg || kids.any fun | .el tag .. => svgTags.contains tag | _ => false }
+    { a with svg := inSvg || kids.any fun | .el _ tag .. => svgTags.contains tag | _ => false }
 
 end Shief.Template
 

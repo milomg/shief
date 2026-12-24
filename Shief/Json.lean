@@ -29,21 +29,9 @@ private def escapeStr (s : String) : String :=
       else acc.push c) ""
   "\"" ++ inner ++ "\""
 
-private def renderNum (f : Float) : String :=
-  if f.isNaN || f.isInf then "null"
-  else
-    let s := toString f
-    if s.endsWith ".000000" then (s.dropEnd 7).toString
-    else if s.contains '.' then
-      let bs := s.toUTF8
-      let rec trim (n : Nat) : Nat :=
-        match n with
-        | 0 => 0
-        | k + 1 =>
-          let b := if h : k < bs.size then bs[k] else 0
-          if b == 0x30 then trim k else if b == 0x2E then k else k + 1
-      (String.fromUTF8? (bs.extract 0 (trim bs.size))).getD s
-    else s
+@[extern "shief_float_repr"] private opaque floatRepr (f : Float) : String
+
+private def renderNum (f : Float) : String := if f.isNaN || f.isInf then "null" else floatRepr f
 
 private def joinArr {α : Type} (openS closeS : String) (xs : Array α) (f : α → String) : String :=
   let rec go (i : Nat) (acc : String) : String :=
@@ -75,11 +63,15 @@ def arr? : Json → Option (Array Json) | .arr xs => some xs | _ => none
 def obj? : Json → Option (Array (String × Json)) | .obj fs => some fs | _ => none
 
 def u32? : Json → Option UInt32
-  | .num n => if n >= 0.0 && n <= 4294967295.0 then some n.toUInt32 else none
+  | .num n => let k := n.toUInt32; if k.toFloat == n then some k else none
   | _ => none
 
 def i32? : Json → Option Int32
-  | .num n => some n.toInt32
+  | .num n => let k := n.toInt32; if k.toFloat == n then some k else none
+  | _ => none
+
+def nat? : Json → Option Nat
+  | .num n => let k := n.toUInt64; if k.toFloat == n && k ≤ 9007199254740992 then some k.toNat else none
   | _ => none
 
 private inductive R where
@@ -291,12 +283,12 @@ instance : ToJson Bool := ⟨Json.bool⟩
 instance : FromJson Bool := ⟨fun j => match j with | .bool b => .ok b | _ => .error "expected bool"⟩
 instance : ToJson Float := ⟨Json.num⟩
 instance : FromJson Float := ⟨fun j => match j with | .num n => .ok n | _ => .error "expected number"⟩
-instance : ToJson UInt32 := ⟨fun n => Json.num (Float.ofNat n.toNat)⟩
+instance : ToJson UInt32 := ⟨fun n => Json.num n.toFloat⟩
 instance : FromJson UInt32 := ⟨fun j => match j.u32? with | some n => .ok n | none => .error "expected UInt32"⟩
-instance : ToJson Int32 := ⟨fun n => Json.num (if n < 0 then -(Float.ofNat (-n).toInt.toNat) else Float.ofNat n.toInt.toNat)⟩
+instance : ToJson Int32 := ⟨fun n => Json.num n.toFloat⟩
 instance : FromJson Int32 := ⟨fun j => match j.i32? with | some n => .ok n | none => .error "expected Int32"⟩
 instance : ToJson Nat := ⟨fun n => Json.num (Float.ofNat n)⟩
-instance : FromJson Nat := ⟨fun j => match j.u32? with | some n => .ok n.toNat | none => .error "expected Nat"⟩
+instance : FromJson Nat := ⟨fun j => match j.nat? with | some n => .ok n | none => .error "expected Nat"⟩
 instance {α : Type} [ToJson α] : ToJson (Option α) := ⟨fun | none => .null | some a => ToJson.toJson a⟩
 instance {α : Type} [FromJson α] : FromJson (Option α) := ⟨fun
   | .null => .ok none

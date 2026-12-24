@@ -34,6 +34,7 @@ end Counter
 
 - **Control flow:** `<For each={s.rows} key={r.id} as=r>…</For>` renders keyed lists using a longest increasing subsequence to minimize DOM moves. Omit `key` to diff by position. `<Show when>` and `<Match on><Case pat>` toggle regions.
 - **Fragments:** Views, list rows, `<Show>` bodies, and `<Case>` arms can return any sequence of sibling nodes—or nothing—without a wrapper element.
+- **Nesting:** `html!` rejects nesting that the browser's HTML parser would rewrite, such as `<table><tr>` without a `<tbody>` or a `<div>` in a `<p>`. Each view, list row, `<Show>` body, and `<Case>` arm is parsed on its own.
 - **Sub-views:** `<Mount view={v} state={e} msg={f}/>` projects a view onto part of the state and wraps its messages. Stateless views are plain Lean functions.
 - **Components:** A `Component` has its own `init`, `update`, and `view`, mounted with `<Mount component={c} props={e}/>`. Add `key={k}` to remount fresh when `k` changes. Local messages patch only that instance, `emit` forwards messages to the parent, and state moves or unmounts with its list row. An `App` is simply the root component.
 
@@ -72,6 +73,9 @@ lake exe shief dev --web examples/web
 
 # Run end-to-end tests on the mock DOM
 node test/run.mjs
+
+# Check the errors for bad nesting
+lake env lean test/Nesting.lean
 ```
 
 To run the same test suite in a real browser, open <http://127.0.0.1:8000/test/> and run `await testAll()` then `testText()` in the console.
@@ -90,6 +94,7 @@ await mount("/dist/bench.wasm", document.getElementById("main"));
 - [`Shief/Context.lean`](Shief/Context.lean), [`Shief/Table.lean`](Shief/Table.lean): contexts and structurally shared `Map`/`ZSet` tables
 - [`Shief/Js.lean`](Shief/Js.lean): dynamic `JsRef`/`JsVal` bridge
 - [`Shief/Html.lean`](Shief/Html.lean): compile-time `html!` macro
+- [`Shief/Nesting.lean`](Shief/Nesting.lean): nesting rules `html!` checks, from the HTML parsing spec
 - [`Shief/Std.lean`](Shief/Std.lean): standard host calls, directives, and event readers
 - [`ShiefTools/`](ShiefTools/): WASM builder (`shief build`) and embeddable dev server (`shief dev`)
 - [`web/`](web/): js browser runtime ([`shief-host.js`](web/shief-host.js), [`shief-std.js`](web/shief-std.js), [`shief-dev-client.js`](web/shief-dev-client.js))
