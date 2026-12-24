@@ -3,6 +3,15 @@ import * as std from "./shief-std.js";
 const REPLY = 0x80000000;
 const EMPTY = Object.freeze([]);
 const noop = () => {};
+const SPEC_TOKS = {
+  1: '<button type="button" class="', 2: '<div class="', 3: '<span class="', 4: ' class="',
+  5: '</div>', 6: '</span>', 7: '</button>', 8: '<!---->',
+  11: 'aria-label="', 12: 'aria-', 14: 'keydown.', 15: 'click.stop',
+  16: 'click', 17: 'disabled', 18: 'type="text"', 19: 'placeholder="',
+  20: 'style="', 21: 'data-', 22: 'role="', 23: 'tabindex="', 24: 'title="', 25: 'prevent',
+  26: '<span>', 27: ',2,className', 28: 'keydown', 29: '<input ',
+};
+const expandSpec = (s) => s.replace(/[\x01-\x08\x0b\x0c\x0e-\x1d]/g, (c) => SPEC_TOKS[c.charCodeAt(0)]);
 
 export async function mount(wasmSource, rootEl, options = {}) {
   const doc = options.document ?? globalThis.document;
@@ -171,24 +180,27 @@ export async function mount(wasmSource, rootEl, options = {}) {
         count++;
         switch (op) {
           case 1: { // DEFINE id spec ("svg\x1fneed\x1fevents\x1fbinds\x1fhtml")
-            const id = rd(), spec = rs();
+            const id = rd(), spec = expandSpec(rs());
             let p = 0;
             const part = () => { const q = spec.indexOf("\x1f", p); const s = spec.slice(p, q); p = q + 1; return s; };
             const svg = part() === "1";
             const needStr = part(), need = needStr === "" ? [] : needStr.split(",").map(Number);
             const evStr = part(), evs = [];
-            if (evStr !== "") for (const entry of evStr.split("\x1e")) {
-              const c1 = entry.indexOf(","), c2 = entry.indexOf(",", c1 + 1);
-              const slot = Number(entry.slice(0, c1)), [type, ...mods] = entry.slice(c1 + 1, c2).split("."), h = Number(entry.slice(c2 + 1));
-              const keyName = mods.find((m) => m !== "stop" && m !== "prevent");
-              const hf = h | (mods.includes("stop") ? 1 << 30 : 0) | (mods.includes("prevent") ? 1 << 29 : 0);
-              const item = keyName === undefined ? hf : { h: hf, key: keyName.toLowerCase() };
-              const key = "$" + type;
-              let at = 0;
-              while (at < evs.length && (evs[at] !== slot || evs[at + 1] !== key)) at += 3;
-              if (at === evs.length) evs.push(slot, key, item);
-              else evs[at + 2] = [evs[at + 2], item].flat();
-              listen(type);
+            if (evStr !== "") {
+              let h = 0;
+              for (const entry of evStr.split("\x1e")) {
+                const c1 = entry.indexOf(",");
+                const slot = Number(entry.slice(0, c1)), [type, ...mods] = entry.slice(c1 + 1).split(".");
+                const keyName = mods.find((m) => m !== "stop" && m !== "prevent");
+                const hf = (h++) | (mods.includes("stop") ? 1 << 30 : 0) | (mods.includes("prevent") ? 1 << 29 : 0);
+                const item = keyName === undefined ? hf : { h: hf, key: keyName.toLowerCase() };
+                const key = "$" + type;
+                let at = 0;
+                while (at < evs.length && (evs[at] !== slot || evs[at + 1] !== key)) at += 3;
+                if (at === evs.length) evs.push(slot, key, item);
+                else evs[at + 2] = [evs[at + 2], item].flat();
+                listen(type);
+              }
             }
             const bindStr = part(), binds = [], uses = [];
             if (bindStr !== "") for (const entry of bindStr.split("\x1e")) {

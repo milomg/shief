@@ -20,47 +20,81 @@ instance (priority := low) {α : Type} [PropsEq α] : Table α Unit α where
   get v _ := v
   diff a b := if PropsEq.eq a b then #[] else #[()]
 
-@[inline] private def hashOf {κ : Type} [Hashable κ] (k : κ) : Nat := ((hash k).toUInt32 &&& 0x3FFF_FFFF).toNat
+@[inline] private def hashOf {κ : Type} [Hashable κ] (k : κ) : UInt32 := (hash k).toUInt32 &&& 0x3FFF_FFFF
 
-private abbrev whole : Nat := 0x4000_0000
+private partial def nextPow2 (n : Nat) (p : Nat := 8) : Nat :=
+  if p >= n then p else nextPow2 n (p * 2)
 
 private structure SourceState (α : Type) where
-  value : α
-  prev  : Option α := none
-  fresh : Array (IO.Ref Reader) := #[]
-  rows  : Array (Array (IO.Ref Reader)) := #[]
+  value     : α
+  prev      : Option α := none
+  fresh     : Array (IO.Ref Reader) := #[]
+  rows      : Array (Array (IO.Ref Reader)) := #[]
+  whole     : Array (IO.Ref Reader) := #[]
+  total     : Nat := 0
+  dead      : Nat := 0
+  wholeDead : Nat := 0
 
 private abbrev Source (α : Type) := IO.Ref (SourceState α)
 
 namespace Source
 variable {α : Type}
 
-@[nospecialize] private def addReader (src : Source α) (hash : Nat) (wake : BaseIO Unit) : BaseIO (IO.Ref Reader) := do
-  let r ← IO.mkRef { hash := hash.toUInt32, wake }
+private def compactReaders (xs : Array (IO.Ref Reader)) : BaseIO (Array (IO.Ref Reader)) :=
+  if xs.size ≥ 16 && xs.size &&& (xs.size - 1) == 0 then
+    xs.filterM fun r => return (← r.get).live
+  else pure xs
+
+@[nospecialize] private def addReader (src : Source α) (hash : UInt32) (wake : BaseIO Unit) : BaseIO (IO.Ref Reader) := do
+  let r ← IO.mkRef { hash, wake }
   modifyRef src fun st => do
-    let { value, prev, fresh, rows } := st
-    let fresh ← if fresh.size ≥ 16 && fresh.size &&& (fresh.size - 1) == 0 then
-      fresh.filterM fun r => return (← r.get).live else pure fresh
-    return { value, prev, fresh := fresh.push r, rows }
+    let { value, prev, fresh, rows, whole, total, dead, wholeDead } := st
+    let fresh ← compactReaders fresh
+    return { value, prev, fresh := fresh.push r, rows, whole, total := total + 1, dead, wholeDead }
   return r
 
-@[nospecialize] private def indexFresh (fresh : Array (IO.Ref Reader)) (rows : Array (Array (IO.Ref Reader))) :
-    BaseIO (Array (Array (IO.Ref Reader))) := do
-  let mut us := fresh
-  let mut rows := rows
-  if rows.foldl (· + ·.size) us.size > 8 * rows.size then
-    us := if rows.isEmpty then us else rows.flatten ++ us
-    rows := Array.replicate (us.size / 4 + 1) #[]
-  for r in us do
-    let e ← r.get
-    if e.live then rows := rows.modify (e.hash.toNat % rows.size) (·.push r)
-  return rows
+@[nospecialize] private def addWhole (src : Source α) (wake : BaseIO Unit) : BaseIO (IO.Ref Reader) := do
+  let r ← IO.mkRef { hash := 0, wake }
+  modifyRef src fun st => do
+    let { value, prev, fresh, rows, whole, total, dead, wholeDead } := st
+    let whole ← compactReaders whole
+    return { value, prev, fresh, rows, whole := whole.push r, total, dead, wholeDead }
+  return r
+
+@[nospecialize] private def indexFresh (fresh : Array (IO.Ref Reader)) (rows : Array (Array (IO.Ref Reader)))
+    (total dead : Nat) : BaseIO (Array (Array (IO.Ref Reader)) × Nat × Nat) := do
+  if rows.isEmpty || total > rows.size || (dead ≥ 64 && dead * 2 ≥ total) then
+    let mut us : Array (IO.Ref Reader) := Array.mkEmpty (total - min total dead)
+    for bucket in rows do
+      for r in bucket do
+        if (← r.get).live then us := us.push r
+    for r in fresh do
+      if (← r.get).live then us := us.push r
+    let n := us.size
+    if n == 0 then return (#[], 0, 0)
+    let cap := nextPow2 (n + n / 2)
+    let mask := cap - 1
+    let mut out := Array.replicate cap #[]
+    for r in us do
+      let e ← r.get
+      out := out.modify (e.hash.toNat &&& mask) (·.push r)
+    return (out, n, 0)
+  else
+    let mask := rows.size - 1
+    let mut out := rows
+    for r in fresh do
+      let e ← r.get
+      if e.live then out := out.modify (e.hash.toNat &&& mask) (·.push r)
+    return (out, total, dead)
 
 @[nospecialize] private def tellRows (rows : @& Array (Array (IO.Ref Reader))) (h : UInt32) : BaseIO Unit := do
-  if rows.isEmpty then return
-  for r in (rows[h.toNat % rows.size]?).getD #[] do
-    let r ← r.get
-    if r.hash == h then r.wake
+  let n := rows.size
+  if n == 0 then return
+  let idx := h.toNat &&& (n - 1)
+  if hlt : idx < n then
+    for r in rows[idx] do
+      let r ← r.get
+      if r.hash == h then r.wake
 
 end Source
 
@@ -91,35 +125,46 @@ variable {α π σ χ ν κ β : Type}
 def new (default : α) : BaseIO (Context α) := do
   return ⟨← nextCall.modifyGet fun n => (n, n + 1), default, ← IO.mkRef none⟩
 
-@[nospecialize] private def follow [WithState χ σ] [WithProps χ π] [PropsEq β]
-    (k : Context α) («at» : π → Nat) (get : α → π → β) (set : β → σ → σ) : Wire χ ν :=
+@[nospecialize] def take [WithState χ σ] [WithProps χ π] [Table α κ β] [Hashable κ] [PropsEq β]
+    (k : Context α) (key : π → κ) (set : β → σ → σ) : Wire χ ν :=
   .one fun env wake (x, hs) => do
     let some src ← (env.findRev? (·.1 == k.id)).bindM fun (_, put) => do put; k.found.swap none
-      | return (WithState.modify (set (get k.default (WithProps.props x))) x, hs)
-    let p := WithProps.props x
-    let b := get (← src.get).value p
-    let cell ← IO.mkRef (b, ← Source.addReader src («at» p) wake)
+      | return (WithState.modify (set (Table.get k.default (key (WithProps.props x)))) x, hs)
+    let kv := key (WithProps.props x)
+    let b := Table.get (← src.get).value kv
+    let seen ← IO.mkRef b
+    let rRef ← IO.mkRef (← Source.addReader src (hashOf kv) wake)
     let pull x := do
-      let p := WithProps.props x
-      let (seen, r0) ← cell.get
-      let h := («at» p).toUInt32
-      let moved := h != (← r0.get).hash
-      let r ← if moved then Source.addReader src («at» p) (← r0.swap .gone).wake else pure r0
-      let b := get (← src.get).value p
-      if PropsEq.eq b seen then
-        if moved then cell.set (seen, r)
-        return x
-      cell.set (b, r)
+      let kv := key (WithProps.props x)
+      let r0 ← rRef.get
+      let h := hashOf kv
+      if h != (← r0.get).hash then
+        rRef.set (← Source.addReader src h (← r0.swap .gone).wake)
+        src.modify fun st => { st with dead := st.dead + 1 }
+      let b := Table.get (← src.get).value kv
+      if PropsEq.eq b (← seen.get) then return x
+      seen.set b
       return WithState.modify (set b) x
-    return (WithState.modify (set b) x, (hs.onPull pull).onStop fun _ _ => do (← cell.get).2.set .gone)
+    return (WithState.modify (set b) x, (hs.onPull pull).onStop fun _ _ => do
+      (← rRef.get).set .gone
+      src.modify fun st => { st with dead := st.dead + 1 })
 
-@[inline] def take [WithState χ σ] [WithProps χ π] [Table α κ β] [Hashable κ] [PropsEq β]
-    (k : Context α) (key : π → κ) (set : β → σ → σ) : Wire χ ν :=
-  k.follow (fun p => hashOf (key p)) (fun v p => Table.get v (key p)) set
-
-@[inline] def read [WithState χ σ] [WithProps χ π] [PropsEq α]
+@[nospecialize] def read [WithState χ σ] [PropsEq α]
     (k : Context α) (set : α → σ → σ) : Wire χ ν :=
-  k.follow (fun _ => whole) (fun v _ => v) set
+  .one fun env wake (x, hs) => do
+    let some src ← (env.findRev? (·.1 == k.id)).bindM fun (_, put) => do put; k.found.swap none
+      | return (WithState.modify (set k.default) x, hs)
+    let b := (← src.get).value
+    let seen ← IO.mkRef b
+    let r ← Source.addWhole src wake
+    let pull x := do
+      let b := (← src.get).value
+      if PropsEq.eq b (← seen.get) then return x
+      seen.set b
+      return WithState.modify (set b) x
+    return (WithState.modify (set b) x, (hs.onPull pull).onStop fun _ _ => do
+      r.set .gone
+      src.modify fun st => { st with wholeDead := st.wholeDead + 1 })
 
 @[nospecialize] def provide [Table α κ β] [Hashable κ] (k : Context α) (value : χ → α) : Wire χ ν :=
   .one fun _ _ (x, hs) => do
@@ -128,26 +173,38 @@ def new (default : α) : BaseIO (Context α) := do
     let push x := do
       let v := value x
       modifyRef src fun st => do
-        let { value := old, prev, fresh, rows } := st
-        if same old v then return { value := old, prev, fresh, rows }
-        if fresh.isEmpty && rows.isEmpty then return { value := v, prev := none, fresh, rows }
-        let rows ← if fresh.isEmpty then pure rows else Source.indexFresh fresh rows
+        let { value := old, prev, fresh, rows, whole, total, dead, wholeDead } := st
+        if same old v then return { value := old, prev, fresh, rows, whole, total, dead, wholeDead }
+        let (whole, wholeDead) ←
+          if !whole.isEmpty && wholeDead > 0 then
+            pure (← whole.filterM (fun r => return (← r.get).live), 0)
+          else pure (whole, wholeDead)
+        if fresh.isEmpty && rows.isEmpty && whole.isEmpty then
+          return { value := v, prev := none, fresh, rows, whole, total, dead, wholeDead }
+        let (rows, total, dead) ←
+          if !fresh.isEmpty || (dead ≥ 64 && dead * 2 ≥ total) then
+            Source.indexFresh fresh rows total dead
+          else pure (rows, total, dead)
         let prev := match prev with | some p => some p | none => some old
-        return { value := v, prev, fresh := #[], rows }
+        return { value := v, prev, fresh := #[], rows, whole, total, dead, wholeDead }
     let tell := do
       if (← src.get).prev.isNone then return
-      let (old?, cur, rows) ← src.modifyGet fun st =>
+      let (old?, cur, rows, whole) ← src.modifyGet fun st =>
         match st.prev with
-        | none => ((none, st.value, #[]), st)
+        | none => ((none, st.value, #[], #[]), st)
         | some old =>
-          let { value, fresh, rows, .. } := st
-          ((some old, value, rows), { value, prev := none, fresh, rows })
+          let { value, fresh, rows, whole, total, dead, wholeDead, .. } := st
+          ((some old, value, rows, whole), { value, prev := none, fresh, rows, whole, total, dead, wholeDead })
       if let some old := old? then
         if same old cur then return
+        if rows.isEmpty && whole.isEmpty then return
         let keys := Table.diff old cur
         unless keys.isEmpty do
-          for k in keys do Source.tellRows rows (hashOf k).toUInt32
-          Source.tellRows rows whole.toUInt32
+          unless rows.isEmpty do
+            for k in keys do Source.tellRows rows (hashOf k)
+          for r in whole do
+            let e ← r.get
+            if e.live then e.wake
     return (x, (hs.onBefore fun _ _ new => do push new; return new).onAfter fun _ _ _ _ => tell)
 
 end Context

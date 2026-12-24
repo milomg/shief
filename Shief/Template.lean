@@ -15,10 +15,9 @@ instance {h : Type} : Inhabited (Node h) := ⟨.str ""⟩
 structure Shape (h : Type) where
   html   : String := ""
   need   : Array UInt32 := #[]
-  events : Array (UInt32 × String × UInt32) := #[]
+  events : Array (UInt32 × String) := #[]
   holes  : Array (UInt32 × h) := #[]
   pre    : UInt32 := 0
-  ons    : UInt32 := 0
   afterText : Bool := false
   svg    : Bool := false
   parents : Array UInt32 := #[]
@@ -46,7 +45,7 @@ def add (a : Shape h) (pre : UInt32) (x : h) : Shape h :=
   let (a, k) := a.slot pre
   let a := { a with holes := a.holes.push (k, x) }
   match kind x with
-  | .on ev => { a with events := a.events.push (k, ev, a.ons), ons := a.ons + 1 }
+  | .on ev => { a with events := a.events.push (k, ev) }
   | _ => a
 
 def sep (a : Shape h) : Shape h :=

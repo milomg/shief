@@ -145,10 +145,20 @@ private inductive Slot (κ ν : Type) where
 
 private structure Sub (κ ν : Type) where
   key   : κ
+  hash  : UInt32
   id    : UInt32
   reply : Option (Ev → Option ν)
 
-@[nospecialize] def each {α κ : Type} [PropsEq κ] (items : χ → Array α) (key : α → κ) (make : α → Call ν) : Wire χ ν :=
+private partial def probeKey {κ : Type} (eq : @& (κ → κ → Bool)) (tab hs : @& UInt32Array)
+    (keyAt : @& (Nat → Option κ)) (mask h : UInt32) (k : @& κ) (p : UInt32) : Option Nat :=
+  let v := tab.uget p
+  if v == 0 then none
+  else
+    let i := (v - 1).toNat
+    if hs.uget (v - 1) == h && (keyAt i).any (eq · k) then some i
+    else probeKey eq tab hs keyAt mask h k ((p + 1) &&& mask)
+
+@[nospecialize] def each {α κ : Type} [PropsEq κ] [Hashable κ] (items : χ → Array α) (key : α → κ) (make : α → Call ν) : Wire χ ν :=
   .one fun _ _ (x, hs) => do
     let seen ← IO.mkRef (#[] : Array α)
     let active ← IO.mkRef (#[] : Array (Sub κ ν))
@@ -157,15 +167,44 @@ private structure Sub (κ ν : Type) where
       if same (← seen.get) xs then return
       seen.set xs
       modifyRef active fun cur => do
-        let mut kept ← cur.filterM fun sub => do
-          if xs.any (fun a => PropsEq.eq (key a) sub.key) then return true
-          OpBuf.wireCancel sub.id
-          return false
+        if xs.isEmpty then
+          for sub in cur do OpBuf.wireCancel sub.id
+          return #[]
+        let n := xs.size
+        let mut ks := Array.mkEmpty n
+        let mut newH := UInt32Array.mkEmpty n.toUInt32
         for a in xs do
           let k := key a
-          unless kept.any (fun sub => PropsEq.eq sub.key k) do
-            let c := make a
-            kept := kept.push ⟨k, ← emitSub base c, c.reply⟩
+          ks := ks.push k
+          newH := newH.push (hash k).toUInt32
+        let newTab := newH.index
+        let newMask := newTab.size - 1
+        let ksAt := (ks[·]?)
+        let mut kept ← cur.filterM fun sub => do
+          if (probeKey PropsEq.eq newTab newH ksAt newMask sub.hash sub.key (sub.hash &&& newMask)).isSome then
+            return true
+          OpBuf.wireCancel sub.id
+          return false
+        let oldCount := kept.size
+        let (oldKs, oldH, oldTab, oldMask) :=
+          if oldCount == 0 then (#[], UInt32Array.mkEmpty 0, UInt32Array.mkEmpty 0, 0)
+          else Id.run do
+            let mut oks := Array.mkEmpty oldCount
+            let mut oh := UInt32Array.mkEmpty oldCount.toUInt32
+            for sub in kept do
+              oks := oks.push sub.key
+              oh := oh.push sub.hash
+            let ot := oh.index
+            return (oks, oh, ot, ot.size - 1)
+        let oldKeyAt := (oldKs[·]?)
+        for i in [:n] do
+          if hi : i < xs.size ∧ i < ks.size then
+            let k := ks[i]
+            let h := newH.uget i.toUInt32
+            if probeKey PropsEq.eq newTab newH ksAt newMask h k (h &&& newMask) == some i then
+              if oldCount == 0 || (probeKey PropsEq.eq oldTab oldH oldKeyAt oldMask h k (h &&& oldMask)).isNone then
+                let c := make xs[i]
+                kept := kept.push ⟨k, h, ← emitSub base c, c.reply⟩
         return kept
     let hs := hs.onMounted sync
       |>.onAfter (fun base _ _ n => sync base n)

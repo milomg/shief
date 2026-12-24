@@ -24,9 +24,9 @@ instance : Value Float := ⟨OpBuf.wireValF64⟩
 instance : Value Int32 := ⟨fun n => OpBuf.wireValF64 n.toFloat⟩
 instance : Value Int := ⟨fun n => OpBuf.wireValF64 n.toFloat⟩
 instance : Value Nat := ⟨fun n => if n < 0x100000000 then OpBuf.wireValU32 n.toUInt32 else OpBuf.wireValF64 n.toFloat⟩
-instance {α : Type} [Value α] : Value (Option α) := ⟨fun | none => u32 4 | some v => Value.write v⟩
+@[noinline] instance {α : Type} [Value α] : Value (Option α) := ⟨fun | none => u32 4 | some v => Value.write v⟩
 instance : Value Unit := ⟨fun _ => u32 4⟩
-instance {α : Type} [Value α] : Value (Array α) := ⟨fun xs => do u32 6; u32 xs.size.toUInt32; xs.forM Value.write⟩
+@[noinline] instance {α : Type} [Value α] : Value (Array α) := ⟨fun xs => do u32 6; u32 xs.size.toUInt32; xs.forM Value.write⟩
 
 inductive Arg where
   | str (s : String)
@@ -73,7 +73,7 @@ def str (e : Ev) (i : Nat) : String := Arg.strAt e.detail i
 def num (e : Ev) (i : Nat) : Float := Arg.numAt e.detail i
 end Ev
 
-@[inline] def patchBind {α : Type} [Value α] (bind : UInt32) (v : α) : BaseIO Unit := do
+@[noinline, nospecialize] def patchBind {α : Type} [Value α] (bind : UInt32) (v : α) : BaseIO Unit := do
   OpBuf.wireSet bind; Value.write v
 
 private opaque LivePointed (σ μ : Type) : NonemptyType
@@ -120,14 +120,38 @@ def Erased (σ μ : Type) := NodeId → Nat → σ → BaseIO (Live σ μ)
 
 def Spec (_σ _μ τ : Type) := BaseIO τ
 
+@[inline] instance {σ μ : Type} : Monad (Spec σ μ) where
+  pure a := (Pure.pure a : BaseIO _)
+  bind x f := (Bind.bind (x : BaseIO _) (fun a => (f a : BaseIO _)) : BaseIO _)
+
+private unsafe def emptyCacheImpl : NonScalar := unsafeCast ()
+
+@[implemented_by emptyCacheImpl, inline]
+private opaque emptyCache : NonScalar
+
 structure View (σ μ : Type) where
-  spec     : String
-  nodes    : UInt32
-  hasUses  : Bool := false
-  mount    : Option (σ → BaseIO Unit) := none
-  patch    : Option (σ → σ → BaseIO Unit) := none
-  handlers : Array (σ → Ev → Option μ) := #[]
-  lists    : Array (Nat × Spec σ μ (Erased σ μ)) := #[]
+  spec         : String
+  nodes        : UInt32
+  hasUses      : Bool := false
+  mount        : Option (σ → BaseIO NonScalar) := none
+  patch        : Option (NonScalar → σ → σ → BaseIO NonScalar) := none
+  onEvent      : Option (UInt32 → σ → Ev → Option μ) := none
+  compileHoles : Option (Spec σ μ (Array (Nat × Erased σ μ))) := none
+
+private unsafe def View.makeImpl {σ μ γ : Type} (spec : String) (nodes : UInt32) (hasUses : Bool)
+    (mount : Option (σ → BaseIO γ)) (patch : Option (γ → σ → σ → BaseIO γ))
+    (onEvent : Option (UInt32 → σ → Ev → Option μ)) (compileHoles : Option (Spec σ μ (Array (Nat × Erased σ μ)))) : View σ μ :=
+  { spec, nodes, hasUses, mount := unsafeCast mount, patch := unsafeCast patch, onEvent, compileHoles }
+
+@[implemented_by View.makeImpl, nospecialize]
+def View.make {σ μ γ : Type} (spec : String) (nodes : UInt32) (hasUses : Bool)
+    (_mount : Option (σ → BaseIO γ)) (_patch : Option (γ → σ → σ → BaseIO γ))
+    (onEvent : Option (UInt32 → σ → Ev → Option μ)) (compileHoles : Option (Spec σ μ (Array (Nat × Erased σ μ)))) : View σ μ :=
+  { spec, nodes, hasUses, onEvent, compileHoles }
+
+@[noinline, nospecialize] def pushHole {σ μ : Type} (hs : Array (Nat × Erased σ μ)) (k : Nat)
+    (h : Spec σ μ (Erased σ μ)) : Spec σ μ (Array (Nat × Erased σ μ)) := show BaseIO _ from do
+  return hs.push (k, ← h)
 
 instance {σ μ : Type} : Inhabited (View σ μ) :=
   ⟨{ spec := "0\x1f0\x1f\x1f\x1f<!---->", nodes := 1 }⟩
@@ -142,8 +166,7 @@ initialize nextTpl : IO.Ref UInt32 ← IO.mkRef 0
 def compile {σ μ : Type} (v : View σ μ) : BaseIO (Tpl σ μ) := do
   let id ← nextTpl.modifyGet fun n => (n, n + 1)
   op 1; u32 id; str v.spec
-  let mut holes := Array.mkEmpty v.lists.size
-  for (k, hole) in v.lists do holes := holes.push (k, ← show BaseIO _ from hole)
+  let holes ← match v.compileHoles with | some f => show BaseIO _ from f | none => pure #[]
   return { id, view := v, holes }
 
 @[extern "shief_ptr_eq"] opaque same {α : Type} (a b : @& α) : Bool
@@ -155,7 +178,7 @@ class PropsEq (α : Type) where
 @[inline] instance (priority := default) {α : Type} [BEq α] : PropsEq α := ⟨fun a b => same a b || a == b⟩
 @[inline] instance (priority := high) {α β : Type} [PropsEq α] [PropsEq β] : PropsEq (α × β) :=
   ⟨fun a b => same a b || (PropsEq.eq a.1 b.1 && PropsEq.eq a.2 b.2)⟩
-@[inline] instance (priority := high) {α : Type} [PropsEq α] : PropsEq (Option α) :=
+@[noinline] instance (priority := high) {α : Type} [PropsEq α] : PropsEq (Option α) :=
   ⟨fun a b => same a b || match a, b with | some a, some b => PropsEq.eq a b | none, none => true | _, _ => false⟩
 @[inline] instance (priority := high) : PropsEq Unit := ⟨fun _ _ => true⟩
 @[inline] instance (priority := high) : PropsEq UInt8 := ⟨(· == ·)⟩
@@ -167,10 +190,17 @@ class PropsEq (α : Type) where
 @[inline] instance (priority := high) : PropsEq Nat := ⟨(· == ·)⟩
 @[inline] instance (priority := high) : PropsEq Bool := ⟨(· == ·)⟩
 @[inline] instance (priority := high) : PropsEq Char := ⟨(· == ·)⟩
-@[inline] instance (priority := high) : PropsEq Float := ⟨(· == ·)⟩
+@[inline] instance (priority := high) : PropsEq Float := ⟨fun a b => a.toBits == b.toBits⟩
 @[inline] instance (priority := high) : PropsEq String := ⟨(· == ·)⟩
 
-@[inline] def PropsEq.on {α β : Type} [PropsEq β] (f : α → β) (o n : α) : Bool := PropsEq.eq (f o) (f n)
+@[noinline, nospecialize] def patchIf {α : Type} [PropsEq α] [Value α] (bind : UInt32) (o n : α) : BaseIO Unit := do
+  if !PropsEq.eq o n then patchBind bind n
+
+@[noinline, nospecialize] def patchIfC {α : Type} [PropsEq α] [Value α] (bind : UInt32) (o n : α) : BaseIO Bool := do
+  if !PropsEq.eq o n then patchBind bind n; return true else return false
+
+@[noinline, nospecialize] def patchCache {α : Type} [PropsEq α] [Value α] (bind : UInt32) (o n : α) : BaseIO α := do
+  if !PropsEq.eq o n then patchBind bind n; return n else return o
 
 abbrev PARENT : Nat := 0x2000_0000
 abbrev LINK : Nat := 0x1000_0000
@@ -194,6 +224,7 @@ structure Inst (σ μ : Type) where
   base  : NodeId
   slot  : Nat
   last  : σ
+  vals  : NonScalar
   lists : Array (Live σ μ)
 
 namespace Inst
@@ -208,21 +239,23 @@ private partial def updateLists {σ μ : Type} (ls : Array (Live σ μ)) (s : σ
 @[noinline] def mount (t : @& Tpl σ μ) (s : σ) (place : NodeId) (slot tag : Nat) : BaseIO (Inst σ μ) := do
   let base ← OpBuf.allocNodesReuse t.view.nodes
   OpBuf.wireMount t.id base place.raw.toUInt32 slot.toUInt32 tag.toUInt32
-  if let some m := t.view.mount then m s
+  let vals ← match t.view.mount with | some m => m s | none => pure emptyCache
   let baseNat := base.toNat
-  if t.holes.isEmpty then return { base := ⟨baseNat⟩, slot, last := s, lists := #[] }
+  if t.holes.isEmpty then return { base := ⟨baseNat⟩, slot, last := s, vals, lists := #[] }
   let mut lists := Array.mkEmpty t.holes.size
   for (k, mountList) in t.holes do
     lists := lists.push (← mountList ⟨baseNat + k⟩ lists.size s)
-  return { base := ⟨baseNat⟩, slot, last := s, lists }
+  return { base := ⟨baseNat⟩, slot, last := s, vals, lists }
 
 @[noinline] private def updateBody (t : @& Tpl σ μ) (i : Inst σ μ) (s : σ) : BaseIO (Inst σ μ) := do
-  let { base, slot, last, lists } := i
-  if let some patch := t.view.patch then
-    OpBuf.patchTarget t.id base.raw.toUInt32
-    patch last s
+  let { base, slot, last, vals, lists } := i
+  let vals ← match t.view.patch with
+    | some patch =>
+      OpBuf.patchTarget t.id base.raw.toUInt32
+      patch vals last s
+    | none => pure vals
   let lists ← if lists.isEmpty then pure lists else updateLists lists s 0
-  return { base, slot, last := s, lists }
+  return { base, slot, last := s, vals, lists }
 
 @[inline] def update (t : @& Tpl σ μ) (i : Inst σ μ) (s : σ) : BaseIO (Inst σ μ) :=
   if same i.last s then pure i else updateBody t i s
@@ -239,7 +272,7 @@ private partial def updateLists {σ μ : Type} (ls : Array (Live σ μ)) (s : σ
   let tag ← In.levelTag
   let slot ← In.routeNext
   if slot == INVALID_ID then
-    return (t.view.handlers[tag.toNat]?).bind (· i.last ev)
+    return t.view.onEvent.bind (· tag i.last ev)
   match i.lists[tag.toNat]? with
   | some l => l.dispatch slot.toNat ev
   | none => return none
@@ -457,9 +490,29 @@ instance {κ τ ρ : Type} [Rooted ρ] : Rooted (Shown κ τ ρ) :=
     blank := some (r.first, ← once (show BaseIO τ from blank))
   }
 
-@[inline] def showing {σ μ τ ρ : Type} [Mount τ ρ σ μ] (cond : σ → Bool) (body : Spec σ μ τ) :
+@[nospecialize, noinline] def showing {σ μ τ ρ : Type} [Mount τ ρ σ μ] (cond : σ → Bool) (body : Spec σ μ τ) :
     Spec σ μ (Switch σ μ Nat τ ρ) :=
   switch (fun s => if cond s then 0 else 1) id #[body]
+
+@[nospecialize, noinline] def showHole {σ μ τ ρ : Type} [Mount τ ρ σ μ] (cond : σ → Bool) (body : Spec σ μ τ) :
+    Spec σ μ (Erased σ μ) :=
+  hole (showing cond body)
+
+@[nospecialize, noinline] def showView {σ μ : Type} (cond : σ → Bool) (body : Unit → View σ μ) :
+    Spec σ μ (Erased σ μ) :=
+  hole (showing cond (Tpl.lazy body))
+
+@[nospecialize, noinline] def switchViewHole {σ μ : Type} (pick : σ → Nat)
+    (arms : Array (Unit → View σ μ)) : Spec σ μ (Erased σ μ) :=
+  hole (switch pick id (arms.map Tpl.lazy))
+
+@[nospecialize, noinline] def switchErasedHole {σ μ : Type} (pick : σ → Nat)
+    (arms : Array (Spec σ μ (Erased σ μ))) : Spec σ μ (Erased σ μ) :=
+  hole (switch pick id arms)
+
+@[nospecialize, noinline] def keyedHole {σ μ κ τ ρ : Type} [PropsEq κ] [Mount τ ρ σ μ] (key : σ → κ)
+    (body : Spec σ μ τ) : Spec σ μ (Erased σ μ) :=
+  hole (switch key (fun _ => 0) #[body])
 
 @[inline] private def move (node before : NodeId) : BaseIO Unit :=
   OpBuf.wireMove node.raw.toUInt32 before.raw.toUInt32
@@ -733,7 +786,7 @@ instance {σ ω α β τ ρ μ : Type} :
     Mount (Each σ μ ω α β τ ρ) (Rows ω α ρ τ) σ μ :=
   ⟨Each.mount, Each.update, Each.dispatch, Each.dispose⟩
 
-@[inline] def keyBy {α κ : Type} [BEq κ] [Hashable κ] (key : α → κ) : (α → α → Bool) × (α → Nat) :=
+@[nospecialize, noinline] def keyBy {α κ : Type} [BEq κ] [Hashable κ] (key : α → κ) : (α → α → Bool) × (α → Nat) :=
   (fun a b => key a == key b, fun a => ((hash (key a)).toUInt32 &&& 0x3FFF_FFFF).toNat)
 
 @[nospecialize] def listWith {σ μ ω α β τ ρ : Type} [eqOuter : PropsEq ω] [eqItem : PropsEq α] [m : Mount τ ρ β μ] [r : Rooted ρ]
@@ -742,10 +795,28 @@ instance {σ ω α β τ ρ μ : Type} :
     Spec σ μ (Each σ μ ω α β τ ρ) := show BaseIO _ from
   return { items, outer, key, make, samePart, eqOuter, eqItem, m, r, row := ← once row }
 
-@[inline] def list {σ μ α τ ρ : Type} [PropsEq α] [Mount τ ρ α μ] [Rooted ρ]
+@[nospecialize, noinline] def list {σ μ α τ ρ : Type} [PropsEq α] [Mount τ ρ α μ] [Rooted ρ]
     (items : σ → Array α) (key : Option ((α → α → Bool) × (α → Nat))) (row : Spec α μ τ) :
     Spec σ μ (Each σ μ Unit α α τ ρ) :=
   listWith items key (fun _ => ()) (fun _ x => x) (fun _ _ _ _ => true) row
+
+@[nospecialize, noinline] def listHole {σ μ α τ ρ : Type} [PropsEq α] [Mount τ ρ α μ] [Rooted ρ]
+    (items : σ → Array α) (key : Option ((α → α → Bool) × (α → Nat))) (row : Spec α μ τ) : Spec σ μ (Erased σ μ) :=
+  hole (list items key row)
+
+@[nospecialize, noinline] def listViewHole {σ μ α : Type} [PropsEq α]
+    (items : σ → Array α) (key : Option ((α → α → Bool) × (α → Nat))) (row : Unit → View α μ) : Spec σ μ (Erased σ μ) :=
+  hole (list items key (Tpl.lazy row))
+
+@[nospecialize, noinline] def listWithHole {σ μ ω α β τ ρ : Type} [PropsEq ω] [PropsEq α] [Mount τ ρ β μ] [Rooted ρ]
+    (items : σ → Array α) (key : Option ((α → α → Bool) × (α → Nat))) (outer : σ → ω)
+    (make : ω → α → β) (samePart : ω → ω → α → α → Bool) (row : Spec β μ τ) : Spec σ μ (Erased σ μ) :=
+  hole (listWith items key outer make samePart row)
+
+@[nospecialize, noinline] def listWithViewHole {σ μ ω α β : Type} [PropsEq ω] [PropsEq α]
+    (items : σ → Array α) (key : Option ((α → α → Bool) × (α → Nat))) (outer : σ → ω)
+    (make : ω → α → β) (samePart : ω → ω → α → α → Bool) (row : Unit → View β μ) : Spec σ μ (Erased σ μ) :=
+  hole (listWith items key outer make samePart (Tpl.lazy row))
 
 initialize nextCall : IO.Ref Nat ← IO.mkRef 1
 
@@ -917,7 +988,7 @@ variable {π χ ν μ : Type} (cell : @& IO.Ref (Cell χ ν))
 @[noinline] private def mount (k : Machine π χ ν μ) (t : Tpl χ ν) (p : π) (place : NodeId) (slot tag : Nat) :
     BaseIO (Running π χ ν) := do
   let x := k.init p
-  let cell ← IO.mkRef { inst := ⟨NodeId.none, slot, x, #[]⟩ : Cell χ ν }
+  let cell ← IO.mkRef { inst := ⟨NodeId.none, slot, x, emptyCache, #[]⟩ : Cell χ ν }
   let outer ← ambient.get
   let (x, hooks) ← match k.on with
     | .empty => pure (x, none)
@@ -954,6 +1025,83 @@ instance {σ μ : Type} : IntoSpec (View σ μ) σ μ (Tpl σ μ) := ⟨Tpl.lazy
 instance {π σ ν μ : Type} [PropsEq π] : IntoSpec (Component π σ ν μ) π μ (Comp π (π × σ) ν μ) := ⟨Component.spec⟩
 instance {π χ ν μ : Type} : IntoSpec (Machine π χ ν μ) π μ (Comp π χ ν μ) := ⟨Machine.spec⟩
 instance {σ μ τ : Type} : IntoSpec (Spec σ μ τ) σ μ τ := ⟨fun f => show BaseIO _ from f ()⟩
+
+@[nospecialize, noinline] def mountMapped {σ μ σ' μ' α τ ρ : Type} [PropsEq σ'] [IntoSpec α σ' μ' τ] [Mount τ ρ σ' μ']
+    (state : σ → σ') (msg : μ' → μ) (target : Unit → α) : Spec σ μ (Mapped τ ρ σ' μ' σ μ) :=
+  mapped state msg (IntoSpec.toSpec target)
+
+@[nospecialize, noinline] def mountUnitSpec {σ μ α τ ρ : Type} [IntoSpec α Unit μ τ] [Mount τ ρ Unit μ]
+    (target : Unit → α) : Spec σ μ (Mapped τ ρ Unit μ σ μ) :=
+  mapped (fun _ => ()) id (IntoSpec.toSpec target)
+
+@[nospecialize, noinline] def mountHole {σ μ σ' μ' α τ ρ : Type} [PropsEq σ'] [IntoSpec α σ' μ' τ] [Mount τ ρ σ' μ']
+    (state : σ → σ') (msg : μ' → μ) (target : Unit → α) : Spec σ μ (Erased σ μ) :=
+  hole (mapped state msg (IntoSpec.toSpec target))
+
+@[nospecialize, noinline] def mountDirect {σ μ α τ ρ : Type} [IntoSpec α σ μ τ] [Mount τ ρ σ μ]
+    (target : Unit → α) : Spec σ μ (Erased σ μ) :=
+  hole (IntoSpec.toSpec target)
+
+@[nospecialize, noinline] def mountUnit {σ μ α τ ρ : Type} [IntoSpec α Unit μ τ] [Mount τ ρ Unit μ]
+    (target : Unit → α) : Spec σ μ (Erased σ μ) :=
+  hole (mapped (fun _ => ()) id (IntoSpec.toSpec target))
+
+@[nospecialize, noinline] def viewUnit {σ μ : Type} (v : Unit → View Unit μ) : Spec σ μ (Erased σ μ) :=
+  hole (mapped (fun _ => ()) id (Tpl.lazy v))
+
+@[nospecialize, noinline] def viewDirect {σ μ : Type} (v : Unit → View σ μ) : Spec σ μ (Erased σ μ) :=
+  hole (Tpl.lazy v)
+
+@[nospecialize, noinline] def viewHole {σ μ σ' μ' : Type} [PropsEq σ']
+    (state : σ → σ') (msg : μ' → μ) (v : Unit → View σ' μ') : Spec σ μ (Erased σ μ) :=
+  hole (mapped state msg (Tpl.lazy v))
+
+@[nospecialize, noinline] def viewHoleId {σ μ σ' : Type} [PropsEq σ']
+    (state : σ → σ') (v : Unit → View σ' μ) : Spec σ μ (Erased σ μ) :=
+  hole (mapped state id (Tpl.lazy v))
+
+@[nospecialize, noinline] def viewUnitSpec {σ μ : Type} (v : Unit → View Unit μ) :
+    Spec σ μ (Mapped (Tpl Unit μ) (Inst Unit μ) Unit μ σ μ) :=
+  mapped (fun _ => ()) id (Tpl.lazy v)
+
+@[nospecialize, noinline] def viewMapped {σ μ σ' μ' : Type} [PropsEq σ']
+    (state : σ → σ') (msg : μ' → μ) (v : Unit → View σ' μ') :
+    Spec σ μ (Mapped (Tpl σ' μ') (Inst σ' μ') σ' μ' σ μ) :=
+  mapped state msg (Tpl.lazy v)
+
+@[nospecialize, noinline] def viewMappedId {σ μ σ' : Type} [PropsEq σ']
+    (state : σ → σ') (v : Unit → View σ' μ) :
+    Spec σ μ (Mapped (Tpl σ' μ) (Inst σ' μ) σ' μ σ μ) :=
+  mapped state id (Tpl.lazy v)
+
+@[nospecialize, noinline] def compUnit {σ μ σc ν : Type} (c : Unit → Component Unit σc ν μ) : Spec σ μ (Erased σ μ) :=
+  hole (mapped (fun _ => ()) id (Component.spec c))
+
+@[nospecialize, noinline] def compDirect {σ μ σc ν : Type} [PropsEq σ]
+    (c : Unit → Component σ σc ν μ) : Spec σ μ (Erased σ μ) :=
+  hole (Component.spec c)
+
+@[nospecialize, noinline] def compHole {σ μ π σc ν μ' : Type} [PropsEq π]
+    (props : σ → π) (msg : μ' → μ) (c : Unit → Component π σc ν μ') : Spec σ μ (Erased σ μ) :=
+  hole (mapped props msg (Component.spec c))
+
+@[nospecialize, noinline] def compHoleId {σ μ π σc ν : Type} [PropsEq π]
+    (props : σ → π) (c : Unit → Component π σc ν μ) : Spec σ μ (Erased σ μ) :=
+  hole (mapped props id (Component.spec c))
+
+@[nospecialize, noinline] def compUnitSpec {σ μ σc ν : Type} (c : Unit → Component Unit σc ν μ) :
+    Spec σ μ (Mapped (Comp Unit (Unit × σc) ν μ) (Running Unit (Unit × σc) ν) Unit μ σ μ) :=
+  mapped (fun _ => ()) id (Component.spec c)
+
+@[nospecialize, noinline] def compMapped {σ μ π σc ν μ' : Type} [PropsEq π]
+    (props : σ → π) (msg : μ' → μ) (c : Unit → Component π σc ν μ') :
+    Spec σ μ (Mapped (Comp π (π × σc) ν μ') (Running π (π × σc) ν) π μ' σ μ) :=
+  mapped props msg (Component.spec c)
+
+@[nospecialize, noinline] def compMappedId {σ μ π σc ν : Type} [PropsEq π]
+    (props : σ → π) (c : Unit → Component π σc ν μ) :
+    Spec σ μ (Mapped (Comp π (π × σc) ν μ) (Running π (π × σc) ν) π μ σ μ) :=
+  mapped props id (Component.spec c)
 
 initialize onInit : IO.Ref (NodeId → BaseIO Unit) ← IO.mkRef fun _ => pure ()
 initialize onEvent : IO.Ref (Ev → Bool → BaseIO Unit) ← IO.mkRef fun _ _ => pure ()

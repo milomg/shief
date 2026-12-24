@@ -105,12 +105,12 @@ def findToolchain : IO Toolchain := do
     | throw <| IO.userError s!"lld not found in the Lean toolchain at {sysroot / "bin"}"
   return { sysroot, clang, lld }
 
-private def cFlags (opts : Options) (tc : Toolchain) (rcHeader : System.FilePath) (optLevel : String := opts.optLevel) : Array String :=
-  #[ "--target=wasm32-unknown-unknown", "-std=c11", optLevel ] ++
-  (if opts.dev then #[] else #["-flto"]) ++ #[
+private def cFlags (opts : Options) (tc : Toolchain) (rcHeader : System.FilePath) : Array String :=
+  #[ "--target=wasm32-unknown-unknown", "-std=c11", opts.optLevel ] ++
+  (if opts.dev then #[] else #["-flto", "-fmerge-all-constants"]) ++ #[
     "-ffunction-sections", "-fdata-sections", "-fno-exceptions", "-fno-stack-protector",
     "-DNDEBUG", "-DLEAN_EMSCRIPTEN",
-    "-mbulk-memory", "-msign-ext", "-mnontrapping-fptoint",
+    "-mbulk-memory", "-msign-ext", "-mnontrapping-fptoint", "-mtail-call",
     "-Wno-unused-parameter", "-Wno-unused-label", "-Wno-unused-but-set-variable",
     "-Wno-incompatible-pointer-types-discards-qualifiers",
     s!"-I{tc.sysroot / "include"}", "-isystem", (tc.sysroot / "include" / "clang").toString,
@@ -323,13 +323,604 @@ private def BuildEnv.coreIndex (env : BuildEnv) : IO (Std.HashMap String String)
   env.coreIndexRef.set (some idx)
   return idx
 
+private def stripPrefix? (s p : String) : Option String :=
+  (s.dropPrefix? p).map (·.toString)
+
+private def stripSuffix? (s p : String) : Option String :=
+  (s.dropSuffix? p).map (·.toString)
+
+private def parseUnaryCall? (line fn : String) : Option String := do
+  let rest ← stripPrefix? line (fn ++ "(")
+  let arg ← stripSuffix? rest ");"
+  if arg.contains '(' || arg.contains ')' || arg.contains ',' || arg.contains ';' then none
+  else some arg
+
+private def parseSetLine? (line fn var : String) (idx : Nat) : Option String := do
+  let rest ← stripPrefix? line s!"{fn}({var}, {idx}, "
+  stripSuffix? rest ");"
+
+private def hexU64 (x : UInt64) : String := Id.run do
+  let digits := "0123456789abcdef".toList.toArray
+  let mut out := ""
+  for i in [0:16] do
+    let nib := ((x >>> ((15 - i) * 4).toUInt64) &&& 0xF).toNat
+    out := out.push digits[nib]!
+  return out
+
+private def emitRcRun (out : Array String) (orig shiefFn : String) (args : Array String) (maxK : Nat := 6) : Array String := Id.run do
+  let mut acc := out
+  let mut i := 0
+  while i < args.size do
+    let k := min (args.size - i) maxK
+    if k >= 2 then
+      acc := acc.push s!"{shiefFn}{k}({", ".intercalate (args.extract i (i + k)).toList});"
+      i := i + k
+    else
+      acc := acc.push s!"{orig}({args[i]!});"
+      i := i + 1
+  return acc
+
+private def splitOnce (s sep : String) : Option (String × String) :=
+  match s.splitOn sep with
+  | a :: b :: rest => some (a, sep.intercalate (b :: rest))
+  | _ => none
+
+private def parseAnySetLine? (line fn : String) : Option (String × Nat × String) := do
+  let rest ← stripPrefix? line (fn ++ "(")
+  let inner ← stripSuffix? rest ");"
+  let (var, r1) ← splitOnce inner ", "
+  let (idxS, val) ← splitOnce r1 ", "
+  let idx ← idxS.toNat?
+  return (var, idx, val)
+
+private def emitSetRun (out : Array String) (orig shiefFn var : String) (off : Nat) (args : Array String) : Array String := Id.run do
+  let mut acc := out
+  let mut i := 0
+  while i < args.size do
+    let k := min (args.size - i) 6
+    if k >= 2 then
+      acc := acc.push s!"{shiefFn}{k}({var}, {off + i}, {", ".intercalate (args.extract i (i + k)).toList});"
+      i := i + k
+    else
+      acc := acc.push s!"{orig}({var}, {off + i}, {args[i]!});"
+      i := i + 1
+  return acc
+
+private def parsePushLine? (line : String) : Option (String × String × String) := do
+  let [lhs, rhs] := line.splitOn " = lean_array_push(" | none
+  let inner ← stripSuffix? rhs ");"
+  let [arr, val] := (inner.splitOn ", ").map (·.trimAscii.toString) | none
+  if val.contains '(' || val.contains ')' || val.contains ',' then none
+  else some (lhs, arr, val)
+
+private def isIdentStart (b : UInt8) : Bool :=
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+private def isIdentCont (b : UInt8) : Bool :=
+  isIdentStart b || (b >= 48 && b <= 57)
+
+private def forEachIdent (s : String) (f : String → α → α) (init : α) : α := Id.run do
+  let bs := s.toUTF8
+  let n := bs.size
+  let mut acc := init
+  let mut i := 0
+  while i < n do
+    let b := bs[i]!
+    if b == 34 then -- skip C string literal "..."
+      i := i + 1
+      while i < n do
+        let c := bs[i]!
+        i := i + 1
+        if c == 92 && i < n then i := i + 1 -- escape
+        else if c == 34 then break
+    else if isIdentStart b then
+      let start := i
+      i := i + 1
+      while i < n && isIdentCont bs[i]! do i := i + 1
+      let tok := String.fromUTF8! (bs.extract start i)
+      acc := f tok acc
+    else
+      i := i + 1
+  return acc
+
+private def braceDelta (s : String) : Int := Id.run do
+  let bs := s.toUTF8
+  let n := bs.size
+  let mut delta : Int := 0
+  let mut i := 0
+  while i < n do
+    let b := bs[i]!
+    if b == 34 then
+      i := i + 1
+      while i < n do
+        let c := bs[i]!
+        i := i + 1
+        if c == 92 && i < n then i := i + 1
+        else if c == 34 then break
+    else
+      if b == 123 then delta := delta + 1
+      else if b == 125 then delta := delta - 1
+      i := i + 1
+  return delta
+
+private inductive ObjArg where
+  | ref (vname : String)
+  | raw (expr : String)
+  deriving Inhabited
+
+private inductive StaticCand where
+  | str      (vname rhs : String) (pname? : Option String) (lit? : Option String)
+  | clos0    (vname pname fnS arS : String)
+  | closN    (vname pname fnS arS : String) (args : Array ObjArg)
+  | ctorN    (vname rhs pname tagS : String) (args : Array ObjArg)
+  | ctorS8   (vname pname tagS : String) (lo hi : UInt32) (args : Array ObjArg)
+  | arrN     (vname pname : String) (args : Array ObjArg)
+  | emptyArr (vname rhs : String)
+  deriving Inhabited
+
+private def StaticCand.vname : StaticCand → String
+  | .str v .. | .clos0 v .. | .closN v .. | .ctorN v .. | .ctorS8 v .. | .arrN v .. | .emptyArr v .. => v
+
+private def StaticCand.pname? : StaticCand → Option String
+  | .str _ _ p _ => p
+  | .clos0 _ p .. | .closN _ p .. | .ctorN _ _ p .. | .ctorS8 _ p .. | .arrN _ p .. => some p
+  | .emptyArr .. => none
+
+private def extractStrLit? (rhs : String) : Option String := do
+  let (_, after) ← splitOnce rhs ".m_data = \""
+  let lit ← stripSuffix? after "\"};"
+  if hasSubstr lit "\\000" || hasSubstr lit "\\x00" then none
+  else some lit
+
+private def parseObjArgs? (inner : String) (expected : Nat) : Option (Array ObjArg) := do
+  let parts := (inner.splitOn ",").map (·.trimAscii.toString)
+  if parts.length != expected then none
+  let mut out : Array ObjArg := Array.mkEmpty expected
+  for p in parts do
+    if let some rest := stripPrefix? p "((lean_object*)&" then
+      let v ← stripSuffix? rest ")"
+      out := out.push (.ref v)
+    else if p.startsWith "((lean_object*)(((size_t)(" then
+      out := out.push (.raw p)
+    else
+      return ← none
+  return out
+
+private def extractClos? (rhs : String) : Option (String × String × Option (Array ObjArg)) := do
+  let (_, afterFun) ← splitOnce rhs ".m_fun = (void*)"
+  let (fnS, afterAr) ← splitOnce afterFun ", .m_arity = "
+  let (arS, tail) ← splitOnce afterAr ", .m_num_fixed = "
+  if tail == "0, .m_objs = {} };" || tail == "0};" then
+    return (fnS, arS, none)
+  let (kS, rest) ← splitOnce tail ", .m_objs = {"
+  let k ← kS.toNat?
+  if k < 1 || k > 4 then none
+  let inner ← (stripSuffix? rest "} };") <|> (stripSuffix? rest "}};")
+  let args ← parseObjArgs? inner k
+  return (fnS, arS, some args)
+
+private def extractCtor0Scalar? (rhs : String) : Option (String × Array ObjArg) := do
+  let (_, afterSz) ← splitOnce rhs "+ 0, .m_other = "
+  let (kS, afterK) ← splitOnce afterSz ", .m_tag = "
+  let k ← kS.toNat?
+  if k < 1 || k > 4 then none
+  let (tagS, afterTag) ← splitOnce afterK "}, .m_objs = {"
+  let inner ← (stripSuffix? afterTag "}};") <|> (stripSuffix? afterTag "} };")
+  let args ← parseObjArgs? inner k
+  return (tagS, args)
+
+private def parseScalarLit8? (rest : String) : Option (UInt32 × UInt32) := do
+  let inner ← stripSuffix? rest ")"
+  let bs := (inner.splitOn ",").map (·.trimAscii.toString)
+  if bs.length != 8 then none
+  let mut vals : Array UInt32 := Array.mkEmpty 8
+  for b in bs do
+    let v ← b.toNat?
+    vals := vals.push v.toUInt32
+  let lo := vals[0]! ||| (vals[1]! <<< 8) ||| (vals[2]! <<< 16) ||| (vals[3]! <<< 24)
+  let hi := vals[4]! ||| (vals[5]! <<< 8) ||| (vals[6]! <<< 16) ||| (vals[7]! <<< 24)
+  return (lo, hi)
+
+private def extractCtorS8? (rhs : String) : Option (String × UInt32 × UInt32 × Array ObjArg) := do
+  let (_, afterSz) ← splitOnce rhs "+ 8, .m_other = "
+  let (kS, afterK) ← splitOnce afterSz ", .m_tag = "
+  let k ← kS.toNat?
+  if k != 1 && k != 2 && k != 4 && k != 5 then none
+  let (tagS, afterTag) ← splitOnce afterK "}, .m_objs = {"
+  let inner ← (stripSuffix? afterTag "}};") <|> (stripSuffix? afterTag "} };")
+  let (objsPart, litRest) ← splitOnce inner ",LEAN_SCALAR_PTR_LITERAL("
+  let (lo, hi) ← parseScalarLit8? litRest
+  let args ← parseObjArgs? objsPart k
+  return (tagS, lo, hi, args)
+
+private def extractArrN? (rhs : String) : Option (Array ObjArg) := do
+  let (_, afterSz) ← splitOnce rhs ".m_size = "
+  let (kS, afterK) ← splitOnce afterSz ", .m_capacity = "
+  let k ← kS.toNat?
+  if k < 1 || k > 4 then none
+  let (_, afterData) ← splitOnce afterK ", .m_data = {"
+  let inner ← (stripSuffix? afterData "}};") <|> (stripSuffix? afterData "} };")
+  parseObjArgs? inner k
+
+private def parsePtrAlias? (line vname : String) : Option String := do
+  let rest ← stripPrefix? line "static const lean_object* "
+  let (pname, rhs) ← splitOnce rest " = "
+  if rhs == s!"(const lean_object*)&{vname};" then some pname else none
+
+private def resolveObjArgs (valToPtr : Std.HashMap String String) (args : Array ObjArg) : String :=
+  ", ".intercalate <| args.toList.map fun
+    | .raw e => e
+    | .ref v => match valToPtr.get? v with
+      | some p => s!"(lean_object*){p}"
+      | none => s!"((lean_object*)&{v})"
+
+/-- Size-optimizing peephole over Lean-generated C IR: lazily unpacks static strings, closures,
+0-scalar/8B-scalar ctors, and small arrays (unlocking `SHF_STRINGS` merging & omitting static
+headers), weak-deduplicates remaining static strings, empty arrays, and raw-arg 0-scalar ctors
+across TUs, and fuses alloc+set, standalone set runs, SSA array push chains, RC runs, and module
+init checks/persistence. -/
+private def compactLeanC (text : String) : String := Id.run do
+  let lines := (text.splitOn "\n").toArray
+  let n := lines.size
+  -- Pass 1: discover static candidates & vname -> pname map
+  let mut cands : Std.HashMap Nat StaticCand := {}
+  let mut candOrder : Array Nat := #[]
+  let mut candSyms : Std.HashMap String Unit := {}
+  let mut valToPtr : Std.HashMap String String := {}
+  let mut ptrLines : Std.HashMap Nat Unit := {}
+  let parseCand (i : Nat) : Option (StaticCand × Bool) :=
+    let line := lines[i]!
+    let nextPtr (vname : String) : Option String :=
+      if i + 1 < n then parsePtrAlias? lines[i + 1]! vname else none
+    if let some rest := stripPrefix? line "static const lean_string_object " then
+      (splitOnce rest " = ").map fun (vname, rhs) =>
+        (.str vname rhs (nextPtr vname) (extractStrLit? rhs), true)
+    else if let some rest := stripPrefix? line "static const lean_closure_object " then
+      do
+        let (vname, rhs) ← splitOnce rest " = "
+        let (fnS, arS, args?) ← extractClos? rhs
+        let pn ← nextPtr vname
+        let c := match args? with
+          | none => .clos0 vname pn fnS arS
+          | some args => .closN vname pn fnS arS args
+        return (c, true)
+    else if let some rest := stripPrefix? line "static const lean_ctor_object " then
+      do
+        let (vname, rhs) ← splitOnce rest " = "
+        let pn ← nextPtr vname
+        if let some (tagS, args) := extractCtor0Scalar? rhs then
+          return (.ctorN vname rhs pn tagS args, true)
+        else if let some (tagS, lo, hi, args) := extractCtorS8? rhs then
+          return (.ctorS8 vname pn tagS lo hi args, true)
+        else none
+    else if let some rest := stripPrefix? line "static const lean_array_object " then
+      do
+        let (vname, rhs) ← splitOnce rest " = "
+        if hasSubstr rhs ".m_size = 0, .m_capacity = 0, .m_data = {}};" then
+          return (.emptyArr vname rhs, false)
+        else
+          let args ← extractArrN? rhs
+          let pn ← nextPtr vname
+          return (.arrN vname pn args, true)
+    else none
+  for i in [0:n] do
+    if let some (c, trackSyms) := parseCand i then
+      cands := cands.insert i c
+      candOrder := candOrder.push i
+      if trackSyms then
+        candSyms := candSyms.insert c.vname ()
+        if let some pn := c.pname? then
+          candSyms := candSyms.insert pn ()
+          valToPtr := valToPtr.insert c.vname pn
+          ptrLines := ptrLines.insert (i + 1) ()
+  -- Pass 2: record non-candidate static references, total use counts, and whether any non-_init_ code uses a symbol
+  let mut nonCandStatic : Std.HashMap String Unit := {}
+  let mut useCount : Std.HashMap String Nat := {}
+  let mut usedOutsideInit : Std.HashMap String Unit := {}
+  let mut initBraceDepth : Int := 0
+  for i in [0:n] do
+    let line := lines[i]!
+    if initBraceDepth == 0 && line.startsWith "static lean_object* _init_" && line.endsWith "{" then
+      initBraceDepth := 1
+    else if initBraceDepth > 0 then
+      initBraceDepth := max 0 (initBraceDepth + braceDelta line)
+    if ptrLines.contains i then continue
+    if cands.contains i then
+      if let some (_, rhs) := splitOnce line " = " then
+        useCount := forEachIdent rhs (fun tok m =>
+          if candSyms.contains tok then m.insert tok (m.getD tok 0 + 1) else m) useCount
+      continue
+    let isStaticInit :=
+      line.startsWith "static const " || line.startsWith "const " ||
+      line.startsWith "LEAN_EXPORT const " ||
+      (line.startsWith "static " && hasSubstr line " = ")
+    if isStaticInit then
+      if let some (_, rhs) := splitOnce line " = " then
+        nonCandStatic := forEachIdent rhs (fun tok m => if candSyms.contains tok then m.insert tok () else m) nonCandStatic
+    else
+      useCount := forEachIdent line (fun tok m =>
+        if candSyms.contains tok then m.insert tok (m.getD tok 0 + 1) else m) useCount
+      if initBraceDepth == 0 then
+        usedOutsideInit := forEachIdent line (fun tok m =>
+          if candSyms.contains tok then m.insert tok () else m) usedOutsideInit
+  -- Pass 2b: fixed-point cascade — a candidate can be rewritten to lazy macro iff no un-rewritten static references it
+  let mut rewrite : Std.HashMap Nat Bool := {}
+  for idx in candOrder do
+    let c := cands.get! idx
+    let uses := useCount.getD c.vname 0 + (c.pname?.map (useCount.getD · 0)).getD 0
+    let ok := match c with
+      | .str _ _ (some _) (some _) => uses <= 5
+      | .clos0 .. => uses <= 3
+      | .closN .. | .ctorN .. | .ctorS8 .. | .arrN .. => uses <= 1
+      | _ => false
+    rewrite := rewrite.insert idx ok
+  -- Propagate pinned backwards through candidate dependency chains until fixed point
+  let mut pinned := nonCandStatic
+  let mut changed := true
+  while changed do
+    changed := false
+    let mut k := candOrder.size
+    while k > 0 do
+      k := k - 1
+      let idx := candOrder[k]!
+      let c := cands.get! idx
+      if rewrite.getD idx false then
+        let isPin := pinned.contains c.vname || (c.pname?.map pinned.contains).getD false
+        if isPin then
+          rewrite := rewrite.insert idx false
+          changed := true
+      if !(rewrite.getD idx false) then
+        if let some (_, rhs) := splitOnce lines[idx]! " = " then
+          pinned := forEachIdent rhs (fun tok m => if candSyms.contains tok then m.insert tok () else m) pinned
+  -- Propagate usedOutsideInit backwards through rewritten candidates (a child of a non-init rewritten cand is non-init)
+  let mut nonInit := usedOutsideInit
+  let mut ci := candOrder.size
+  while ci > 0 do
+    ci := ci - 1
+    let idx := candOrder[ci]!
+    let c := cands.get! idx
+    if nonInit.contains c.vname || (c.pname?.map nonInit.contains).getD false then
+      if let some (_, rhs) := splitOnce lines[idx]! " = " then
+        nonInit := forEachIdent rhs (fun tok m => if candSyms.contains tok then m.insert tok () else m) nonInit
+  -- Pass 3: emit compacted C
+  let mut out : Array String := Array.mkEmpty n
+  let mut seenWeak : Std.HashMap String Unit := {}
+  let emitWeak (out : Array String) (seen : Std.HashMap String Unit) (ty sym vname rhs : String) :
+      Array String × Std.HashMap String Unit :=
+    let (out, seen) :=
+      if seen.contains sym then (out, seen)
+      else (out.push s!"__attribute__((weak)) const {ty} {sym} = {rhs}", seen.insert sym ())
+    (out.push s!"#define {vname} {sym}", seen)
+  let emitMemo (out : Array String) (onlyInit : Bool) (pname initCall memoCall : String) : Array String :=
+    if onlyInit then out.push s!"#define {pname} {initCall}"
+    else (out.push s!"static lean_object* {pname}_s;").push s!"#define {pname} {memoCall}"
+  let mut i := 0
+  while i < n do
+    let line := lines[i]!
+    let mut handled := false
+    -- 0. Compact static string literals, closures, ctors, and arrays
+    if let some cand := cands.get? i then
+      let rw := rewrite.getD i false
+      let onlyInit := !nonInit.contains cand.vname && !(cand.pname?.map nonInit.contains).getD false
+      match cand with
+      | .str vname rhs pname? lit? =>
+        if rw then
+          out := out.push s!"#define {pname?.get!} shief_cstr(\"{lit?.get!}\")"
+          i := i + 2
+        else
+          let (o, s) := emitWeak out seenWeak "lean_string_object" s!"__shief_s_{rhs.length}_{hexU64 (hash rhs)}" vname rhs
+          out := o; seenWeak := s
+          i := i + 1
+        handled := true
+      | .clos0 _ pname fnS arS =>
+        if rw then
+          let call :=
+            if arS == "1" || arS == "2" || arS == "3" || arS == "4" then s!"shief_f{arS}((void*){fnS})"
+            else s!"shief_cclos((void*){fnS}, {arS})"
+          out := out.push s!"#define {pname} {call}"
+          i := i + 2
+          handled := true
+      | .closN _ pname fnS arS args =>
+        if rw then
+          let argStr := resolveObjArgs valToPtr args
+          out := emitMemo out onlyInit pname
+            s!"shief_clos{args.size}((void*){fnS}, {arS}, {argStr})"
+            s!"shief_mclos{args.size}(&{pname}_s, (void*){fnS}, {arS}, {argStr})"
+          i := i + 2
+          handled := true
+      | .ctorN vname rhs pname tagS args =>
+        if rw then
+          let argStr := resolveObjArgs valToPtr args
+          let (initCall, memoCall) :=
+            if tagS == "1" && args.size == 1 then (s!"shief_some({argStr})", s!"shief_msome(&{pname}_s, {argStr})")
+            else if tagS == "0" then (s!"shief_c{args.size}({argStr})", s!"shief_mc{args.size}(&{pname}_s, {argStr})")
+            else (s!"shief_ctor{args.size}({tagS}, {argStr})", s!"shief_mctor{args.size}(&{pname}_s, {tagS}, {argStr})")
+          out := emitMemo out onlyInit pname initCall memoCall
+          i := i + 2
+          handled := true
+        else if args.all (fun | .raw _ => true | .ref .. => false) then
+          let (o, s) := emitWeak out seenWeak "lean_ctor_object" s!"__shief_k_{rhs.length}_{hexU64 (hash rhs)}" vname rhs
+          out := o; seenWeak := s
+          i := i + 1
+          handled := true
+      | .ctorS8 _ pname tagS lo hi args =>
+        if rw then
+          let argStr := resolveObjArgs valToPtr args
+          out := emitMemo out onlyInit pname
+            s!"shief_s8_{args.size}({tagS}, {lo}u, {hi}u, {argStr})"
+            s!"shief_ms8_{args.size}(&{pname}_s, {tagS}, {lo}u, {hi}u, {argStr})"
+          i := i + 2
+          handled := true
+      | .arrN _ pname args =>
+        if rw then
+          let argStr := resolveObjArgs valToPtr args
+          out := emitMemo out onlyInit pname
+            s!"shief_arr{args.size}({argStr})"
+            s!"shief_marr{args.size}(&{pname}_s, {argStr})"
+          i := i + 2
+          handled := true
+      | .emptyArr vname rhs =>
+        let (o, s) := emitWeak out seenWeak "lean_array_object" "__shief_empty_arr" vname rhs
+        out := o; seenWeak := s
+        i := i + 1
+        handled := true
+    -- 1. Fuse `var = lean_alloc_ctor(tag, k, sc);` + k consecutive `lean_ctor_set(var, 0..k-1, arg);`
+    if !handled then
+      if let [lhs, rhs] := line.splitOn " = lean_alloc_ctor(" then
+        if let some inner := stripSuffix? rhs ");" then
+          if let [tagS, kS, scS] := (inner.splitOn ",").map (·.trimAscii.toString) then
+            if let some k := kS.toNat? then
+              if 1 <= k && k <= 6 && i + k < n then
+                let mut args : Array String := Array.mkEmpty k
+                let mut ok := true
+                for j in [0:k] do
+                  match parseSetLine? lines[i + 1 + j]! "lean_ctor_set" lhs j with
+                  | some a => args := args.push a
+                  | none => ok := false; break
+                if ok then
+                  let argList := ", ".intercalate args.toList
+                  let call :=
+                    if scS == "0" && tagS == "1" && k == 1 then s!"shief_some({argList})"
+                    else if scS == "0" && tagS == "0" then s!"shief_c{k}({argList})"
+                    else if scS == "0" then s!"shief_ctor{k}({tagS}, {argList})"
+                    else s!"shief_ctors{k}({tagS}, {scS}, {argList})"
+                  out := out.push s!"{lhs} = {call};"
+                  i := i + 1 + k
+                  handled := true
+    -- 2. Fuse `var = lean_alloc_closure(fn, ar, k);` + k consecutive `lean_closure_set(var, 0..k-1, arg);`
+    if !handled then
+      if let [lhs, rhs] := line.splitOn " = lean_alloc_closure(" then
+        if let some inner := stripSuffix? rhs ");" then
+          if let [fnS, arS, kS] := (inner.splitOn ",").map (·.trimAscii.toString) then
+            if let some k := kS.toNat? then
+              if 1 <= k && k <= 8 && i + k < n then
+                let mut args : Array String := Array.mkEmpty k
+                let mut ok := true
+                for j in [0:k] do
+                  match parseSetLine? lines[i + 1 + j]! "lean_closure_set" lhs j with
+                  | some a => args := args.push a
+                  | none => ok := false; break
+                if ok then
+                  let argList := ", ".intercalate args.toList
+                  out := out.push s!"{lhs} = shief_clos{k}({fnS}, {arS}, {argList});"
+                  i := i + 1 + k
+                  handled := true
+    -- 2b. Fuse standalone consecutive `lean_ctor_set` / `lean_closure_set` runs (k > 6 ctors, k > 8 closures, reset/reuse)
+    if !handled then
+      let set? (l : String) : Option (Bool × String × Nat × String) :=
+        match parseAnySetLine? l "lean_ctor_set" with
+        | some (v, idx, a) => some (false, v, idx, a)
+        | none => (parseAnySetLine? l "lean_closure_set").map fun (v, idx, a) => (true, v, idx, a)
+      if let some (isClos, var0, idx0, a0) := set? line then
+        let mut args := #[a0]
+        let mut j := i + 1
+        while j < n do
+          match set? lines[j]! with
+          | some (ic, v, idx, a) =>
+            if ic == isClos && v == var0 && idx == idx0 + args.size then
+              args := args.push a; j := j + 1
+            else break
+          | none => break
+        if args.size >= 2 then
+          if isClos then out := emitSetRun out "lean_closure_set" "shief_cset" var0 idx0 args
+          else out := emitSetRun out "lean_ctor_set" "shief_set" var0 idx0 args
+          i := j
+          handled := true
+    -- 3. Fuse consecutive SSA `a1 = lean_array_push(a0, x0); a2 = lean_array_push(a1, x1); ...`
+    if !handled then
+      if let some (lhs0, arr0, val0) := parsePushLine? line then
+        let mut curLhs := lhs0
+        let mut vals := #[val0]
+        let mut j := i + 1
+        while j < n && vals.size < 4 do
+          match parsePushLine? lines[j]! with
+          | some (lhs', arr', val') =>
+            if arr' == curLhs && val' != curLhs then
+              curLhs := lhs'
+              vals := vals.push val'
+              j := j + 1
+            else break
+          | none => break
+        if vals.size >= 2 then
+          out := out.push s!"{curLhs} = shief_push{vals.size}({arr0}, {", ".intercalate vals.toList});"
+          i := j
+          handled := true
+    -- 4. Fuse consecutive `lean_dec` / `lean_dec_ref` / `lean_dec_ref_known` (including mixed!) and `lean_inc` / `lean_inc_ref` runs
+    if !handled then
+      let decKnown? (l : String) : Option String := do
+        let rest ← stripPrefix? l "lean_dec_ref_known("
+        let inner ← stripSuffix? rest ");"
+        let (arg, _) ← splitOnce inner ","
+        let a := arg.trimAscii.toString
+        if a.contains '(' || a.contains ')' || a.contains ';' then none else some a
+      let dec? (l : String) : Option (String × Bool) :=
+        match parseUnaryCall? l "lean_dec_ref" with
+        | some a => some (a, true)
+        | none =>
+          match decKnown? l with
+          | some a => some (a, true)
+          | none => (parseUnaryCall? l "lean_dec").map (·, false)
+      let inc? (l : String) : Option (String × Bool) :=
+        match parseUnaryCall? l "lean_inc_ref" with
+        | some a => some (a, true)
+        | none => (parseUnaryCall? l "lean_inc").map (·, false)
+      let fuseRc (parse : String → Option (String × Bool)) (opName : String) : Option (Array String × Nat) :=
+        match parse line with
+        | none => none
+        | some (a0, ref0) => Id.run do
+          let mut args := #[a0]
+          let mut allRef := ref0
+          let mut j := i + 1
+          while j < n do
+            match parse lines[j]! with
+            | some (a, isRef) => args := args.push a; allRef := allRef && isRef; j := j + 1
+            | none => break
+          if args.size < 2 then return none
+          let out' :=
+            if allRef && args.size <= 4 then emitRcRun out s!"lean_{opName}_ref" s!"shief_{opName}_ref" args 4
+            else emitRcRun out s!"lean_{opName}" s!"shief_{opName}" args 6
+          return some (out', j)
+      if let some (out', j) := fuseRc dec? "dec" <|> fuseRc inc? "inc" then
+        out := out'; i := j; handled := true
+    -- 5. Compact `res = initialize_X(builtin); ...` and `G = _init_G(); lean_mark_persistent(G);`
+    if !handled && i + 2 < n then
+      if let some rest := stripPrefix? line "res = initialize_" then
+        if let some fn := stripSuffix? rest "(builtin);" then
+          if lines[i + 1]! == "if (lean_io_result_is_error(res)) return res;" &&
+             lines[i + 2]! == "lean_dec_ref(res);" then
+            let stmt := s!"if ((res = shief_check_io(initialize_{fn}(builtin)))) return res;"
+            if out.back? != some stmt then
+              out := out.push stmt
+            i := i + 3
+            handled := true
+    if !handled && i + 1 < n then
+      if let some (lhs, rhs) := splitOnce line " = _init_" then
+        if rhs == s!"{lhs}();" && lines[i + 1]! == s!"lean_mark_persistent({lhs});" then
+          out := out.push s!"{lhs} = shief_persist_val(_init_{lhs}());"
+          i := i + 2
+          handled := true
+    if !handled then
+      out := out.push line
+      i := i + 1
+  return "\n".intercalate out.toList
+
 private def compileC (env : BuildEnv) (flags : Array String) (src obj : System.FilePath) (quiet : Bool)
-    : IO (String × Bool) := do
+    (compact : Bool := false) : IO (String × Bool) := do
   let some text ← readFile? src
     | throw <| IO.userError s!"Missing source file: {src} (run `lake build` first)"
-  let key := stepKey #[text, env.rcHeaderText] flags
+  let key := stepKey #[text, env.rcHeaderText, if compact then "compact-v9" else "raw"] flags
   if ← upToDate obj key then return (toString key, false)
-  runCmd env.tc.clang (flags ++ #["-c", src.toString, "-o", obj.toString]) quiet
+  let compileSrc ←
+    if compact then
+      let tmp : System.FilePath := s!"{obj}.c"
+      IO.FS.writeFile tmp (compactLeanC text)
+      pure tmp
+    else pure src
+  try
+    runCmd env.tc.clang (flags ++ #["-c", compileSrc.toString, "-o", obj.toString]) quiet
+  finally
+    if compact then
+      if ← compileSrc.pathExists then IO.FS.removeFile compileSrc
   IO.FS.writeFile (keyPath obj) (toString key)
   return (toString key, true)
 
@@ -342,7 +933,7 @@ private def linkWasm (env : BuildEnv) (opts : Options) (objDir : System.FilePath
   IO.FS.createDirAll coreObjDir
   let compileCore (m : String) : IO (String × String) := do
     let obj := coreObjDir / (m ++ ".o")
-    let (key, _) ← compileC env cflags (← coreModuleC env.tc.sysroot m) obj true
+    let (key, _) ← compileC env cflags (← coreModuleC env.tc.sysroot m) obj true (!opts.dev)
     return (obj.toString, key)
   let mut coreMods := ((← readFile? coreFile).getD "").splitOn "\n" |>.toArray.filter (· != "")
   let mut coreObjs : Array String := #[]
@@ -377,8 +968,9 @@ private def linkWasm (env : BuildEnv) (opts : Options) (objDir : System.FilePath
   if let some wasmOpt := env.wasmOpt? then
     let tmpOpt : System.FilePath := s!"{t.outWasm}.opt.wasm"
     runCmd wasmOpt <| (if opts.names then #["-g"] else #[]) ++ #[
-      "-Oz", "--converge", "--enable-bulk-memory", "--enable-sign-ext",
-      "--enable-nontrapping-float-to-int", t.outWasm.toString, "-o", tmpOpt.toString ]
+      "-Oz", "--converge", "--low-memory-unused", "--merge-similar-functions",
+      "--enable-bulk-memory", "--enable-sign-ext",
+      "--enable-nontrapping-float-to-int", "--enable-tail-call", t.outWasm.toString, "-o", tmpOpt.toString ]
     IO.FS.rename tmpOpt t.outWasm
   IO.FS.writeFile (keyPath t.outWasm) (toString (stepKey (objKeys ++ coreKeys) linkFlags))
   return true
@@ -395,21 +987,19 @@ private def buildTargetWith (env : BuildEnv) (opts : Options) (t : Target) : IO 
   IO.FS.writeFile stubC (stubSource infos)
 
   let cflags := cFlags opts env.tc env.rcHeader
-  let hotFlags := if opts.dev then cflags else cFlags opts env.tc env.rcHeader (if opts.optLevel == "-Oz" then "-Os" else opts.optLevel)
-  let units : Array (System.FilePath × System.FilePath × Array String) :=
-    #[(env.shiefRoot / "c" / "src" / "libleanrt_web.c", objDir / "libleanrt_web.o", hotFlags)] ++
+  let units : Array (System.FilePath × System.FilePath × Array String × Bool) :=
+    #[(env.shiefRoot / "c" / "src" / "libleanrt_web.c", objDir / "libleanrt_web.o", cflags, false)] ++
     (infos.filter (!·.compileTime)).map (fun i =>
-      let f := if i.mod == "Shief.App" || i.mod == "Shief.Context" then hotFlags else cflags
-      (i.path, objDir / (i.mod ++ ".o"), f)) ++ #[
-      (stubC, objDir / s!"stubs_{t.appMod}.o", cflags),
+      (i.path, objDir / (i.mod ++ ".o"), cflags, !opts.dev)) ++ #[
+      (stubC, objDir / s!"stubs_{t.appMod}.o", cflags, false),
       (env.shiefRoot / "c" / "src" / "shief_bridge.c", objDir / s!"bridge_{t.appMod}.o",
-        hotFlags ++ #[s!"-DSHIEF_APP_INIT={initSym}"]) ]
+        cflags ++ #[s!"-DSHIEF_APP_INIT={initSym}"], false) ]
 
   let mut objs : Array String := #[]
   let mut objKeys : Array String := #[]
   let mut compiled := 0
-  for (src, obj, flags) in units do
-    let (key, ran) ← compileC env flags src obj opts.dev
+  for (src, obj, flags, compact) in units do
+    let (key, ran) ← compileC env flags src obj opts.dev compact
     objs := objs.push obj.toString; objKeys := objKeys.push key
     if ran then compiled := compiled + 1
 

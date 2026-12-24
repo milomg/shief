@@ -306,10 +306,15 @@ instance {α : Type} [FromJson α] : FromJson (Array α) := ⟨fun
   | .arr xs => xs.mapM FromJson.fromJson?
   | _ => .error "expected JSON array"⟩
 
-def Json.fieldAs? {α : Type} [FromJson α] (j : Json) (key : String) : Except String α :=
+@[noinline, nospecialize] def Json.fieldAs? {α : Type} [FromJson α] (j : Json) (key : String) : Except String α :=
   match j.get? key with
   | some v => FromJson.fromJson? v
   | none => .error s!"missing JSON field '{key}'"
+
+@[noinline, nospecialize] def Json.fieldOr {α : Type} [FromJson α] (j : Json) (key : String) (d : α) : α :=
+  match j.get? key with
+  | some v => match FromJson.fromJson? v with | .ok a => a | .error _ => d
+  | none => d
 
 end Shief
 
